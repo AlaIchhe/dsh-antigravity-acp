@@ -61,9 +61,8 @@ export function routeFingerprint(
 /**
  * 去掉思考档位的路由指纹（provider / 模型 / system）。
  *
- * 思考档位是 ACP 的 `config_option`，可以在会话存活期间改；DSH 也允许用户随时切档位。
- * 只有 provider / 模型 / system 变了才真的接不上原 ACP 会话。用它区分「只是换了个档位」
- * （可新建会话继续）与「换了模型或系统提示」（不可恢复）。
+ * 思考档位是 ACP 的运行时 `config_option`，可在复用或 `session/resume` 时通过
+ * `session/set_config_option` 原位切换，无需重开会话或全量重放历史。
  */
 export function routeBaseFingerprint(
   options: Pick<GenerateOptions, 'provider' | 'model' | 'system'>,
@@ -78,8 +77,8 @@ export function routeBaseFingerprint(
 /**
  * 去掉模型与思考档位的路由指纹（仅覆盖 provider / system）。
  *
- * DSH 允许用户在会话中途通过模型选择器切换到同 provider 下的其它模型（例如 Gemini ↔ Claude）。
- * 只要 provider 与 system 保持一致，换模型应平滑 `reset-fresh`（新建 ACP 会话并保留历史），
+ * 模型与思考档位均为 ACP 的运行时 `config_option`，只要 provider 与 system 保持一致，
+ * 切换模型或档位均可在原 ACP 会话上通过 `session/set_config_option` 原位续聊（免重放）；
  * 只有 system 本身变化才视为不可恢复。
  */
 export function routeSystemFingerprint(

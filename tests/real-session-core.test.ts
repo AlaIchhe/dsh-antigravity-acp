@@ -51,6 +51,7 @@ interface RealStack {
   runtime: AcpRuntimeManager
   adapter: AntigravityAcpAdapter
   catalog: CatalogStore
+  sessionStore: ReturnType<typeof createFileSessionStore>
   cacheDir: string
   logs: string[]
   setAccount(next: ResolvedAccount): Promise<void>
@@ -116,6 +117,7 @@ async function createRealStack(initialAccount: ResolvedAccount, cancelGraceMs = 
     runtime,
     adapter,
     catalog,
+    sessionStore,
     cacheDir,
     logs,
     async setAccount(next: ResolvedAccount) {
@@ -155,7 +157,7 @@ function toResolvedAccount(probe: (typeof REAL_READY_ACCOUNTS)[number], revision
 }
 
 describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 real-ACP state-machine end-to-end regressions', () => {
-  it('isolates per-model thought_level, prevents background title pollution, and resets cleanly on effort change', async () => {
+  it('isolates per-model thought_level, prevents defaultEffort pollution, and hot-switches effort in-place on reuse & resume without replay', async () => {
     const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!))
     await stack.catalog.refreshCliModels(true)
 
@@ -206,7 +208,7 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
     expect(r2.text).toContain('ALPHA-99')
     expect(stack.logs.some((l) => l.includes('reused=true'))).toBe(true)
 
-    // 主动切思考档位（high → low）→ 走 reset-fresh，保留历史，不报 AGY_SESSION_UNRECOVERABLE
+    // 主动切思考档位（high → low）→ 原位 session/set_config_option 复用（免重放），保留上下文
     const a2 = createAssistantMessage({ content: r2.blocks, source: { provider: 'antigravity-acp', model: MODEL } })
     const u3 = createUserMessage({ content: [{ type: 'text', text: '再说一次暗号，只回暗号本身。' }], source: { kind: 'user' } })
     const r3 = await runStream(stack.adapter, {
@@ -218,7 +220,29 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
     })
     expect(r3.finishKind).toBe('stop')
     expect(r3.text).toContain('ALPHA-99')
-    expect(stack.logs.some((l) => l.includes('思考档位已变化'))).toBe(true)
+    expect(stack.logs.some((l) => l.includes('原位切换会话配置'))).toBe(true)
+    expect(stack.logs.some((l) => l.includes('将新建会话并重放当前历史'))).toBe(false)
+    // 切换单会话到 low 后，全局 defaultEffort 仍稳定为 high（不被该会话污染）
+    expect((await stack.catalog.resolveModel('antigravity-acp', MODEL)).reasoning?.defaultEffort?.toString()).toBe('high')
+
+    // 模拟空闲回收/重启（清内存但保留 sessions.json），恢复时切换档位（low → medium）：
+    // 必须走 session/resume 原位切换，绝不触发冷重放
+    await stack.sessionStore.flush()
+    stack.adapter.releaseConversation(String(sid))
+    const a3 = createAssistantMessage({ content: r3.blocks, source: { provider: 'antigravity-acp', model: MODEL } })
+    const u4 = createUserMessage({ content: [{ type: 'text', text: '最后确认一次暗号，只回暗号本身。' }], source: { kind: 'user' } })
+    const r4 = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: ReasoningEffortId('medium'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3, a3, u4],
+    })
+    expect(r4.finishKind).toBe('stop')
+    expect(r4.text).toContain('ALPHA-99')
+    expect(stack.logs.some((l) => l.includes('已恢复 ACP 会话') && l.includes('原位切换配置'))).toBe(true)
+    expect(stack.logs.some((l) => l.includes('将新建会话并重放当前历史'))).toBe(false)
+    expect((await stack.catalog.resolveModel('antigravity-acp', MODEL)).reasoning?.defaultEffort?.toString()).toBe('high')
   }, 240_000)
 
   it('transitions from no-tools to with-tools via reset-fresh and completes consecutive 2-step MCP tool calls', async () => {

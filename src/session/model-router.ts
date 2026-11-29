@@ -79,8 +79,26 @@ export function normalizeEffort(effort?: { toString(): string }): string | undef
 }
 
 /**
- * 为新建或恢复的 ACP 会话设置模型与思考强度（ACP 1.5+ 双通道）。
- * 返回更新后的 configOptions（供 CatalogStore 同步）。
+ * 判断当前会话的 ACP `configOptions` 是否与目标模型 / 思考档位不一致，需要调用 `session/set_config_option` 原位同步。
+ */
+export function selectionNeedsUpdate(
+  configOptions: readonly SessionConfigOption[] | null | undefined,
+  model: string,
+  effort?: { toString(): string },
+): boolean {
+  const modelSelector = findModelSelector(configOptions)
+  if (!modelSelector || modelSelector.currentValue !== model) return true
+  const requestedEffort = normalizeEffort(effort)
+  if (requestedEffort !== undefined) {
+    const thoughtSelector = findThoughtLevelSelector(configOptions)
+    if (!thoughtSelector || thoughtSelector.currentValue !== requestedEffort) return true
+  }
+  return false
+}
+
+/**
+ * 为新建、恢复或复用的 ACP 会话设置模型与思考强度（ACP 1.5+ 双通道）。
+ * 返回更新后的 configOptions（供 LiveSession / CatalogStore 同步）。
  */
 export async function applySessionSelection(input: {
   link: AgentLink
@@ -90,6 +108,8 @@ export async function applySessionSelection(input: {
   effort?: { toString(): string }
   signal?: AbortSignal
   log?: { info(msg: string): void; warn(msg: string, err?: unknown): void }
+  /** 每次 `session/set_config_option` 返回新 `configOptions` 时立即回调，防止模型切换成功但档位校验失败时状态漂移。 */
+  onConfigOptions?: (options: readonly SessionConfigOption[]) => void
 }): Promise<readonly SessionConfigOption[] | undefined> {
   let latestOptions = input.configOptions ?? undefined
   const modelSelector = findModelSelector(latestOptions)
@@ -103,7 +123,10 @@ export async function applySessionSelection(input: {
       { sessionId: input.sessionId, configId: modelSelector.configId, value: input.model },
       { signal: input.signal },
     )
-    if (resp.configOptions?.length) latestOptions = resp.configOptions
+    if (resp.configOptions?.length) {
+      latestOptions = resp.configOptions
+      input.onConfigOptions?.(latestOptions)
+    }
     const confirmed = findModelSelector(latestOptions)?.currentValue
     if (confirmed !== undefined && confirmed !== input.model) {
       throw new LlmError(
@@ -135,7 +158,10 @@ export async function applySessionSelection(input: {
         { sessionId: input.sessionId, configId: thoughtSelector.configId, value: requestedEffort },
         { signal: input.signal },
       )
-      if (resp.configOptions?.length) latestOptions = resp.configOptions
+      if (resp.configOptions?.length) {
+        latestOptions = resp.configOptions
+        input.onConfigOptions?.(latestOptions)
+      }
     }
   }
 

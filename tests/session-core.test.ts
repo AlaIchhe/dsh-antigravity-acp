@@ -16,7 +16,7 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AntigravityAcpAdapter, classifyTurnOutcome } from '../src/session/adapter.js'
 import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
@@ -194,10 +194,10 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       accountId: 'primary',
     }
     expect(evaluateRecordContinuity(record, { ...base, messages: [sysV2, u1, reply1, u2] }, '/work', 'primary'))
-      .toEqual({ ok: true })
+      .toEqual({ ok: true, needsConfigUpdate: false })
   })
 
-  it('evaluateRecordContinuity handles effort change, account switch & compaction as reset-fresh, model/system change as unrecoverable', () => {
+  it('evaluateRecordContinuity allows in-place effort/model switch without replay, resets on account/cwd/inFlight/compaction, rejects system change', () => {
     const u1 = createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
     const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'ok' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
     const u2 = createUserMessage({ content: [{ type: 'text', text: 'again' }], source: { kind: 'user' } })
@@ -206,7 +206,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     const record = {
       sessionId: 'acp-e',
       cwd: '/work',
-      sentCount: 2,
+      sentCount: 1,
       sentHash: prefixHash([u1]),
       outputHash: outputHash(a1.content),
       route: routeFingerprint({ ...base, reasoningEffort: effort('high') }),
@@ -216,15 +216,15 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       accountId: 'primary',
     }
 
-    // 1. 仅思考档位变化 → reset-fresh
+    // 1. 仅思考档位变化 → 允许原位复用/resume（免重放），标 needsConfigUpdate: true
     expect(evaluateRecordContinuity(record, { ...base, reasoningEffort: effort('low'), messages: [u1, a1, u2] }, '/work', 'primary'))
-      .toMatchObject({ ok: false, kind: 'reset-fresh' })
+      .toEqual({ ok: true, needsConfigUpdate: true })
     // 2. 切换账号 → reset-fresh（不跨账号 resume）
     expect(evaluateRecordContinuity(record, { ...base, reasoningEffort: effort('high'), messages: [u1, a1, u2] }, '/work', 'acc_2'))
       .toMatchObject({ ok: false, kind: 'reset-fresh' })
-    // 3. 同 provider 切换模型（system 不变）→ reset-fresh（历史保留）
+    // 3. 同 provider 切换模型（system 不变）→ 允许原位复用/resume（免重放），标 needsConfigUpdate: true
     expect(evaluateRecordContinuity(record, { ...base, model: 'claude-sonnet-5-5', reasoningEffort: effort('high'), messages: [u1, a1, u2] }, '/work', 'primary'))
-      .toMatchObject({ ok: false, kind: 'reset-fresh' })
+      .toEqual({ ok: true, needsConfigUpdate: true })
     // 4. 换系统提示 → unrecoverable
     expect(evaluateRecordContinuity(record, { ...base, system: 'OTHER', reasoningEffort: effort('high'), messages: [u1, a1, u2] }, '/work', 'primary'))
       .toMatchObject({ ok: false, kind: 'unrecoverable' })
@@ -241,7 +241,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(evaluateRecordContinuity({ ...record, inFlight: true }, { ...base, reasoningEffort: effort('high'), messages: [u1, a1, u2] }, '/work', 'primary'))
       .toMatchObject({ ok: false, kind: 'reset-fresh' })
 
-    // 6. 上下文压缩（/compact）使消息条数 ≤ sentCount 且含 compact-checkpoint → reset-fresh（不得误判死）
+    // 8. 上下文压缩（/compact）使消息条数 ≤ sentCount 且含 compact-checkpoint → reset-fresh（不得误判死）
     const compactedRecord = { ...record, sentCount: 413 }
     const checkpoint = createUserMessage({
       content: [{ type: 'text', text: 'summary' }],
@@ -720,5 +720,208 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       toolCall: { toolCallId: 'call-7', name: 'mcp_dsh-tools_glob', kind: 'other', title: 'Run mcp_dsh-tools_glob', rawInput: {} },
       options,
     }, ctx)).toBeUndefined()
+  })
+
+  it('hot-switches effort and model in-place on live reuse and cross-process resume without replay or defaultEffort pollution', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-inplace-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+
+    const EFFORTS_NEON = [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Extra High' },
+    ]
+    const EFFORTS_CLAUDE = [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ]
+    const makeOpts = (model: string, effort: string) => [
+      {
+        id: 'model',
+        name: 'Model',
+        type: 'select' as const,
+        category: 'model' as const,
+        currentValue: model,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        type: 'select' as const,
+        category: 'thought_level' as const,
+        currentValue: effort,
+        options: model === 'claude-opus-5-5' ? EFFORTS_CLAUDE : EFFORTS_NEON,
+      },
+    ]
+
+    let currentModel = 'gemini-4-neon'
+    let currentEffort = 'high' // agent server default
+    let newSessionCalls = 0
+    let resumeSessionCalls = 0
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = []
+    const promptPayloads: Array<{ sessionId: string; text: string }> = []
+    let handlersRef: { onSessionUpdate: (n: unknown) => void } | undefined
+
+    const makeMockLink = () => ({
+      closed: false,
+      initializeResponse: {
+        agentCapabilities: {
+          promptCapabilities: { image: false },
+          sessionCapabilities: { resume: {} },
+        },
+      },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      newSession: async () => {
+        newSessionCalls += 1
+        currentModel = 'gemini-4-neon'
+        currentEffort = 'high'
+        return { sessionId: `acp-sess-${newSessionCalls}`, configOptions: makeOpts(currentModel, currentEffort) }
+      },
+      resumeSession: async (params: { sessionId: string }) => {
+        resumeSessionCalls += 1
+        return { sessionId: params.sessionId, configOptions: makeOpts(currentModel, currentEffort) }
+      },
+      setConfigOption: async (params: { sessionId: string; configId: string; value: string }) => {
+        setConfigCalls.push(params)
+        if (params.configId === 'model') currentModel = params.value
+        if (params.configId === 'thought_level') currentEffort = params.value
+        return { configOptions: makeOpts(currentModel, currentEffort) }
+      },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined,
+      prompt: async (params: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const text = params.prompt.map((b) => b.text ?? '').join('\n')
+        promptPayloads.push({ sessionId: params.sessionId, text })
+        handlersRef?.onSessionUpdate({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `reply:${currentModel}:${currentEffort}` },
+          },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    })
+
+    const link1 = makeMockLink()
+    let activeLink = link1
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (handlers) => {
+        handlersRef = handlers as { onSessionUpdate: (n: unknown) => void }
+        return activeLink as never
+      },
+      recycleLink: async () => undefined,
+      resolveAccount: () => ({ id: 'primary', revision: 1 }),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+      }
+      return blocks
+    }
+
+    const sid = 'dsh-inplace-1' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn-1' }], source: { kind: 'user' } })
+    // Turn 1: gemini-4-neon + medium（显式覆写为 medium，不应把全局 defaultEffort 从 high 改写成 medium！）
+    const b1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('medium'),
+      sessionId: sid,
+      messages: [u1],
+    })
+    expect(newSessionCalls).toBe(1)
+    expect((await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')).reasoning?.defaultEffort?.toString()).toBe('high')
+
+    // Turn 2: 思考档位 medium → high（live 原位切换，零 newSession、零冷重放）
+    const a1 = createAssistantMessage({ content: b1, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn-2' }], source: { kind: 'user' } })
+    const b2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2],
+    })
+    expect(newSessionCalls).toBe(1)
+    expect(promptPayloads[1]?.sessionId).toBe('acp-sess-1')
+    expect(promptPayloads[1]?.text).not.toContain('<dsh-conversation-history>')
+    expect(promptPayloads[1]?.text).toContain('turn-2')
+    expect(setConfigCalls).toContainEqual({ sessionId: 'acp-sess-1', configId: 'thought_level', value: 'high' })
+
+    // Turn 3: 模型切到 claude-opus-5-5 + low（live 原位跨家族切换，零 newSession、零冷重放，也不污染全局 defaultEffort）
+    const a2 = createAssistantMessage({ content: b2, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'turn-3' }], source: { kind: 'user' } })
+    const b3 = await run({
+      provider: 'antigravity-acp',
+      model: 'claude-opus-5-5',
+      reasoningEffort: ReasoningEffortId('low'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3],
+    })
+    expect(newSessionCalls).toBe(1)
+    expect(promptPayloads[2]?.sessionId).toBe('acp-sess-1')
+    expect(promptPayloads[2]?.text).not.toContain('<dsh-conversation-history>')
+    expect(promptPayloads[2]?.text).toContain('turn-3')
+    expect((await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')).reasoning?.defaultEffort?.toString()).toBe('high')
+
+    // Turn 4: 尝试给 claude-opus-5-5 设不支持的 xhigh → 抛 AGY_EFFORT_UNSUPPORTED，但保留原会话与准确状态
+    const a3 = createAssistantMessage({ content: b3, source: { provider: 'antigravity-acp', model: 'claude-opus-5-5' } })
+    const u4 = createUserMessage({ content: [{ type: 'text', text: 'turn-4' }], source: { kind: 'user' } })
+    await expect(run({
+      provider: 'antigravity-acp',
+      model: 'claude-opus-5-5',
+      reasoningEffort: ReasoningEffortId('xhigh'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3, a3, u4],
+    })).rejects.toThrow(/xhigh/)
+
+    // Turn 5: 模拟进程重启 / 空闲回收（清内存，仅保留 sessions.json），切回 gemini-4-neon + xhigh → 走 session/resume 原位切换，零冷重放！
+    await store.flush()
+    adapter.releaseConversation(String(sid))
+    activeLink = makeMockLink()
+    const b4 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('xhigh'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3, a3, u4],
+    })
+    expect(newSessionCalls).toBe(1)
+    expect(resumeSessionCalls).toBe(1)
+    expect(promptPayloads[3]?.sessionId).toBe('acp-sess-1')
+    expect(promptPayloads[3]?.text).not.toContain('<dsh-conversation-history>')
+    expect(promptPayloads[3]?.text).toContain('turn-4')
+    expect((b4[0] as { text?: string })?.text).toBe('reply:gemini-4-neon:xhigh')
+    // 全局 defaultEffort 仍为 high，未被 xhigh 污染
+    expect((await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')).reasoning?.defaultEffort?.toString()).toBe('high')
+
+    // sessions.json 已落盘为新 route（gemini-4-neon + xhigh）
+    await store.flush()
+    const persisted = await store.get(`${String(sid)}::chat`)
+    expect(persisted?.route).toBe(routeFingerprint({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('xhigh'),
+      system: undefined,
+    }))
+
+    await adapter.dispose()
+    await store.close()
   })
 })

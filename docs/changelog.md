@@ -4,6 +4,16 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.2.1 · 2026-11-29（彻底修复思考档位与模型切换触发全量冷重放、及跨会话默认档位污染）
+
+- **修复：思考档位与同 provider 切模型改为原位 `session/set_config_option` 热切，彻底消除这两类场景的全量冷重放**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：此前 `evaluateRecordContinuity` 在思考档位或模型变化时返回 `reset-fresh`，导致新建 ACP 会话并重放全量历史；长会话重放极易撞上 `agy acp` 单次 `USER_INPUT` ~178 KB 尾部硬截断上限，裁掉近期对话与最新用户请求。现实测确认 `agy acp` 在 live 复用（`reuse`）与跨进程恢复（`session/resume`）时均支持原位热切 `thought_level` 与 `model`（含 Gemini ↔ Claude 跨家族切换）并保留上下文，故统一改为原位 `applySessionSelection()` + 增量发送（免重放）；同时在 `#resumeSession` 遇用户取消或档位不支持时不误删磁盘映射，并保持 `ROUTE_FINGERPRINT_VERSION = 3` 兼容既有 `sessions.json`。
+- **修复：阻断单会话档位覆写污染全局 `defaultEffort`**（[src/session/adapter.ts](../src/session/adapter.ts)）：仅在 `session/new` 返回的原始配置（施加单会话覆写之前）中学习 agent 默认档位；`applySessionSelection` 之后、`#resumeSession`、复用热切及回合中 `config_option_update` 统一改为 `authoritative: false`，仅更新模型选项表、不再改写全局 `defaultEffort`，避免其它对话切换档位牵连使用 `adapterDefaults` 的老会话。
+- **测试与断言**：在 [docs/claims.md](claims.md) 登记 #36 / #37 真机断言；在 [tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 补齐 live 复用热切、跨进程 `resume` 原位切换零重放及全局 `defaultEffort` 隔离回归测试。
+
+## 1.2.0 · 2026-11-28（采用 `dsh-provider-ui` 统一 DSH Provider UI/UX）
+
+- 接入 `dsh-provider-ui@^0.1.0`，对齐明/暗主题语义 token，统一设置卡片、模型开关列表、确认按钮与顶部额度气泡。
+
 ## 1.1.3 · 2026-11-28（适配 `agy 1.5+` MCP 工具总字节预算，防止工具过多时静默淘汰 `bash` / `edit` 等核心工具）
 
 - **修复（[#4](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/4)）：MCP 桥工具清单超预算时自动渐进压缩 `description`**（[src/session/tool-args.ts](../src/session/tool-args.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)）：上游 `agy 1.5+` 对 `eagerMcpServers` 暴露给模型的 MCP 工具存在 ~64 KiB 总 schema 字节上限，当 DSH 启用较多插件/MCP 工具导致总体积超限时，`agy` 会按体积从大到小静默淘汰工具，最先被丢弃的是描述较长的 `bash`、`edit`、`subagent`、`workflow` 等核心工具。现新增 `compactToolSchemas()`：总字节在安全预算内原样透传，超限时分档渐进精简 `description` 文本，绝不改动工具名、参数名（含名为 `description` 的参数键）、`type`、`enum`、`required`、`items` 等结构字段；桥内 `scope.tools` 仍保留完整原始 schema 供参数预检与权限匹配使用。

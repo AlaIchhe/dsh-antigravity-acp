@@ -3,12 +3,13 @@
  *
  * 彻底消除旧版 `#findReusableSession` 与 `#resumeSession` 两份平行且微妙分叉的校验逻辑，
  * 所有决策走同一个纯函数 `evaluateRecordContinuity`，结果显式分为四种：
- * - `reuse`：当前内存连接、账号与桥作用域均有效，直接增量发送；
- * - `resume`：历史合法，需走 `session/resume` 接回原 ACP 会话；
- * - `reset-fresh`：账号切换 / 无工具切有工具 / 仅思考档位变化 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
+ * - `reuse`：当前内存连接、账号与桥作用域均有效，直接增量发送（模型或思考档位变化时先原位 `session/set_config_option`，免重放）；
+ * - `resume`：历史合法，走 `session/resume` 接回原 ACP 会话并同步当前模型/档位（免重放）；
+ * - `reset-fresh`：账号切换 / 无工具切有工具 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
  *   丢弃旧映射并明确重开新会话（保留历史）；
- * - `unrecoverable`：模型或系统提示变化、历史不合法或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
+ * - `unrecoverable`：系统提示变化、历史不合法或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
  */
+import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { AgentLink } from '../protocol/agent-link.js'
 import {
@@ -47,13 +48,15 @@ export interface LiveSession {
   systemDigest?: string
   systemViaMeta: boolean
   cancelled?: boolean
+  /** 仅内存态：当前 ACP 会话最近一次观测到的 `configOptions`（供复用轮原位切换模型/思考档位）。 */
+  configOptions?: readonly SessionConfigOption[]
   /** 仅内存态：该 ACP 会话连续以 error 结束的次数，达到阈值后放弃复用。 */
   consecutiveErrors?: number
 }
 
 export type SessionDecision =
-  | { kind: 'reuse'; live: LiveSession }
-  | { kind: 'resume'; entry: SessionMapEntry }
+  | { kind: 'reuse'; live: LiveSession; needsConfigUpdate: boolean }
+  | { kind: 'resume'; entry: SessionMapEntry; needsConfigUpdate: boolean }
   | { kind: 'reset-fresh'; reason: string }
   | { kind: 'unrecoverable'; reason: string }
 
@@ -82,7 +85,7 @@ export function evaluateRecordContinuity(
   options: GenerateOptions,
   cwd: string,
   currentAccountId?: string,
-): { ok: true } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
+): { ok: true; needsConfigUpdate: boolean } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
   if (record.inFlight === true) {
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
   }
@@ -95,17 +98,18 @@ export function evaluateRecordContinuity(
   if (currentAccountId !== undefined && record.accountId !== undefined && record.accountId !== currentAccountId) {
     return { ok: false, kind: 'reset-fresh', reason: '当前账号已切换，按新会话继续（历史保留）' }
   }
+  let needsConfigUpdate = false
   if (record.route !== routeFingerprint(options)) {
-    // 思考档位是运行时可调的 config_option，用户随时会改，DSH 也会按 adapter 默认
-    // 档位重解析；只变档位不该判死整个对话，新建一个 ACP 会话把历史带过去继续。
-    if (record.routeBase !== undefined && record.routeBase === routeBaseFingerprint(options)) {
-      return { ok: false, kind: 'reset-fresh', reason: '思考档位已变化，按新会话继续（历史保留）' }
+    // 模型与思考档位均是 ACP 运行时可调的 `config_option`（真机实测：live 复用与跨进程 resume
+    // 均支持原位 `session/set_config_option` 热切模型与思考档位并保留上下文）。
+    // 只要 provider 与 system 保持一致（routeBase 或 routeSystem 匹配），就原位切换而非冷重放，
+    // 彻底避免长会话重放撞上 agy 单次 USER_INPUT ~180KB 截断上限。
+    const sameBase = record.routeBase !== undefined && record.routeBase === routeBaseFingerprint(options)
+    const sameSystem = record.routeSystem !== undefined && record.routeSystem === routeSystemFingerprint(options)
+    if (!sameBase && !sameSystem) {
+      return { ok: false, kind: 'unrecoverable', reason: '模型、思考档位或系统提示已变化' }
     }
-    // 同 provider 下切换模型（系统提示未变）：按新会话重放历史继续，不阻断 DSH 切模型能力。
-    if (record.routeSystem !== undefined && record.routeSystem === routeSystemFingerprint(options)) {
-      return { ok: false, kind: 'reset-fresh', reason: '模型已切换，按新会话继续（历史保留）' }
-    }
-    return { ok: false, kind: 'unrecoverable', reason: '模型、思考档位或系统提示已变化' }
+    needsConfigUpdate = true
   }
   if (options.messages.length <= record.sentCount) {
     // 上下文压缩（/compact）会把消息条数大幅缩减并插入 compact-checkpoint；
@@ -131,7 +135,7 @@ export function evaluateRecordContinuity(
   if (incrementalMessages(options.messages, record.sentCount, { skipToolResults: record.cancelled === true }).length === 0) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
   }
-  return { ok: true }
+  return { ok: true, needsConfigUpdate }
 }
 
 export class SessionCoordinator {
@@ -230,7 +234,7 @@ export class SessionCoordinator {
             + '新系统提示从下一个新会话开始生效',
           )
         }
-        return { kind: 'reuse', live }
+        return { kind: 'reuse', live, needsConfigUpdate: check.needsConfigUpdate }
       }
       // 链路已断或桥作用域失效：清内存句柄但保留磁盘映射，转入 resume 路径。
       this.#live.delete(key)
@@ -268,7 +272,7 @@ export class SessionCoordinator {
       this.#store?.delete(key)
       return { kind: check.kind, reason: check.reason }
     }
-    return { kind: 'resume', entry }
+    return { kind: 'resume', entry, needsConfigUpdate: check.needsConfigUpdate }
   }
 
   registerNew(input: {
@@ -277,6 +281,7 @@ export class SessionCoordinator {
     link: AgentLink
     options: GenerateOptions
     systemViaMeta: boolean
+    configOptions?: readonly SessionConfigOption[]
     accountId?: string
     accountRevision?: number
   }): LiveSession {
@@ -298,6 +303,7 @@ export class SessionCoordinator {
       toolsDigest: toolsDigest(input.options.tools),
       systemDigest: systemMessagesDigest(input.options.messages),
       systemViaMeta: input.systemViaMeta,
+      ...(input.configOptions ? { configOptions: input.configOptions } : {}),
     }
     this.#live.set(input.key, live)
     return live
@@ -308,18 +314,22 @@ export class SessionCoordinator {
     entry: SessionMapEntry
     link: AgentLink
     usesTools: boolean
-    /** 旧映射没有 `routeBase` 时用它补上（调用方按当前请求算）。 */
+    /** 恢复时已完成原位模型/档位同步的新路由指纹（优先覆盖旧映射）。 */
+    route?: string
+    /** 恢复时已完成原位模型同步的新 routeBase（优先覆盖旧映射，旧映射缺省时顺便补齐）。 */
     routeBase?: string
     /** 旧映射没有 `routeSystem` 时用它补上（调用方按当前请求算）。 */
     routeSystem?: string
+    configOptions?: readonly SessionConfigOption[]
     systemDigest?: string
     accountId?: string
     accountRevision?: number
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
     const resolvedAccountId = input.entry.accountId ?? input.accountId
-    const resolvedRouteBase = input.entry.routeBase ?? input.routeBase
-    const resolvedRouteSystem = input.entry.routeSystem ?? input.routeSystem
+    const resolvedRoute = input.route ?? input.entry.route
+    const resolvedRouteBase = input.routeBase ?? input.entry.routeBase
+    const resolvedRouteSystem = input.routeSystem ?? input.entry.routeSystem
     const live: LiveSession = {
       key: input.key,
       sessionId: input.entry.sessionId,
@@ -328,7 +338,7 @@ export class SessionCoordinator {
       sentCount: input.entry.sentCount,
       sentHash: input.entry.sentHash,
       outputHash: input.entry.outputHash,
-      route: input.entry.route,
+      route: resolvedRoute,
       // 旧映射没有 routeBase/routeSystem 时由调用方按当前请求补齐；两处都没有则留空，
       // 判定退回「不可恢复」的保守语义。
       ...(resolvedRouteBase === undefined ? {} : { routeBase: resolvedRouteBase }),
@@ -339,10 +349,23 @@ export class SessionCoordinator {
       usesTools: input.usesTools,
       ...(input.systemDigest === undefined ? {} : { systemDigest: input.systemDigest }),
       systemViaMeta: true,
+      ...(input.configOptions ? { configOptions: input.configOptions } : {}),
       ...(input.entry.cancelled === true ? { cancelled: true } : {}),
     }
     this.#live.set(input.key, live)
     return live
+  }
+
+  /** 原位 `session/set_config_option` 切换模型或思考档位成功后，同步内存句柄的路由指纹与配置快照。 */
+  updateLiveRoute(
+    live: LiveSession,
+    options: GenerateOptions,
+    configOptions?: readonly SessionConfigOption[],
+  ): void {
+    live.route = routeFingerprint(options)
+    live.routeBase = routeBaseFingerprint(options)
+    live.routeSystem = routeSystemFingerprint(options)
+    if (configOptions !== undefined) live.configOptions = configOptions
   }
 
   /**

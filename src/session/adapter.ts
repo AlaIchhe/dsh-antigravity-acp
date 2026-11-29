@@ -23,14 +23,14 @@ import type {
   RequestMessage,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import type { AnyRequest, McpServer as AcpMcpServer, RequestPermissionRequest, SessionNotification } from '@agentclientprotocol/sdk'
+import type { AnyRequest, McpServer as AcpMcpServer, RequestPermissionRequest, SessionConfigOption, SessionNotification } from '@agentclientprotocol/sdk'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { BRIDGE_MCP_SERVER_NAME, McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
-import { applyAgentMode, applySessionSelection } from './model-router.js'
+import { AGY_ROUTING_ERROR, applyAgentMode, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
@@ -39,6 +39,7 @@ import {
   reusableSessionKey,
   rotateContinuation,
   routeBaseFingerprint,
+  routeFingerprint,
   routeSystemFingerprint,
   systemMessagesDigest,
 } from './session-reuse.js'
@@ -359,10 +360,35 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       if (decision.kind === 'reuse') {
         live = decision.live
         reused = true
+        if (decision.needsConfigUpdate || selectionNeedsUpdate(live.configOptions, options.model, options.reasoningEffort)) {
+          const liveRef = live
+          const updated = await applySessionSelection({
+            link: liveRef.link,
+            sessionId: liveRef.sessionId,
+            configOptions: liveRef.configOptions,
+            model: options.model,
+            effort: options.reasoningEffort,
+            signal: options.signal,
+            log: this.#options.log,
+            onConfigOptions: (opts) => {
+              liveRef.configOptions = opts
+            },
+          })
+          if (updated) {
+            liveRef.configOptions = updated
+            // 单次会话的模型/档位切换只同步该模型的选项表，不改写全局默认档位。
+            this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+          }
+          this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
+          this.#options.log?.info(
+            `antigravity-acp: 原位切换会话配置 session=${liveRef.sessionId} model=${options.model}`
+            + ` effort=${options.reasoningEffort?.toString() ?? 'default'}（免重放复用）`,
+          )
+        }
         if (tools.length > 0) this.#bridge.activateRound(tools, bridgeOwner)
         else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
       } else if (decision.kind === 'resume') {
-        live = await this.#resumeSession(chatKey, bridgeOwner, decision.entry, options, settings, account)
+        live = await this.#resumeSession(chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate)
         reused = live !== undefined
       } else if (priorHistory) {
         this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
@@ -389,6 +415,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           link,
           options,
           systemViaMeta,
+          configOptions: prepared.configOptions,
           accountId: account?.id,
           accountRevision: account?.revision,
         })
@@ -404,10 +431,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       promptTimeoutMs: purposeTimeoutMs(options.purpose, settings.promptTimeoutMs ?? 1_800_000),
       parkSettleMs: settings.bridgeParkSettleMs ?? 50,
       oneShot: options.purpose !== undefined,
-      // 标题 / 压缩这类一次性回合会用自己的廉价档位新建 ACP 会话，
-      // 它们无权改写用户聊天路由的默认思考强度。
+      // 回合中收到的 `config_option_update` 反映的是当前会话所选档位（可能被用户覆写或由后台任务触发），
+      // 仅用于同步该会话内存快照与模型选项表，绝不覆盖其它对话共享的全局默认思考档位。
       onConfigOptions: (opts) => {
-        this.#catalog.observeConfigOptions(opts, { authoritative: options.purpose === undefined, modelId: options.model })
+        if (live) live.configOptions = opts
+        this.#catalog.observeConfigOptions(opts, { authoritative: false, modelId: options.model })
       },
       onUsageUpdate: (size) => {
         if (typeof size === 'number' && size > 0) this.#catalog.noteContextWindow(options.model, size)
@@ -671,7 +699,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     bridgeOwner: string,
     options: GenerateOptions,
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
-  ): Promise<{ link: AgentLink; sessionId: string; systemViaMeta: boolean }> {
+  ): Promise<{ link: AgentLink; sessionId: string; systemViaMeta: boolean; configOptions?: readonly SessionConfigOption[] }> {
     const link = await this.#options.getLink(this.#handlers, options.signal)
     this.#observeLink(link)
     throwIfAborted(options.signal)
@@ -704,8 +732,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       sessionId = session.sessionId
       throwIfAborted(options.signal)
 
-      const authoritative = options.purpose === undefined
-      this.#catalog.observeConfigOptions(session.configOptions, { authoritative })
+      // 仅从刚建立、尚未施加单会话档位覆写的 `session/new` 返回中学习 agent 自身的默认档位；
+      // 后续 `applySessionSelection` 的返回带的是本会话的用户覆写值，只能更新选项表（authoritative: false），
+      // 防止任意一个会话手动选 low/high/xhigh 后污染全局 defaultEffort、牵连其它对话。
+      this.#catalog.observeConfigOptions(session.configOptions, { authoritative: options.purpose === undefined })
       const updated = await applySessionSelection({
         link,
         sessionId: session.sessionId,
@@ -715,7 +745,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         signal: options.signal,
         log: this.#options.log,
       })
-      if (updated) this.#catalog.observeConfigOptions(updated, { authoritative, modelId: options.model })
+      if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
       await applyAgentMode({
         link,
         sessionId: session.sessionId,
@@ -725,7 +755,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         log: this.#options.log,
       })
 
-      return { link, sessionId: session.sessionId, systemViaMeta }
+      return {
+        link,
+        sessionId: session.sessionId,
+        systemViaMeta,
+        configOptions: updated ?? session.configOptions ?? undefined,
+      }
     } catch (error) {
       if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '会话初始化失败')
       if (sessionId && !link.closed) void link.closeSession(sessionId).catch(() => undefined)
@@ -740,6 +775,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     options: GenerateOptions,
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
     account: AdapterAccountRef | undefined,
+    needsConfigUpdate = false,
   ): Promise<LiveSession | undefined> {
     const link = await this.#options.getLink(this.#handlers, options.signal)
     this.#observeLink(link)
@@ -765,7 +801,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         _meta: { antigravity: { enabledTools: [], eagerMcpServers: tools.length > 0 ? [BRIDGE_MCP_SERVER_NAME] : [] } },
       }, { signal: options.signal, timeoutMs })
 
-      this.#catalog.observeConfigOptions(response.configOptions, { authoritative: options.purpose === undefined })
+      // 恢复旧会话或其后施加单会话档位切换均只学习选项表，不改写全局默认档位。
+      this.#catalog.observeConfigOptions(response.configOptions, { authoritative: false })
       const updated = await applySessionSelection({
         link,
         sessionId: entry.sessionId,
@@ -775,7 +812,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         signal: options.signal,
         log: this.#options.log,
       })
-      if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: options.purpose === undefined, modelId: options.model })
+      if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
       await applyAgentMode({
         link,
         sessionId: entry.sessionId,
@@ -785,22 +822,38 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         log: this.#options.log,
       })
 
-      this.#options.log?.info(`antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} sent=${entry.sentCount}`)
+      this.#options.log?.info(
+        `antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} sent=${entry.sentCount}`
+        + `${needsConfigUpdate ? `（原位切换配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}，免重放）` : ''}`,
+      )
       return this.#coordinator.registerResumed({
         key: chatKey,
         entry,
         link,
         usesTools: tools.length > 0,
+        route: routeFingerprint(options),
         routeBase: routeBaseFingerprint(options),
         routeSystem: routeSystemFingerprint(options),
+        configOptions: updated ?? response.configOptions ?? undefined,
         systemDigest: systemMessagesDigest(options.messages),
         accountId: account?.id,
         accountRevision: account?.revision,
       })
     } catch (error) {
       this.#bridge.invalidateScope(bridgeOwner, '恢复失败')
+      // 请求被用户取消或仅因本次选定的模型/档位不被接受而失败时，不删除磁盘上仍有效的会话映射。
+      if (options.signal?.aborted) {
+        this.#coordinator.drop(chatKey, false)
+        throwIfAborted(options.signal)
+      }
+      if (
+        error instanceof LlmError
+        && (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED || error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
+      ) {
+        this.#coordinator.drop(chatKey, false)
+        throw error
+      }
       this.#coordinator.drop(chatKey, true)
-      throwIfAborted(options.signal)
       throw new LlmError(
         `无法接上原 ACP 会话（session/resume 失败：${error instanceof Error ? error.message : String(error)}）。请新开会话后再试。`,
         AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
