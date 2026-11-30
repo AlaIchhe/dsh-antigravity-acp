@@ -6,8 +6,13 @@
  */
 import React from 'react'
 import { ComposerQuotaPill, KeyValueRow, Notice, QuotaProgressBar, resolveQuotaTone } from 'dsh-provider-ui'
-import { MODEL_GROUPS, groupedQuotas as groupQuotaEntries, matchQuotaGroupForModel, modelGroupFor } from '../shared/model-groups.js'
-import type { GroupedQuotaEntry } from '../shared/model-groups.js'
+import {
+  groupedQuotas as groupQuotaEntries,
+  matchQuotaGroupForModel,
+  modelDisplayGroup,
+  resolveQuotaGroupForModel,
+} from '../shared/model-groups.js'
+import type { GroupedQuotaEntry, QuotaGroupMatch } from '../shared/model-groups.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import type { CreditsSnapshot, QuotaBucket, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { createStaticTranslator, useClientTranslator } from './i18n.js'
@@ -17,8 +22,8 @@ import type { AntigravityClientApi } from './remote.js'
 const POLL_INTERVAL_MS = 180_000
 const DEFAULT_T = createStaticTranslator('zh')
 
-export { matchQuotaGroupForModel }
-export type { GroupedQuotaEntry }
+export { matchQuotaGroupForModel, resolveQuotaGroupForModel }
+export type { GroupedQuotaEntry, QuotaGroupMatch }
 
 export function bucketPercentage(bucket: QuotaBucket): number | undefined {
   if (typeof bucket.remainingPct === 'number' && Number.isFinite(bucket.remainingPct)) {
@@ -112,27 +117,31 @@ export function QuotaDetails({
         groups.map((group) => (
           <section key={group.key} aria-label={group.name} style={{ display: 'grid', gap: '6px' }}>
             <strong style={{ fontSize: '12px' }}>{group.name}</strong>
-            <div style={{ display: 'grid', gap: '6px' }}>
-              {group.buckets.map((bucket, idx) => {
-                const pct = bucketPercentage(bucket)
-                const value = bucket.disabled ? t('quota.disabled') : pct === undefined ? t('quota.unknown') : `${Math.round(pct)}%`
-                return (
-                  <div key={`${group.key}-${idx}`} style={{ display: 'grid', gap: '3px' }}>
-                    <KeyValueRow label={windowLabel(bucket, t)} value={value} />
-                    <QuotaProgressBar
-                      pct={pct}
-                      disabled={bucket.disabled}
-                      label={`${group.name} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`}
-                    />
-                    {bucket.resetTime || bucket.disabled ? (
-                      <div className="dpui-field-desc">
-                        {bucket.disabled ? (bucket.description ?? t('quota.disabledWindow')) : resetCountdown(bucket.resetTime, t)}
-                      </div>
-                    ) : null}
-                  </div>
-                )
-              })}
-            </div>
+            {group.buckets.length > 0 ? (
+              <div style={{ display: 'grid', gap: '6px' }}>
+                {group.buckets.map((bucket, idx) => {
+                  const pct = bucketPercentage(bucket)
+                  const value = bucket.disabled ? t('quota.disabled') : pct === undefined ? t('quota.unknown') : `${Math.round(pct)}%`
+                  return (
+                    <div key={`${group.key}-${idx}`} style={{ display: 'grid', gap: '3px' }}>
+                      <KeyValueRow label={windowLabel(bucket, t)} value={value} />
+                      <QuotaProgressBar
+                        pct={pct}
+                        disabled={bucket.disabled}
+                        label={`${group.name} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`}
+                      />
+                      {bucket.resetTime || bucket.disabled ? (
+                        <div className="dpui-field-desc">
+                          {bucket.disabled ? (bucket.description ?? t('quota.disabledWindow')) : resetCountdown(bucket.resetTime, t)}
+                        </div>
+                      ) : null}
+                    </div>
+                  )
+                })}
+              </div>
+            ) : (
+              <span className="dpui-field-desc">{t('quota.noBuckets')}</span>
+            )}
           </section>
         ))
       ) : data?.status !== 'error' ? (
@@ -204,15 +213,15 @@ export function AgYQuotaPill({
   if (!isAcp) return null
 
   const groups = groupedQuotas(data, t)
-  const group = matchQuotaGroupForModel(groups, model ?? data?.requestedModel)
+  const activeModel = model ?? data?.requestedModel
+  const matched = resolveQuotaGroupForModel(groups, activeModel)
+  const group = matched?.group
   const buckets = group?.buckets ?? []
   const usable = buckets.filter((b) => !b.disabled && bucketPercentage(b) !== undefined)
   const worst = usable.length > 0 ? Math.min(...usable.map((b) => bucketPercentage(b)!)) : undefined
   const failed = data?.status === 'error'
-  const knownFamily = modelGroupFor(model ?? data?.requestedModel)
   const familyName = group?.name
-    ?? MODEL_GROUPS.find((entry) => entry.key === knownFamily)?.name
-    ?? t('quota.windowDefault')
+    ?? (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
   const value = failed
     ? t('quota.readFailed')
     : !data
@@ -223,9 +232,10 @@ export function AgYQuotaPill({
           ? (buckets.some((b) => b.disabled) ? t('quota.disabled') : t('quota.unknown'))
           : `${Math.round(worst)}%`
   const tone = failed ? 'error' : resolveQuotaTone(worst)
+  const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
   const label = failed
     ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `：${data.error.message}` : ''}`
-    : `${familyName} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${b.disabled ? t('quota.disabled') : bucketPercentage(b) === undefined ? t('quota.unknown') : `${Math.round(bucketPercentage(b)!)}%`}`).join(' · ')}` : ''}`
+    : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${b.disabled ? t('quota.disabled') : bucketPercentage(b) === undefined ? t('quota.unknown') : `${Math.round(bucketPercentage(b)!)}%`}`).join(' · ')}` : ''}`
 
   return (
     <ComposerQuotaPill

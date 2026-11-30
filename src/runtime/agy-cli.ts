@@ -150,6 +150,20 @@ function firstString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 }
 
+function stringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out.length > 0 ? out : undefined
+}
+
 export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString()): QuotaSnapshot {
   const root = asRecord(value)
   const command = asRecord(root.command)
@@ -189,10 +203,14 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
         disabled: b.disabled === true,
       }
     })
+    const id = firstString(g.group_id) ?? firstString(g.groupId) ?? firstString(g.id)
     const desc = firstString(g.description)
+    const models = stringArray(g.models) ?? stringArray(g.model_ids) ?? stringArray(g.modelIds)
     return {
+      ...(id ? { id } : {}),
       name: firstString(g.display_name) ?? firstString(g.displayName) ?? firstString(g.name) ?? '额度',
       ...(desc ? { description: desc } : {}),
+      ...(models ? { models } : {}),
       buckets,
     }
   })

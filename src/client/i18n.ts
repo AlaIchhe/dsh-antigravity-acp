@@ -111,6 +111,8 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'quota.refresh': '刷新',
   'quota.close': '关闭',
   'quota.remainingSuffix': '剩余额度',
+  'quota.noBuckets': '暂无窗口数据',
+  'quota.fallbackHint': '共享额度组',
 }
 
 export const CLIENT_LOCALE_EN: Record<string, string> = {
@@ -210,6 +212,8 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'quota.refresh': 'Refresh',
   'quota.close': 'Close',
   'quota.remainingSuffix': ' remaining',
+  'quota.noBuckets': 'No quota windows',
+  'quota.fallbackHint': 'Shared quota group',
 }
 
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string

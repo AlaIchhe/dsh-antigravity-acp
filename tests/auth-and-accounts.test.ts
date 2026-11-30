@@ -64,6 +64,19 @@ describe('auth & accounts domain (pure invariants)', () => {
     expect(isTokenUsable(parseTokenState({ access_token: 'tok', expiry: new Date(Date.now() + 300_000).toISOString() }))).toBe(true)
     expect(isTokenUsable(parseTokenState({ access_token: 'tok', expiry: new Date(Date.now() - 1_000).toISOString() }))).toBe(false)
     expect(parseQuotaSummary({}).length).toBe(0)
+    expect(parseQuotaSummary({
+      groups: [{
+        groupId: 'grp_gemini',
+        displayName: 'Gemini Models',
+        modelIds: ['gemini-4-neon', 'gemini-4-argon'],
+        buckets: [{ bucketId: 'b1', window: '5h', remainingFraction: 0.8 }],
+      }],
+    })).toEqual([{
+      id: 'grp_gemini',
+      name: 'Gemini Models',
+      models: ['gemini-4-neon', 'gemini-4-argon'],
+      buckets: [{ name: 'b1', window: '5h', remainingFraction: 0.8, remainingPct: 80, disabled: false }],
+    }])
   })
 
   it('accounts store enforces directory containment and real loopback OAuth listener starts & cancels cleanly', async () => {

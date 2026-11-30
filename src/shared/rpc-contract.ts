@@ -53,8 +53,10 @@ export interface QuotaBucket {
 }
 
 export interface QuotaGroup {
+  id?: string
   name: string
   description?: string
+  models?: string[]
   buckets: QuotaBucket[]
 }
 

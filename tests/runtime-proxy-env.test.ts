@@ -245,11 +245,18 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
         name: 'usage',
         data: {
           plan_name: 'Google AI Pro',
-          groups: [{ display_name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0.75, disabled: false }] }],
+          groups: [{
+            group_id: 'grp_gemini',
+            display_name: 'Gemini Models',
+            models: ['gemini-4-neon'],
+            buckets: [{ window: '5h', remaining_fraction: 0.75, disabled: false }],
+          }],
         },
       },
     })
     expect(usage.plan).toBe('Google AI Pro')
+    expect(usage.groups[0]?.id).toBe('grp_gemini')
+    expect(usage.groups[0]?.models).toEqual(['gemini-4-neon'])
     expect(usage.groups[0]?.buckets[0]?.remainingPct).toBe(75)
 
     const credits = parseAgyCredits({

@@ -1,10 +1,11 @@
 /**
- * 设置页「模型」标签：按家族分组的模型显示/隐藏开关（读写 `hiddenModels`）。
+ * 设置页「模型」标签：按动态推导的厂商/主前缀分组的模型显示/隐藏开关（读写 `hiddenModels`）。
  */
 import React from 'react'
 import { ModelList } from 'dsh-provider-ui'
 import type { ModelListItem } from 'dsh-provider-ui'
-import { MODEL_GROUPS, modelGroupFor } from '../../shared/model-groups.js'
+import { compareModelDisplayGroups, modelDisplayGroup } from '../../shared/model-groups.js'
+import type { ModelDisplayGroup } from '../../shared/model-groups.js'
 import type { ModelRowView } from '../../shared/rpc-contract.js'
 import { createStaticTranslator } from '../i18n.js'
 import type { TranslateFn } from '../i18n.js'
@@ -35,22 +36,27 @@ export function ModelsTab({
     ...hiddenModels.filter((id) => !known.has(id)).map((id) => ({ id, name: id, inCatalog: false })),
   ]
 
-  const familyOrder = [
-    ...MODEL_GROUPS.map((group) => ({ key: group.key, name: group.name })),
-    { key: 'other' as const, name: t('models.otherFamily') },
-  ]
+  const otherName = t('models.otherFamily')
+  const grouped = new Map<string, { meta: ModelDisplayGroup; rows: Array<ModelRowView & { inCatalog: boolean }> }>()
+  for (const row of rows) {
+    const meta = modelDisplayGroup(row.id, otherName)
+    const existing = grouped.get(meta.key)
+    if (existing) {
+      existing.rows.push(row)
+    } else {
+      grouped.set(meta.key, { meta, rows: [row] })
+    }
+  }
+
+  const orderedGroups = [...grouped.values()].sort((a, b) => compareModelDisplayGroups(a.meta, b.meta))
 
   const items: ModelListItem[] = []
-  for (const family of familyOrder) {
-    const groupRows = rows.filter((row) => {
-      const k = modelGroupFor(row.id) ?? 'other'
-      return k === family.key
-    })
+  for (const { meta, rows: groupRows } of orderedGroups) {
     for (const row of groupRows) {
       items.push({
         id: row.id,
         name: row.name,
-        group: family.name,
+        group: meta.name,
         enabled: !hiddenSet.has(row.id),
         title: row.inCatalog ? row.id : `${row.id} · ${t('models.notInCatalog')}`,
         meta: row.inCatalog ? [row.id] : [row.id, t('models.notInCatalog')],

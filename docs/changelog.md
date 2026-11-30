@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.2.2 · 2026-11-30（模型展示分组与额度匹配改为上游驱动，修复 Argon 等子系列无独立额度组时显示未知）
+
+- **重构：解耦模型展示分组与上游额度池匹配**（[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/client/settings/ModelsTab.tsx](../src/client/settings/ModelsTab.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：移除硬编码的 `MODEL_GROUPS`（`gemini`/`claude`/`argon`）白名单；设置页模型列表改用 `modelDisplayGroup()` 按厂商/主前缀动态归类（`gemini-4-argon` 归入 `Gemini`，未知前缀自动成组）；`groupedQuotas()` 改为完全以上游返回的 `groups` 为准并保留空窗口组以便排障。
+- **修复：4 级模型-额度匹配，解决无独立 Argon 额度组时药丸长期显示「未知」**（[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/auth/code-assist.ts](../src/auth/code-assist.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)）：解析并透传上游 `QuotaGroup` 可选字段 `id` 与 `models`；`resolveQuotaGroupForModel()` 按「上游显式 `models` 声明（`exact`）→ 模型特异性子词元匹配（`specific`）→ 主家族词元回退（`family-fallback`）」顺序匹配，上游有独立 Argon 组时优先命中，无独立组时透明回退至所属主家族组并在 tooltip 中标注「共享额度组」，同时在药丸上直接显示实际命中的上游组名。
+- **测试**：在 [tests/settings-and-shared.test.ts](../tests/settings-and-shared.test.ts)、[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts) 与 [tests/runtime-proxy-env.test.ts](../tests/runtime-proxy-env.test.ts) 补齐动态分组、4 级额度匹配、空窗口组保留与 `id`/`models` 解析单元测试。
+
 ## 1.2.1 · 2026-11-29（彻底修复思考档位与模型切换触发全量冷重放、及跨会话默认档位污染）
 
 - **修复：思考档位与同 provider 切模型改为原位 `session/set_config_option` 热切，彻底消除这两类场景的全量冷重放**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：此前 `evaluateRecordContinuity` 在思考档位或模型变化时返回 `reset-fresh`，导致新建 ACP 会话并重放全量历史；长会话重放极易撞上 `agy acp` 单次 `USER_INPUT` ~178 KB 尾部硬截断上限，裁掉近期对话与最新用户请求。现实测确认 `agy acp` 在 live 复用（`reuse`）与跨进程恢复（`session/resume`）时均支持原位热切 `thought_level` 与 `model`（含 Gemini ↔ Claude 跨家族切换）并保留上下文，故统一改为原位 `applySessionSelection()` + 增量发送（免重放）；同时在 `#resumeSession` 遇用户取消或档位不支持时不误删磁盘映射，并保持 `ROUTE_FINGERPRINT_VERSION = 3` 兼容既有 `sessions.json`。

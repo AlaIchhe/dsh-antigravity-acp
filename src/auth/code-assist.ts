@@ -53,6 +53,20 @@ function firstString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+function stringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out.length > 0 ? out : undefined
+}
+
 function normalizeFraction(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) return undefined
   return value
@@ -128,10 +142,14 @@ export function parseQuotaSummary(raw: unknown): QuotaGroup[] {
   const rawGroups = Array.isArray(root.groups) ? root.groups : []
   return rawGroups.filter(isRecord).map((group) => {
     const rawBuckets = Array.isArray(group.buckets) ? group.buckets : []
+    const id = firstString(group.groupId) ?? firstString(group.id)
     const desc = firstString(group.description)
+    const models = stringArray(group.models) ?? stringArray(group.modelIds)
     return {
+      ...(id ? { id } : {}),
       name: firstString(group.displayName) ?? '额度',
       ...(desc ? { description: desc } : {}),
+      ...(models ? { models } : {}),
       buckets: rawBuckets.filter(isRecord).map((bucket) => {
         const fraction = normalizeFraction(bucket.remainingFraction)
         const bDesc = firstString(bucket.description)
