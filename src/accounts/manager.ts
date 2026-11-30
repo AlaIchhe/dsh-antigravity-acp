@@ -17,6 +17,7 @@ import {
   generatePkce,
   OAUTH_CALLBACK_PATH,
   parseManualCallback,
+  refreshAccessToken,
   resolveOAuthClient,
   startCallbackListener,
 } from '../auth/oauth-client.js'
@@ -25,10 +26,12 @@ import {
   ACP_HOME_SUBPATH,
   ACP_TOKEN_FILENAME,
   CLI_TOKEN_SUBPATH,
+  parseTokenState,
   readCliTokenDetail,
   writeAcpCredentialFiles,
   writeCliTokenFile,
 } from '../auth/token-store.js'
+import { redactSensitiveText } from '../runtime/redact.js'
 import type { KeyringReader } from '../auth/token-store.js'
 import { accountsFilePath } from './paths.js'
 import { accountDirFor, isValidAccountId, loadAccountsFile, saveAccountsFile } from './store.js'
@@ -90,6 +93,36 @@ interface ActiveLogin {
 const AUTH_TERMINAL_RESET_MS = 15_000
 const SYSTEM_KEYRING_CACHE_MS = 15_000
 
+/**
+ * 从用户输入提取 refresh_token：支持裸 token 字符串、`refresh_token=...` 键值行，
+ * 以及包含 `refresh_token` / `refreshToken`（含嵌套 `token.{...}`）的 JSON 文本。
+ */
+export function extractRefreshTokenInput(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) throw new Error('请输入有效的 refresh_token')
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      throw new Error('JSON 格式不合法，无法解析 refresh_token')
+    }
+    const state = parseTokenState(parsed)
+    const camel = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as { refreshToken?: unknown }).refreshToken
+      : undefined
+    const token = state.refreshToken ?? (typeof camel === 'string' && camel.trim() ? camel.trim() : undefined)
+    if (!token) throw new Error('JSON 中未找到 refresh_token 字段')
+    return token
+  }
+  const kvMatch = /^refresh_token\s*[:=]\s*["']?([^\s"']+)["']?$/i.exec(trimmed)
+  const candidate = kvMatch?.[1] ?? trimmed
+  if (/\s/.test(candidate) || candidate.length < 8) {
+    throw new Error('refresh_token 格式不合法（请粘贴纯 token 或完整 JSON）')
+  }
+  return candidate
+}
+
 export interface AccountChangeEvent {
   readonly kind: 'activate' | 'remove' | 'login'
   readonly accountId: string
@@ -99,6 +132,7 @@ export class AccountsManager {
   private file: AccountsFile
   private auth: AccountAuthView = { phase: 'idle' }
   private login: ActiveLogin | undefined
+  private importing = false
   private authReset?: ReturnType<typeof setTimeout>
   private disposed = false
   private systemKeyringReady = false
@@ -242,7 +276,7 @@ export class AccountsManager {
 
   async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string }): Promise<AccountActionResult> {
     if (this.disposed) throw new Error('账号服务已卸载')
-    if (this.login) {
+    if (this.login || this.importing) {
       throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录')
     }
     let target: LoginTarget
@@ -325,6 +359,119 @@ export class AccountsManager {
     if (!this.login) throw new Error('当前没有等待中的登录流程')
     this.login.submit(callbackUrl)
     return { snapshot: this.snapshot(), message: '已收到回调地址，正在完成登录…' }
+  }
+
+  /**
+   * 通过 refresh_token 直接新增或覆盖隔离账号：
+   * 换取 access_token 校验有效性 → 拉取邮箱 → 0600 原子落盘 CLI & ACP 凭据 → 提交账号记录。
+   */
+  async importRefreshToken(input: {
+    mode?: 'add' | 'relogin'
+    id?: string
+    alias?: string
+    refreshToken: string
+  }): Promise<AccountActionResult> {
+    this.syncFromDisk()
+    if (this.login || this.importing) {
+      throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录')
+    }
+    const refreshToken = extractRefreshTokenInput(input.refreshToken)
+    const mode = input.mode ?? 'add'
+
+    let target: LoginTarget
+    if (mode === 'relogin') {
+      const id = input.id?.trim() ?? ''
+      if (id === SYSTEM_ACCOUNT_ID) throw new Error('系统账号使用本机官方 CLI 登录态，不支持通过 RT 覆盖')
+      const record = this.file.accounts.find((row) => row.id === id)
+      if (!record || !record.dir) throw new Error('账号不存在或已删除')
+      target = { kind: 'relogin', id: record.id, alias: record.alias, home: record.dir }
+    } else {
+      const id = this.randomId()
+      if (!isValidAccountId(id)) throw new Error('生成的账号标识不合法')
+      const finalDir = accountDirFor(this.baseDir, id)
+      const staging = join(this.baseDir, `.staging-${id}`)
+      const alias = input.alias?.trim().slice(0, 80) || undefined
+      target = { kind: 'add', id, ...(alias ? { alias } : {}), staging, home: finalDir }
+    }
+
+    this.importing = true
+    this.setAuth({ phase: 'exchanging', message: '正在验证 refresh_token 并换取登录态…', accountId: target.id, startedAt: this.now() })
+    const client = this.resolveClient()
+
+    try {
+      const tokens = await refreshAccessToken({
+        refreshToken,
+        client,
+        fetchImpl: this.fetchImpl,
+        now: this.now,
+      })
+      if (this.disposed) throw new Error('插件已停止，导入已取消')
+
+      const finalTokens: TokenSet = {
+        ...tokens,
+        refreshToken: tokens.refreshToken ?? refreshToken,
+      }
+      const email = await fetchUserEmail(finalTokens.accessToken, this.fetchImpl)
+
+      if (target.kind === 'relogin') {
+        this.syncFromDisk()
+        if (!this.file.accounts.some((row) => row.id === target.id)) {
+          throw new Error('目标账号已删除，导入已取消')
+        }
+      }
+
+      let tokenHome = target.staging ?? target.home
+      await mkdir(join(tokenHome, '.gemini'), { recursive: true })
+      await writeCliTokenFile(tokenHome, finalTokens)
+
+      if (target.kind === 'add') {
+        await rm(target.home, { recursive: true, force: true }).catch(() => undefined)
+        await mkdir(this.baseDir, { recursive: true })
+        await rename(target.staging as string, target.home)
+        tokenHome = target.home
+      }
+
+      let credNote: string | undefined
+      try {
+        await this.writeCredentials({ home: tokenHome, client, tokens: finalTokens })
+      } catch (error) {
+        credNote = redactSensitiveText(error instanceof Error ? error.message : String(error))
+      }
+
+      let autoActivated = false
+      if (target.kind === 'add') {
+        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !this.tokenExists(this.homeDir, false) && this.readKeyring) {
+          await this.refreshSystemReady(true)
+        }
+        autoActivated = this.commitNewAccount(target, tokenHome, email)
+      } else {
+        this.syncFromDisk()
+        const record = this.file.accounts.find((row) => row.id === target.id)
+        if (!record) throw new Error('目标账号已删除，导入已取消')
+        if (email) record.email = email
+        this.persist()
+      }
+
+      this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
+      const doneMessage = credNote
+        ? `RT 导入成功，但 ACP 登录态写入失败：${credNote}`
+        : autoActivated
+          ? 'RT 导入成功，已切换到该账号'
+          : 'RT 导入成功；点「使用此账号」切换'
+      this.setAuth({ phase: 'done', message: doneMessage, accountId: target.id })
+      this.emitChange({ kind: 'login', accountId: target.id })
+      return { snapshot: this.snapshot(), message: doneMessage }
+    } catch (error) {
+      if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+      if (!this.disposed) {
+        this.setAuth({ phase: 'failed', message, accountId: target.id })
+        this.log?.warn?.('antigravity-acp: RT 导入失败', message)
+      }
+      throw new Error(message)
+    } finally {
+      this.importing = false
+    }
   }
 
   async cancelLogin(): Promise<AccountActionResult> {

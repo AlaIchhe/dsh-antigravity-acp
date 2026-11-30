@@ -4,6 +4,10 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.2.3 · 2026-11-30（新增账号登录支持 Refresh Token 导入）
+
+- **新增：通过 Refresh Token（RT）导入账号**（[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/client/remote.ts](../src/client/remote.ts)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)）：设置页「账号」标签顶部新增「导入 RT」入口，支持粘贴纯 `refresh_token`、`refresh_token=...` 键值行，以及平铺或嵌套 `token.{...}` 的 JSON 文件（如 `antigravity-oauth-token` / `acp_token.json`）；后端通过 Google OAuth token 端点换发 `access_token` 校验有效性并自动拉取账号邮箱，以 0600 原子落盘隔离账号凭据并在当前账号未就绪时自动激活；同步补齐中英文词条与单元测试（[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts)、[tests/settings-and-shared.test.ts](../tests/settings-and-shared.test.ts)）。
+
 ## 1.2.2 · 2026-11-30（模型展示分组与额度匹配改为上游驱动，修复 Argon 等子系列无独立额度组时显示未知）
 
 - **重构：解耦模型展示分组与上游额度池匹配**（[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/client/settings/ModelsTab.tsx](../src/client/settings/ModelsTab.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：移除硬编码的 `MODEL_GROUPS`（`gemini`/`claude`/`argon`）白名单；设置页模型列表改用 `modelDisplayGroup()` 按厂商/主前缀动态归类（`gemini-4-argon` 归入 `Gemini`，未知前缀自动成组）；`groupedQuotas()` 改为完全以上游返回的 `groups` 为准并保留空窗口组以便排障。

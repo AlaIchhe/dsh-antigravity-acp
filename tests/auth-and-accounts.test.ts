@@ -24,7 +24,7 @@ import {
 } from '../src/auth/token-store.js'
 import { fetchQuotaSnapshot, parseQuotaSummary } from '../src/auth/code-assist.js'
 import { isContainedDir, loadAccountsFile, saveAccountsFile } from '../src/accounts/store.js'
-import { AccountsManager } from '../src/accounts/manager.js'
+import { AccountsManager, extractRefreshTokenInput } from '../src/accounts/manager.js'
 import { SYSTEM_ACCOUNT_ID } from '../src/accounts/types.js'
 import {
   createRealProxiedFetch,
@@ -121,6 +121,66 @@ describe('auth & accounts domain (pure invariants)', () => {
       await manager.remove('acc_disposable')
       expect(manager.active().id).toBe(SYSTEM_ACCOUNT_ID)
       await expect(manager.remove(SYSTEM_ACCOUNT_ID)).rejects.toThrow('系统账号不可删除')
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('imports accounts via refresh_token (raw, kv, JSON) and validates/persists credentials', async () => {
+    expect(extractRefreshTokenInput('1//0e-raw-refresh-token')).toBe('1//0e-raw-refresh-token')
+    expect(extractRefreshTokenInput('refresh_token=1//0e-kv-token')).toBe('1//0e-kv-token')
+    expect(extractRefreshTokenInput(JSON.stringify({ refresh_token: '1//0e-flat-json' }))).toBe('1//0e-flat-json')
+    expect(extractRefreshTokenInput(JSON.stringify({ token: { refresh_token: '1//0e-nested-json' } }))).toBe('1//0e-nested-json')
+    expect(() => extractRefreshTokenInput('   ')).toThrow()
+    expect(() => extractRefreshTokenInput('{"access_token":"only"}')).toThrow('refresh_token')
+    expect(() => extractRefreshTokenInput('{bad json')).toThrow('JSON')
+
+    const baseDir = makeTemp('agy-rt-accounts-')
+    const sysHome = makeTemp('agy-rt-syshome-')
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/token')) {
+        return new Response(JSON.stringify({
+          access_token: 'ya29.imported-access-token',
+          expires_in: 3600,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/userinfo')) {
+        return new Response(JSON.stringify({ email: 'imported@example.com' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const manager = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      fetchImpl: fakeFetch,
+      randomId: () => 'acc_rt_1',
+    })
+    try {
+      const outcome = await manager.importRefreshToken({
+        mode: 'add',
+        alias: 'RT Work',
+        refreshToken: JSON.stringify({ token: { refresh_token: '1//0e-valid-rt-value' } }),
+      })
+      expect(outcome.snapshot.auth.phase).toBe('done')
+      expect(outcome.snapshot.activeAccountId).toBe('acc_rt_1')
+      const added = outcome.snapshot.accounts.find((a) => a.id === 'acc_rt_1')
+      expect(added).toMatchObject({ alias: 'RT Work', email: 'imported@example.com', ready: true, active: true })
+
+      const resolved = manager.resolve('acc_rt_1')
+      const cliTokenRaw = JSON.parse(readFileSync(join(resolved!.home, ...CLI_TOKEN_SUBPATH), 'utf8')) as { token?: { refresh_token?: string } }
+      expect(cliTokenRaw.token?.refresh_token).toBe('1//0e-valid-rt-value')
+
+      // 系统账号不可通过 RT 覆盖
+      await expect(manager.importRefreshToken({
+        mode: 'relogin',
+        id: SYSTEM_ACCOUNT_ID,
+        refreshToken: '1//0e-valid-rt-value',
+      })).rejects.toThrow('系统账号')
     } finally {
       await manager.dispose()
     }

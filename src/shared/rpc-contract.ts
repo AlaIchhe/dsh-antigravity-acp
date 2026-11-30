@@ -150,6 +150,13 @@ export interface StartLoginRequest {
   alias?: string
 }
 
+export interface ImportRefreshTokenRequest {
+  mode?: 'add' | 'relogin'
+  id?: string
+  alias?: string
+  refreshToken: string
+}
+
 export interface SubmitCallbackRequest {
   callbackUrl: string
 }
@@ -216,6 +223,25 @@ export function parseStartLoginRequest(value: unknown): StartLoginRequest {
     mode: value.mode,
     ...(id === undefined ? {} : { id: id.trim() }),
     ...(alias === undefined ? {} : { alias: alias.slice(0, 80) }),
+  }
+}
+
+export function parseImportRefreshTokenRequest(value: unknown): ImportRefreshTokenRequest {
+  if (!isRecord(value)) throw new TypeError('Invalid ImportRefreshTokenRequest')
+  const mode = value.mode === undefined ? 'add' : value.mode
+  if (mode !== 'add' && mode !== 'relogin') throw new TypeError('Invalid ImportRefreshTokenRequest.mode')
+  const { id, alias, refreshToken } = value
+  if (id !== undefined && (typeof id !== 'string' || !id.trim())) throw new TypeError('Invalid ImportRefreshTokenRequest.id')
+  if (alias !== undefined && typeof alias !== 'string') throw new TypeError('Invalid ImportRefreshTokenRequest.alias')
+  if (mode === 'relogin' && !id) throw new TypeError('ImportRefreshTokenRequest.id is required for relogin')
+  if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
+    throw new TypeError('Invalid ImportRefreshTokenRequest.refreshToken')
+  }
+  return {
+    mode,
+    ...(id === undefined ? {} : { id: id.trim() }),
+    ...(alias === undefined ? {} : { alias: alias.slice(0, 80) }),
+    refreshToken: refreshToken.slice(0, 8192),
   }
 }
 
@@ -292,6 +318,11 @@ export const ANTIGRAVITY_REMOTE_INVOCATIONS: readonly InvocationDescriptor[] = [
   directMethod(
     'startAccountLogin',
     strictCodec(`${PACKAGE_NAME}#StartLoginRequest`, parseStartLoginRequest),
+    accountsResultCodec,
+  ),
+  directMethod(
+    'importAccountRefreshToken',
+    strictCodec(`${PACKAGE_NAME}#ImportRefreshTokenRequest`, parseImportRefreshTokenRequest),
     accountsResultCodec,
   ),
   directMethod(

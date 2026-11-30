@@ -16,6 +16,7 @@ import {
   REMOTE_SERVICE_NAME,
   matchSettingsNamespace,
   parseAccountIdRequest,
+  parseImportRefreshTokenRequest,
   parseReadQuotaRequest,
   parseStartLoginRequest,
   parseSubmitCallbackRequest,
@@ -70,6 +71,7 @@ describe('v1.0 settings schema & shared contracts', () => {
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/listModels`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/listAccounts`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/startAccountLogin`,
+      `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/importAccountRefreshToken`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/submitAccountCallback`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/cancelAccountLogin`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/activateAccount`,
@@ -84,6 +86,7 @@ describe('v1.0 settings schema & shared contracts', () => {
       listModels: 1,
       listAccounts: 0,
       startAccountLogin: 1,
+      importAccountRefreshToken: 1,
       submitAccountCallback: 1,
       cancelAccountLogin: 0,
       activateAccount: 1,
@@ -94,6 +97,13 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(() => parseReadQuotaRequest({ force: 'yes' })).toThrow(TypeError)
     expect(() => parseStartLoginRequest({ mode: 'relogin' })).toThrow(TypeError)
     expect(parseStartLoginRequest({ mode: 'add', alias: 'Work' })).toEqual({ mode: 'add', alias: 'Work' })
+    expect(parseImportRefreshTokenRequest({ alias: 'Imported', refreshToken: '1//0e-test-token' })).toEqual({
+      mode: 'add',
+      alias: 'Imported',
+      refreshToken: '1//0e-test-token',
+    })
+    expect(() => parseImportRefreshTokenRequest({ refreshToken: '   ' })).toThrow(TypeError)
+    expect(() => parseImportRefreshTokenRequest({ mode: 'relogin', refreshToken: '1//0e-test-token' })).toThrow(TypeError)
     expect(parseAccountIdRequest({ id: ' acc_1 ' })).toEqual({ id: 'acc_1' })
     expect(() => parseSubmitCallbackRequest({})).toThrow(TypeError)
   })

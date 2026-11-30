@@ -12,6 +12,7 @@ import {
 import type {
   AccountIdRequest,
   AccountsResult,
+  ImportRefreshTokenRequest,
   InstallCliResult,
   ListModelsRequest,
   ModelsResult,
@@ -68,6 +69,7 @@ interface RawRemoteFace {
   listModels?(req?: ListModelsRequest): Promise<unknown>
   listAccounts?(): Promise<unknown>
   startAccountLogin?(req: StartLoginRequest): Promise<unknown>
+  importAccountRefreshToken?(req: ImportRefreshTokenRequest): Promise<unknown>
   submitAccountCallback?(req: SubmitCallbackRequest): Promise<unknown>
   cancelAccountLogin?(): Promise<unknown>
   activateAccount?(req: AccountIdRequest): Promise<unknown>
@@ -89,6 +91,7 @@ export interface AntigravityClientApi {
   listModels(force?: boolean): Promise<ModelsResult>
   listAccounts(): Promise<AccountsResult>
   startAccountLogin(req: StartLoginRequest): Promise<AccountsResult>
+  importAccountRefreshToken(req: ImportRefreshTokenRequest): Promise<AccountsResult>
   submitAccountCallback(callbackUrl: string): Promise<AccountsResult>
   cancelAccountLogin(): Promise<AccountsResult>
   activateAccount(id: string): Promise<AccountsResult>
@@ -160,6 +163,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
     listAccounts: () => call<AccountsResult>((face) => face.listAccounts?.()),
     startAccountLogin: (req) => call<AccountsResult>((face) => face.startAccountLogin?.(req)),
+    importAccountRefreshToken: (req) => call<AccountsResult>((face) => face.importAccountRefreshToken?.(req)),
     submitAccountCallback: (callbackUrl) => call<AccountsResult>((face) => face.submitAccountCallback?.({ callbackUrl })),
     cancelAccountLogin: () => call<AccountsResult>((face) => face.cancelAccountLogin?.()),
     activateAccount: (id) => call<AccountsResult>((face) => face.activateAccount?.({ id })),

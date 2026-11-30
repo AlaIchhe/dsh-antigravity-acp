@@ -87,6 +87,8 @@ export function AccountsTab({
   const [notice, setNotice] = React.useState<{ kind: 'ok' | 'error' | 'busy'; text: string } | null>(null)
   const [newAlias, setNewAlias] = React.useState('')
   const [callbackUrl, setCallbackUrl] = React.useState('')
+  const [showRtImport, setShowRtImport] = React.useState(false)
+  const [refreshTokenInput, setRefreshTokenInput] = React.useState('')
   const [copiedState, setCopiedState] = React.useState<'idle' | 'copied' | 'failed'>('idle')
   const [installingCli, setInstallingCli] = React.useState(false)
   const aliveRef = React.useRef(true)
@@ -219,10 +221,17 @@ export function AccountsTab({
           onClick={() => {
             const alias = newAlias.trim()
             setNewAlias('')
+            setShowRtImport(false)
             void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }))
           }}
         >
           {t('accounts.addLogin')}
+        </Button>
+        <Button
+          disabled={busy || authInFlight}
+          onClick={() => setShowRtImport((open) => !open)}
+        >
+          {t('accounts.importRt')}
         </Button>
         {state && !state.cliInstalled ? (
           <Button disabled={installingCli} onClick={() => { void handleInstallCli() }}>
@@ -230,6 +239,58 @@ export function AccountsTab({
           </Button>
         ) : null}
       </div>
+
+      {showRtImport && !authInFlight ? (
+        <Card aria-label={t('accounts.importRtTitle')}>
+          <div style={{ display: 'grid', gap: '8px' }}>
+            <strong style={{ fontSize: '12px' }}>{t('accounts.importRtTitle')}</strong>
+            <span className="dpui-field-desc">{t('accounts.importRtHint')}</span>
+            <div className="dpui-row">
+              <TextInput
+                type="password"
+                autoComplete="off"
+                style={{ flex: '1 1 220px', width: 'auto' }}
+                placeholder={t('accounts.importRtPlaceholder')}
+                value={refreshTokenInput}
+                disabled={busy}
+                onChange={(e) => setRefreshTokenInput(e.target.value)}
+              />
+              <Button
+                variant="primary"
+                disabled={!refreshTokenInput.trim() || busy || authInFlight}
+                onClick={() => {
+                  const alias = newAlias.trim()
+                  const rt = refreshTokenInput.trim()
+                  void runAction(async () => {
+                    const next = await api.importAccountRefreshToken({
+                      mode: 'add',
+                      ...(alias ? { alias } : {}),
+                      refreshToken: rt,
+                    })
+                    if (aliveRef.current) {
+                      setNewAlias('')
+                      setRefreshTokenInput('')
+                      setShowRtImport(false)
+                    }
+                    return next
+                  }, true)
+                }}
+              >
+                {t('accounts.importRtSubmit')}
+              </Button>
+              <Button
+                disabled={busy}
+                onClick={() => {
+                  setRefreshTokenInput('')
+                  setShowRtImport(false)
+                }}
+              >
+                {t('accounts.importRtCancel')}
+              </Button>
+            </div>
+          </div>
+        </Card>
+      ) : null}
 
       {authInFlight ? (
         <Card aria-label={t('accounts.authInProgress')}>

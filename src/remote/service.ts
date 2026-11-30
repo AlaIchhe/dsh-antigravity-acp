@@ -11,6 +11,7 @@ import {
   PACKAGE_NAME,
   REMOTE_SERVICE_NAME,
   parseAccountIdRequest,
+  parseImportRefreshTokenRequest,
   parseListModelsRequest,
   parseReadQuotaRequest,
   parseStartLoginRequest,
@@ -20,6 +21,7 @@ import type {
   AccountIdRequest,
   AccountsResult,
   CreditsSnapshot,
+  ImportRefreshTokenRequest,
   InstallCliResult,
   ListModelsRequest,
   ModelsResult,
@@ -132,6 +134,12 @@ export class AntigravityRemoteService extends TypertRemoteService {
   async startAccountLogin(request?: StartLoginRequest): Promise<AccountsResult> {
     const parsed = parseStartLoginRequest(request)
     const outcome = await this._options.accounts.startLogin(parsed)
+    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+  }
+
+  async importAccountRefreshToken(request?: ImportRefreshTokenRequest): Promise<AccountsResult> {
+    const parsed = parseImportRefreshTokenRequest(request)
+    const outcome = await this._options.accounts.importRefreshToken(parsed)
     return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
   }
 
