@@ -4,6 +4,10 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.2.6 · 2026-12-01（升级 dsh-provider-ui 至 ^0.2.0 并重建客户端产物）
+
+- **依赖升级**：将 `dsh-provider-ui` 由 `^0.1.0`（锁 `0.1.0`）升级至 `^0.2.0`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），客户端打包产物 `dist/client.js` 同步纳入 `0.2.0` 共享样式热升级（`PROVIDER_UI_STYLE_REVISION`）、`ComposerQuotaPill` 视口翻转与 `Escape` 焦点还原、`ConfirmButton` / `Tabs` 键盘无障碍与 `ModelList` 增强。
+
 ## 1.2.5 · 2026-12-01（深化 agy acp 1.5+ 协议能力利用：systemPrompt.append、MCP listChanged、availableModels 直采与 disableBuiltInTools）
 
 - **优化：常规对话与一次性请求统一走 `_meta.antigravity.systemPrompt.append`**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：新增 `buildSystemPromptAppend()`，将显式 `options.system`、DSH 主循环的前导 `role === 'system'` 消息以及 `<dsh-tool-policy>`、`<dsh-tool-signatures>` 一并提升至 ACP system 槽，保持系统级指令优先级且不再挤占 `USER_INPUT` 的 150 KB 冷重放预算（真机 `agy 1.5.21` 实测跨进程 `session/resume` 后保持生效）。
