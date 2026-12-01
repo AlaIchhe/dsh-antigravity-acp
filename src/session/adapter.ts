@@ -50,6 +50,7 @@ import {
   buildToolResultContent,
   hasPriorConversation,
   hasPriorProviderConversation,
+  lastAssistantFromOtherProvider,
 } from './transcript.js'
 import type { ImageReader } from './transcript.js'
 import { AGY_TURN_ERROR, PromptTurn } from './turn-runner.js'
@@ -345,6 +346,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         options,
         hasPriorHistory: priorProviderHistory,
         isSeededSession,
+        lastAssistantForeign: options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, options.provider),
         resumeEnabled: settings.resumeSessions !== false,
         hasValidBridgeScope: (k) => this.#bridge.hasScope(k),
         currentAccountId: account?.id,
@@ -504,7 +506,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         promptContent = await buildDeltaPrompt(delta, imageOpts)
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
-        promptContent = await buildFullPrompt(systemBlock, options.messages, tools, imageOpts)
+        promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
+          ...imageOpts,
+          onBudget: (report) => {
+            this.#options.log?.warn(
+              `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
+              + `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条`,
+            )
+          },
+        })
       }
     } catch (error) {
       this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')

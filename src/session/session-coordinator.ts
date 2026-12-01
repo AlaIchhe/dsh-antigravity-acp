@@ -173,6 +173,8 @@ export class SessionCoordinator {
     options: GenerateOptions
     hasPriorHistory: boolean
     isSeededSession?: boolean
+    /** 最近一条 assistant 回复明确来自其它 provider（见 `lastAssistantFromOtherProvider`）。 */
+    lastAssistantForeign?: boolean
     resumeEnabled: boolean
     hasValidBridgeScope: (key: string) => boolean
     currentAccountId?: string
@@ -184,6 +186,7 @@ export class SessionCoordinator {
       options,
       hasPriorHistory,
       isSeededSession = false,
+      lastAssistantForeign = false,
       resumeEnabled,
       hasValidBridgeScope,
       currentAccountId,
@@ -264,6 +267,10 @@ export class SessionCoordinator {
     if (!entry) {
       if (isSeededSession) {
         return { kind: 'reset-fresh', reason: '分叉会话首次接入 ACP，按新会话开始（历史保留）' }
+      }
+      if (lastAssistantForeign) {
+        // 切回场景：上一条回复明确来自其它 provider，ACP 侧不存在需要对齐的输出，冷重放安全。
+        return { kind: 'reset-fresh', reason: '从其它 provider 切回且缺少会话映射，按新会话继续（历史保留）' }
       }
       return { kind: 'unrecoverable', reason: '没有可用的会话映射' }
     }

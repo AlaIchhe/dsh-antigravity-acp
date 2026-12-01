@@ -89,6 +89,25 @@ export function hasPriorProviderConversation(
   return !hasAssistant && messages.some((message) => message.role === 'tool')
 }
 
+/**
+ * 最近一条 assistant 回复是否**明确**来自其它 provider（`source.provider` 为非空字符串且不等于当前 provider）。
+ *
+ * 用于 Gemini → 其它 provider → Gemini 的切回：期间 ACP 会话从未看到外部回复，即使映射缺失也可以安全
+ * `reset-fresh` 冷重放。来源不明（无 source / 空 provider）一律返回 `false`，保留原有不可恢复保护。
+ */
+export function lastAssistantFromOtherProvider(
+  messages: readonly RequestMessage[],
+  provider: string,
+): boolean {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (!message || message.role !== 'assistant') continue
+    const src = (message as { readonly source?: { readonly provider?: unknown } }).source
+    return typeof src?.provider === 'string' && src.provider !== '' && src.provider !== provider
+  }
+  return false
+}
+
 export function encodeMessage(message: RequestMessage): string {
   const payload = message.role === 'tool'
     ? { toolCallId: message.toolCallId, isError: message.isError === true, content: message.content }
@@ -170,18 +189,142 @@ async function appendMessageContent(
   }
 }
 
+/**
+ * 冷重放（`buildFullPrompt`）单次发送的 UTF-8 字节预算。
+ *
+ * `agy acp` 单次 `USER_INPUT` 约 178 KB 起会从尾部静默截断（claims #37），截掉的恰是最近几轮与
+ * `<dsh-current-request>`。按 UTF-8 字节计（≥ 字符数）并留出余量，保证当前请求必定送达。
+ */
+export const FULL_PROMPT_BYTE_BUDGET = 150_000
+
+export interface FullPromptBudgetReport {
+  /** 裁剪前文本总字节数。 */
+  originalBytes: number
+  /** 裁剪后文本总字节数。 */
+  finalBytes: number
+  /** 被替换为省略标记的工具结果条数。 */
+  elidedToolResults: number
+  /** 被整体省略的较早消息条数。 */
+  droppedMessages: number
+}
+
+export interface FullPromptOptions extends ImageContentOptions {
+  /** 覆盖默认字节预算（测试用）；`Infinity` 关闭裁剪。 */
+  byteBudget?: number
+  onBudget?: (report: FullPromptBudgetReport) => void
+}
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+function elidedToolMessage(message: RequestMessage, originalBytes: number): RequestMessage {
+  return {
+    ...message,
+    content: [{
+      type: 'text',
+      text: `[DSH 冷重放字节预算：已省略这条较早的工具结果（原约 ${originalBytes} 字节）。如仍需要，请重新调用工具获取。]`,
+    }],
+  } as RequestMessage
+}
+
+function droppedMarker(count: number): RequestMessage {
+  return {
+    role: 'user',
+    content: [{
+      type: 'text',
+      text: `[DSH 冷重放字节预算：此处已省略 ${count} 条更早的对话消息，仅保留系统约束、近期对话与当前请求。]`,
+    }],
+  } as unknown as RequestMessage
+}
+
+/**
+ * 在字节预算内挑选要重放的消息：
+ * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
+ * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
+ * 3. 仍超出再省略当前请求之后（本轮）较早的工具结果，最后一条工具结果保留。
+ * 系统消息、最新用户请求及其后的 assistant 消息永不丢弃；短对话原样返回。
+ */
+export function fitMessagesToBudget(
+  messages: readonly RequestMessage[],
+  fixedBytes: number,
+  budget: number,
+): { messages: RequestMessage[]; report: FullPromptBudgetReport } {
+  const sizes = messages.map((message) => utf8Bytes(encodeMessage(message)))
+  const originalBytes = fixedBytes + sizes.reduce((sum, size) => sum + size, 0)
+  const report: FullPromptBudgetReport = { originalBytes, finalBytes: originalBytes, elidedToolResults: 0, droppedMessages: 0 }
+  if (!Number.isFinite(budget) || originalBytes <= budget) return { messages: [...messages], report }
+
+  const latest = latestUserRequest(messages)
+  const latestIndex = latest ? messages.lastIndexOf(latest) : messages.length
+  const working: (RequestMessage | undefined)[] = [...messages]
+  const workingSizes = [...sizes]
+  let total = originalBytes
+  const markerBytes = utf8Bytes(encodeMessage(droppedMarker(9999)))
+
+  const elide = (index: number): void => {
+    const message = working[index]
+    if (!message || message.role !== 'tool') return
+    const replaced = elidedToolMessage(message, workingSizes[index] ?? 0)
+    const size = utf8Bytes(encodeMessage(replaced))
+    if (size >= (workingSizes[index] ?? 0)) return
+    total -= (workingSizes[index] ?? 0) - size
+    working[index] = replaced
+    workingSizes[index] = size
+    report.elidedToolResults += 1
+  }
+
+  for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
+
+  let dropped = 0
+  for (let index = 0; index < latestIndex && total + (dropped > 0 ? markerBytes : 0) > budget; index += 1) {
+    const message = working[index]
+    if (!message || message.role === 'system') continue
+    total -= workingSizes[index] ?? 0
+    working[index] = undefined
+    dropped += 1
+  }
+  if (dropped > 0) total += markerBytes
+
+  let lastTool = -1
+  for (let index = messages.length - 1; index > latestIndex; index -= 1) {
+    if (messages[index]?.role === 'tool') { lastTool = index; break }
+  }
+  for (let index = latestIndex + 1; index < lastTool && total > budget; index += 1) elide(index)
+
+  const result: RequestMessage[] = []
+  let markerInserted = false
+  for (const message of working) {
+    if (message === undefined) {
+      if (!markerInserted && dropped > 0) {
+        result.push(droppedMarker(dropped))
+        markerInserted = true
+      }
+      continue
+    }
+    result.push(message)
+  }
+  report.droppedMessages = dropped
+  report.finalBytes = total
+  return { messages: result, report }
+}
+
 export async function buildFullPrompt(
   system: string | undefined,
   messages: readonly RequestMessage[],
   tools: readonly ToolSchema[],
-  options: ImageContentOptions,
+  options: FullPromptOptions,
 ): Promise<ContentBlock[]> {
   const content = buildHeaderBlocks(system, tools)
   if (hasPriorConversation(messages)) {
     content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
   }
-  await appendMessageContent(content, messages, options)
   const current = currentRequestBlock(messages)
+  const fixedBytes = [...content, ...(current ? [current] : [])]
+    .reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
+  const fitted = fitMessagesToBudget(messages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
+  if (fitted.report.elidedToolResults > 0 || fitted.report.droppedMessages > 0) options.onBudget?.(fitted.report)
+  await appendMessageContent(content, fitted.messages, options)
   if (current) content.push(current)
   return content
 }

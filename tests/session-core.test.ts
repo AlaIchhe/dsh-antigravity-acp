@@ -35,7 +35,13 @@ import {
   routeSystemFingerprint,
 } from '../src/session/session-reuse.js'
 import { createFileSessionStore, pruneSessionMap, readSessionMap, writeSessionMap } from '../src/session/session-store.js'
-import { hasPriorConversation, hasPriorProviderConversation } from '../src/session/transcript.js'
+import {
+  buildFullPrompt,
+  hasPriorConversation,
+  hasPriorProviderConversation,
+  lastAssistantFromOtherProvider,
+  parsePromptTranscript,
+} from '../src/session/transcript.js'
 import { describeUpstreamErrorNotice } from '../src/session/turn-runner.js'
 import { TurnUsageAccounting } from '../src/session/usage-accounting.js'
 
@@ -580,6 +586,67 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     await idleAdapter.dispose()
     await store1.close()
     await restartedStore.close()
+  })
+
+  it('issue #6: switch-back without mapping resets only for explicit foreign last reply; cold replay respects byte budget', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-issue6-'))
+    dirs.push(dir)
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
+    const agyA1 = createAssistantMessage({
+      content: [{ type: 'text', text: 'from agy' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const foreignA2 = createAssistantMessage({
+      content: [{ type: 'text', text: 'from deepseek' }],
+      source: { provider: 'deepseek', model: 'deepseek-flash' },
+    })
+    const plainA = { ...agyA1, content: [{ type: 'text', text: 'unknown source' }], source: undefined } as unknown as RequestMessage
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'switch' }], source: { kind: 'user' } })
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'back to gemini' }], source: { kind: 'user' } })
+
+    expect(lastAssistantFromOtherProvider([u1, agyA1, u2, foreignA2, u3], 'antigravity-acp')).toBe(true)
+    expect(lastAssistantFromOtherProvider([u1, foreignA2, u2, agyA1, u3], 'antigravity-acp')).toBe(false)
+    expect(lastAssistantFromOtherProvider([u1, agyA1, u2, plainA, u3], 'antigravity-acp')).toBe(false)
+
+    const coord = new SessionCoordinator('/work', createFileSessionStore(dir))
+    const options: GenerateOptions = { provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, agyA1, u2, foreignA2, u3] }
+    const base = { key: 'switch-back::chat', options, hasPriorHistory: true, hasValidBridgeScope: () => true }
+    expect(await coord.decide({ ...base, resumeEnabled: true, lastAssistantForeign: true })).toMatchObject({ kind: 'reset-fresh' })
+    expect(await coord.decide({ ...base, resumeEnabled: true, lastAssistantForeign: false })).toMatchObject({ kind: 'unrecoverable' })
+    expect(await coord.decide({ ...base, resumeEnabled: false, lastAssistantForeign: true })).toMatchObject({ kind: 'unrecoverable' })
+
+    // 字节预算：短对话不裁剪
+    const imageOpts = { supported: false }
+    const short = await buildFullPrompt('sys', [u1, agyA1, u3], [], { ...imageOpts, byteBudget: 10_000 })
+    expect(parsePromptTranscript(short).entries).toHaveLength(3)
+
+    // 长历史：大段旧工具输出被显式标记省略，两条助手回复与当前请求保留
+    const big = 'x'.repeat(40_000)
+    const callA = createAssistantMessage({
+      content: [{ type: 'text', text: 'calling tool' }, { type: 'tool-call', id: ToolCallId('t1'), name: 'read', input: {} } as never],
+      source: { provider: 'deepseek', model: 'deepseek-flash' },
+    })
+    const toolR = createToolResultMessage({ callId: ToolCallId('t1'), content: [{ type: 'text', text: big }], isError: false })
+    const history = [u1, agyA1, u2, callA, toolR, foreignA2, u3]
+    let report: unknown
+    const blocks = await buildFullPrompt('sys', history, [], { ...imageOpts, byteBudget: 20_000, onBudget: (r) => { report = r } })
+    const texts = blocks.flatMap((b) => (b.type === 'text' ? [b.text] : []))
+    const joined = texts.join('')
+    expect(Buffer.byteLength(joined, 'utf8')).toBeLessThanOrEqual(20_000)
+    expect(joined).toContain('已省略这条较早的工具结果')
+    expect(joined).toContain('from agy')
+    expect(joined).toContain('from deepseek')
+    expect(texts.at(-1)).toContain('back to gemini')
+    expect(report).toMatchObject({ elidedToolResults: 1, droppedMessages: 0 })
+
+    // 仍超出时整条省略最早消息并插入说明，当前请求不丢
+    const longA = createAssistantMessage({ content: [{ type: 'text', text: 'y'.repeat(30_000) }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const trimmed = await buildFullPrompt('sys', [u1, longA, u2, foreignA2, u3], [], { ...imageOpts, byteBudget: 5_000 })
+    const trimmedText = trimmed.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('')
+    expect(trimmedText).toContain('条更早的对话消息')
+    expect(trimmedText).not.toContain('y'.repeat(100))
+    expect(trimmedText).toContain('from deepseek')
+    expect(trimmedText).toContain('back to gemini')
   })
 
   it('prunes sessions.json by maxEntries/TTL and serializes CatalogStore cache writes after disk load', async () => {
