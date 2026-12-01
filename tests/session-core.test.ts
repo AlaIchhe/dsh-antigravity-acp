@@ -391,7 +391,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect((await store.resolveModel('antigravity-acp', 'gpt-oss-120b-medium')).context?.contextWindow).toBe(128_000)
 
     // 兜底值不得写入 catalog.json 伪装为实测值
-    await new Promise((r) => setTimeout(r, 30))
+    await store.flush()
     const savedBefore = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
       models: Array<{ id: string; contextWindow?: number }>
     }
@@ -400,7 +400,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     // 一旦收到上游实测 usage_update.size，立刻覆盖兜底并持久化
     store.noteContextWindow('claude-sonnet-5-5', 1_000_000)
     expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(1_000_000)
-    await new Promise((r) => setTimeout(r, 30))
+    await store.flush()
     const reloaded = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
     expect((await reloaded.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(1_000_000)
   })
