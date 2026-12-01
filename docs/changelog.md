@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.2.4 · 2026-12-01（修复跨 Provider 切回 Gemini 缺映射无法续聊、长历史冷重放截断丢失中间回复）
+
+- **修复（[#6](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/6)）：Gemini → 其它 provider → Gemini 切回时缺少会话映射不再报 `AGY_SESSION_UNRECOVERABLE`**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：新增 `lastAssistantFromOtherProvider()`，仅当最近一条助手回复的 `source.provider` 明确为其它 provider 时，映射缺失改走 `reset-fresh`（历史保留）；同 provider、来源不明、关闭 `resumeSessions` 的不可恢复保护保持不变。
+- **修复：冷重放引入 150 KB UTF-8 字节预算**（[src/session/transcript.ts](../src/session/transcript.ts)）：`buildFullPrompt` 超预算时依次显式省略较早的工具结果、整条省略最早消息（插入省略说明）、最后才省略本轮较早工具结果；系统消息、当前请求及其后回复永不丢弃，短对话不裁剪，避免撞上 `agy acp` 单次 `USER_INPUT` ~178 KB 尾部截断（[docs/claims.md](claims.md) #37）。
+- **测试**：[tests/session-core.test.ts](../tests/session-core.test.ts) 补齐函数级回归；新增真机回归 [tests/real-long-history-switchback.test.ts](../tests/real-long-history-switchback.test.ts)（读取本机 DSH 会话日志，需 `AGY_REAL_ACP=1` 与 `AGY_LONG_HISTORY_SESSION`）：1.09 MB 长历史切回实测 1,124,492 B → 146,503 B，模型可见中间 provider 回复，下一轮原位复用；修复前同场景复现 `AGY_SESSION_UNRECOVERABLE`。
+
 ## 1.2.3 · 2026-11-30（新增账号登录支持 Refresh Token 导入）
 
 - **新增：通过 Refresh Token（RT）导入账号**（[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/client/remote.ts](../src/client/remote.ts)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)）：设置页「账号」标签顶部新增「导入 RT」入口，支持粘贴纯 `refresh_token`、`refresh_token=...` 键值行，以及平铺或嵌套 `token.{...}` 的 JSON 文件（如 `antigravity-oauth-token` / `acp_token.json`）；后端通过 Google OAuth token 端点换发 `access_token` 校验有效性并自动拉取账号邮箱，以 0600 原子落盘隔离账号凭据并在当前账号未就绪时自动激活；同步补齐中英文词条与单元测试（[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts)、[tests/settings-and-shared.test.ts](../tests/settings-and-shared.test.ts)）。
