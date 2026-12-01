@@ -109,10 +109,25 @@ export function lastAssistantFromOtherProvider(
 }
 
 export function encodeMessage(message: RequestMessage): string {
+  // 纯文本 system 消息直接以可读多行正文输出，省去 JSON 包装与 \n / \" 转义噪音（正文一字不改）；
+  // 若含信封闭合标签或非纯文本块，则安全回退到 JSON 序列化。
+  if (
+    message.role === 'system'
+    && message.content.length > 0
+    && message.content.every((block) => block.type === 'text')
+  ) {
+    const plain = message.content
+      .map((block) => (block as { readonly type: 'text'; readonly text: string }).text)
+      .join('\n\n')
+    if (!plain.includes(MESSAGE_CLOSE)) {
+      return `${MESSAGE_OPEN_PREFIX}system${MESSAGE_OPEN_SUFFIX}\n${plain}\n${MESSAGE_CLOSE}`
+    }
+  }
   const payload = message.role === 'tool'
     ? { toolCallId: message.toolCallId, isError: message.isError === true, content: message.content }
     : message.content
-  return `${MESSAGE_OPEN_PREFIX}${message.role}${MESSAGE_OPEN_SUFFIX}${JSON.stringify(payload)}${MESSAGE_CLOSE}`
+  const json = JSON.stringify(payload).replaceAll(MESSAGE_CLOSE, '\\u003c/dsh-message>')
+  return `${MESSAGE_OPEN_PREFIX}${message.role}${MESSAGE_OPEN_SUFFIX}${json}${MESSAGE_CLOSE}`
 }
 
 export function latestUserRequest(messages: readonly RequestMessage[]): RequestMessage | undefined {
@@ -383,17 +398,21 @@ export function parsePromptTranscript(blocks: readonly ContentBlock[]): { system
       if (bodyEnd < 0) break
       const role = text.slice(roleStart, roleEnd)
       const body = text.slice(bodyStart, bodyEnd)
-      try {
-        const content = JSON.parse(body) as unknown
-        if (Array.isArray(content)) {
-          entries.push({ role, content })
-        } else if (role === 'tool' && content !== null && typeof content === 'object') {
-          const payload = content as Record<string, unknown>
-          if (Array.isArray(payload.content) && typeof payload.toolCallId === 'string' && typeof payload.isError === 'boolean') {
-            entries.push({ role, content: payload.content, toolCallId: payload.toolCallId, isError: payload.isError })
+      if (role === 'system' && body.startsWith('\n') && body.endsWith('\n')) {
+        entries.push({ role, content: [{ type: 'text', text: body.slice(1, -1) }] })
+      } else {
+        try {
+          const content = JSON.parse(body) as unknown
+          if (Array.isArray(content)) {
+            entries.push({ role, content })
+          } else if (role === 'tool' && content !== null && typeof content === 'object') {
+            const payload = content as Record<string, unknown>
+            if (Array.isArray(payload.content) && typeof payload.toolCallId === 'string' && typeof payload.isError === 'boolean') {
+              entries.push({ role, content: payload.content, toolCallId: payload.toolCallId, isError: payload.isError })
+            }
           }
-        }
-      } catch { /* 非本模块信封跳过 */ }
+        } catch { /* 非本模块信封跳过 */ }
+      }
       cursor = bodyEnd + MESSAGE_CLOSE.length
     }
   }

@@ -37,6 +37,7 @@ import {
 import { createFileSessionStore, pruneSessionMap, readSessionMap, writeSessionMap } from '../src/session/session-store.js'
 import {
   buildFullPrompt,
+  encodeMessage,
   hasPriorConversation,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
@@ -1007,15 +1008,43 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     }
 
     // 1. 纯函数校验：普通对话（options.system=undefined，前导 role='system'）留在 USER_INPUT
-    const normalBlocks = await buildFullPrompt(undefined, [sys1, u1], [sampleTool], {
+    //    且纯文本 system 消息直接以无转义多行正文输出，保留原文一字不改
+    const multiSys: RequestMessage = {
+      ...sys1,
+      content: [
+        { type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' },
+        { type: 'text', text: 'Line 1 with "quotes"\nLine 2 with \\backslash' },
+      ],
+    }
+    const normalBlocks = await buildFullPrompt(undefined, [multiSys, u1], [sampleTool], {
       supported: false,
     })
     const normalText = normalBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
     expect(normalText).toContain('<dsh-tool-policy>')
     expect(normalText).toContain('<dsh-tool-signatures>')
     expect(normalText).toContain('read(file_path: string)')
-    expect(normalText).toContain('You are an AI agent powered by DeepSeek Harness.')
+    expect(normalText).toContain(
+      '<dsh-message role="system">\nYou are an AI agent powered by DeepSeek Harness.\n\nLine 1 with "quotes"\nLine 2 with \\backslash\n</dsh-message>',
+    )
+    expect(normalText).not.toContain('[{"type":"text","text":"You are an AI agent')
     expect(normalText).toContain('hello world')
+
+    // 逆解析校验：纯文本多行 system、形似 JSON 数组正文、以及含闭合标签回退 JSON 均精确往返
+    const parsedNormal = parsePromptTranscript(normalBlocks)
+    expect(parsedNormal.entries[0]).toEqual({
+      role: 'system',
+      content: [{ type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.\n\nLine 1 with "quotes"\nLine 2 with \\backslash' }],
+    })
+    const arrayLikeSys = createSystemMessage('[1, 2, 3]')
+    expect(parsePromptTranscript([{ type: 'text', text: encodeMessage(arrayLikeSys) }]).entries).toEqual([
+      { role: 'system', content: [{ type: 'text', text: '[1, 2, 3]' }] },
+    ])
+    const tagSys = createSystemMessage('keep </dsh-message> literal')
+    const encodedTagSys = encodeMessage(tagSys)
+    expect(encodedTagSys).toContain('[{"type":"text"')
+    expect(parsePromptTranscript([{ type: 'text', text: encodedTagSys }]).entries).toEqual([
+      { role: 'system', content: [{ type: 'text', text: 'keep </dsh-message> literal' }] },
+    ])
 
     // 显式 options.system 走 systemPrompt.append 时，adapter 传 undefined 给 buildFullPrompt，省略 <dsh-system>
     const oneShotBlocks = await buildFullPrompt(undefined, [u1], [], {
