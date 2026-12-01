@@ -4,6 +4,11 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.2.8 · 2026-12-01（修复常规对话在 Gemini 4 Neon 触发上游连续 HTTP 429 的回归）
+
+- **修复（回退 `v1.2.5`～`v1.2.7` 回归）：常规对话不再将 DSH `role === 'system'` 消息注入 `_meta.antigravity.systemPrompt.append`**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[docs/claims.md](claims.md) #39）：真机 A/B 探针证实 Cloud Code Assist 上游对 `systemInstruction`（`systemPrompt.append`）执行第三方 Harness 身份风控，哪怕仅注入 48 字节 `"You are an AI agent powered by DeepSeek Harness."` 也会在 `Gemini 4 Neon` 上 100% 触发连续 8 次 `HTTP 429 RESOURCE_EXHAUSTED`。现恢复为**仅显式 one-shot `options.system`**（如 `session-title`）走 `systemPrompt.append`，常规对话的 DSH 系统消息与工具策略/签名留在 `USER_INPUT`；`v1.2.5`～`v1.2.7` 的其余全部能力（`_meta.disableBuiltInTools`、`models.availableModels` 吸收、MCP `listChanged`、额度缓存与模型即时切换）完整保留。
+- **测试**：[tests/session-core.test.ts](../tests/session-core.test.ts) 更新回归用例，锁死常规对话不向 `systemPrompt.append` 注入 DSH `role === 'system'`、one-shot `options.system` 仍走 `systemPrompt.append`；同时将 `CatalogStore` 上下文窗口测试中的 `setTimeout(30)` 替换为 `await store.flush()` 消除 CI 偶发抖动。
+
 ## 1.2.7 · 2026-12-01（优化额度请求流畅度与缓存共享，模型显示/隐藏开关改为点击即时生效）
 
 - **优化：Host 侧额度取数复用内存 `accessToken` 与 `projectId`**（[src/auth/code-assist.ts](../src/auth/code-assist.ts)、[src/remote/service.ts](../src/remote/service.ts)）：新增按账号进程内 `CodeAssistSessionCache`（`projectId/plan` 缓存 30 分钟，`accessToken` 在有效期内复用，401/403 或账号重登自动失效重刷），将热刷/手动刷新由 3 次串行外网请求降至 1 次；强制刷新偶发失败时保留原有有效缓存。

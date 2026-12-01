@@ -37,7 +37,6 @@ import {
 import { createFileSessionStore, pruneSessionMap, readSessionMap, writeSessionMap } from '../src/session/session-store.js'
 import {
   buildFullPrompt,
-  buildSystemPromptAppend,
   hasPriorConversation,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
@@ -993,46 +992,44 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     await store.close()
   })
 
-  it('hoists leading system messages, tool policy, and signatures into _meta.antigravity.systemPrompt.append and sends disableBuiltInTools', async () => {
+  it('keeps DSH role=system messages in USER_INPUT (avoiding upstream 429) while routing explicit options.system to _meta.antigravity.systemPrompt.append', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-sysmeta-'))
     dirs.push(dir)
     const store = createFileSessionStore(dir)
     const catalog = new CatalogStore({ cacheDir: dir, acpVersion: '1.5.21' })
 
-    // 1. 纯函数校验：普通对话（options.system=undefined，前导 role='system'）
-    const sys1 = createSystemMessage('DSH harness system instructions.')
+    const sys1 = createSystemMessage('You are an AI agent powered by DeepSeek Harness.')
     const u1 = createUserMessage({ content: [{ type: 'text', text: 'hello world' }], source: { kind: 'user' } })
     const sampleTool: ToolSchema = {
       name: 'read',
       description: 'Read a file',
       parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
     }
-    const hoisted = buildSystemPromptAppend(undefined, [sys1, u1], [sampleTool])
-    expect(hoisted.leadingSystemCount).toBe(1)
-    expect(hoisted.append).toContain('<dsh-system>DSH harness system instructions.</dsh-system>')
-    expect(hoisted.append).toContain('<dsh-tool-policy>')
-    expect(hoisted.append).toContain('<dsh-tool-signatures>')
-    expect(hoisted.append).toContain('read(file_path: string)')
 
-    // 边界：messages 全是 system 时不得剥离，避免 prompt 正文为空
-    expect(buildSystemPromptAppend(undefined, [sys1], []).leadingSystemCount).toBe(0)
-
-    const bodyBlocks = await buildFullPrompt(undefined, [sys1, u1], [sampleTool], {
+    // 1. 纯函数校验：普通对话（options.system=undefined，前导 role='system'）留在 USER_INPUT
+    const normalBlocks = await buildFullPrompt(undefined, [sys1, u1], [sampleTool], {
       supported: false,
-      headerViaMeta: true,
-      skipLeadingSystemCount: hoisted.leadingSystemCount,
     })
-    const bodyText = bodyBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
-    expect(bodyText).not.toContain('<dsh-system>')
-    expect(bodyText).not.toContain('<dsh-tool-policy>')
-    expect(bodyText).not.toContain('<dsh-tool-signatures>')
-    expect(bodyText).not.toContain('DSH harness system instructions.')
-    expect(bodyText).toContain('hello world')
+    const normalText = normalBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    expect(normalText).toContain('<dsh-tool-policy>')
+    expect(normalText).toContain('<dsh-tool-signatures>')
+    expect(normalText).toContain('read(file_path: string)')
+    expect(normalText).toContain('You are an AI agent powered by DeepSeek Harness.')
+    expect(normalText).toContain('hello world')
 
-    // 2. Adapter 端到端校验：确认 session/new _meta 与 prompt 内容
+    // 显式 options.system 走 systemPrompt.append 时，adapter 传 undefined 给 buildFullPrompt，省略 <dsh-system>
+    const oneShotBlocks = await buildFullPrompt(undefined, [u1], [], {
+      supported: false,
+    })
+    const oneShotText = oneShotBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    expect(oneShotText).not.toContain('<dsh-system>')
+    expect(oneShotText).toContain('hello world')
+
+    // 2. Adapter 端到端校验：确认常规对话与一次性请求的 session/new _meta 与 prompt 内容
     const capturedNewMeta: unknown[] = []
     const capturedPrompts: string[] = []
     let handlersRef: { onSessionUpdate: (n: unknown) => void } | undefined
+    let sessionSeq = 0
 
     const mockLink = {
       closed: false,
@@ -1047,8 +1044,9 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       supportsResumeSession: () => true,
       newSession: async (params: { _meta?: unknown }) => {
         capturedNewMeta.push(params._meta)
+        sessionSeq += 1
         return {
-          sessionId: 'acp-sys-1',
+          sessionId: `acp-sys-${sessionSeq}`,
           configOptions: configOptionsFor('gemini-4-neon', 'high'),
           models: {
             currentModelId: 'gemini-4-neon-high',
@@ -1089,6 +1087,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
     })
 
+    // 2a. 常规 DSH 对话：不得把 role=system 或 tool-policy 塞进 _meta.antigravity.systemPrompt.append
     for await (const _chunk of adapter.stream({
       provider: 'antigravity-acp',
       model: 'gemini-4-neon',
@@ -1098,17 +1097,32 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       // drain
     }
 
-    const meta = capturedNewMeta[0] as Record<string, unknown>
-    expect(meta?.disableBuiltInTools).toBe(true)
-    const agyMeta = meta?.antigravity as Record<string, unknown>
-    expect(agyMeta?.enabledTools).toBeUndefined()
-    expect(agyMeta?.eagerMcpServers).toBeUndefined()
-    const appendText = (agyMeta?.systemPrompt as { append?: string } | undefined)?.append ?? ''
-    expect(appendText).toContain('DSH harness system instructions.')
-    expect(appendText).toContain('<dsh-tool-policy>')
-    expect(capturedPrompts[0]).not.toContain('DSH harness system instructions.')
-    expect(capturedPrompts[0]).not.toContain('<dsh-tool-policy>')
+    const normalMeta = capturedNewMeta[0] as Record<string, unknown>
+    expect(normalMeta?.disableBuiltInTools).toBe(true)
+    expect(normalMeta?.antigravity).toBeUndefined()
+    expect(capturedPrompts[0]).toContain('You are an AI agent powered by DeepSeek Harness.')
+    expect(capturedPrompts[0]).toContain('<dsh-tool-policy>')
     expect(capturedPrompts[0]).toContain('hello world')
+
+    // 2b. 显式 options.system 一次性请求（如 session-title）：仍走 _meta.antigravity.systemPrompt.append
+    for await (const _chunk of adapter.stream({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      purpose: 'session-title',
+      system: 'Summarize title only.',
+      messages: [u1],
+    })) {
+      // drain
+    }
+
+    const oneShotMeta = capturedNewMeta[1] as Record<string, unknown>
+    expect(oneShotMeta?.disableBuiltInTools).toBe(true)
+    const oneShotAgyMeta = oneShotMeta?.antigravity as Record<string, unknown>
+    expect(oneShotAgyMeta?.enabledTools).toBeUndefined()
+    expect(oneShotAgyMeta?.eagerMcpServers).toBeUndefined()
+    expect((oneShotAgyMeta?.systemPrompt as { append?: string } | undefined)?.append).toBe('Summarize title only.')
+    expect(capturedPrompts[1]).not.toContain('Summarize title only.')
+    expect(capturedPrompts[1]).toContain('hello world')
 
     // 同时验证 session/new 的 models.availableModels 已被 CatalogStore 直接吸收（无需 CLI）
     const neon = await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')

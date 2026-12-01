@@ -47,7 +47,6 @@ import type { SessionStore } from './session-store.js'
 import {
   buildDeltaPrompt,
   buildFullPrompt,
-  buildSystemPromptAppend,
   buildToolResultContent,
   hasPriorConversation,
   hasPriorProviderConversation,
@@ -402,7 +401,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let link: AgentLink
     let sessionId: string
     let systemViaMeta = false
-    let leadingSystemViaMeta = 0
 
     if (live) {
       link = live.link
@@ -413,7 +411,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       link = prepared.link
       sessionId = prepared.sessionId
       systemViaMeta = prepared.systemViaMeta
-      leadingSystemViaMeta = prepared.leadingSystemViaMeta
       if (chatKey !== undefined) {
         live = this.#coordinator.registerNew({
           key: chatKey,
@@ -512,8 +509,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
           ...imageOpts,
-          headerViaMeta: systemViaMeta,
-          skipLeadingSystemCount: leadingSystemViaMeta,
           onBudget: (report) => {
             this.#options.log?.warn(
               `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
@@ -719,7 +714,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     link: AgentLink
     sessionId: string
     systemViaMeta: boolean
-    leadingSystemViaMeta: number
     configOptions?: readonly SessionConfigOption[]
   }> {
     const link = await this.#options.getLink(this.#handlers, options.signal)
@@ -739,17 +733,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         mcpServers = this.#bridge.acpRegistration(bridgeOwner)
       }
 
-      const systemPayload = link.supportsSystemPromptAppend()
-        ? buildSystemPromptAppend(options.system, options.messages, tools)
-        : undefined
-      const systemViaMeta = systemPayload !== undefined
-      const leadingSystemViaMeta = systemPayload?.leadingSystemCount ?? 0
+      // 仅显式 one-shot `options.system` 走 `_meta.antigravity.systemPrompt.append`。
+      // 严禁将 DSH 主循环的前导 `role === 'system'`（含 "DeepSeek Harness" 身份声明）提升进
+      // `systemPrompt.append`：上游会对 systemInstruction 触发风控并返回连续 HTTP 429（见 claims.md #39）。
+      const systemViaMeta = Boolean(options.system) && link.supportsSystemPromptAppend()
       const session = await link.newSession({
         cwd: this.#cwd,
         mcpServers,
         _meta: {
           disableBuiltInTools: true,
-          ...(systemPayload ? { antigravity: { systemPrompt: { append: systemPayload.append } } } : {}),
+          ...(systemViaMeta ? { antigravity: { systemPrompt: { append: options.system } } } : {}),
         },
       }, { signal: options.signal })
       sessionId = session.sessionId
@@ -783,7 +776,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         link,
         sessionId: session.sessionId,
         systemViaMeta,
-        leadingSystemViaMeta,
         configOptions: updated ?? session.configOptions ?? undefined,
       }
     } catch (error) {
