@@ -4,6 +4,21 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.0-rc.1 · 2026-12-01（合规重构：移除自管 OAuth 与直连 Google HTTP 额度，登录与额度全部交由官方 agy）
+
+> 响应 [Issue #7](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/7)（11/30 新版 Antigravity ToS §6）。核心对话链路（未修改官方 `agy` 运行时、ACP 包装）本就合规，本次只重构有风险的外围：凭据与额度。
+
+- **移除自管 OAuth 与第三方认证库**：整体删除 `src/auth/`（`oauth-client.ts`、`token-store.ts`、`code-assist.ts`）并卸载 `@cortexkit/antigravity-auth-core`。仓库源码对 `daily-cloudcode-pa.googleapis.com`、`oauth2.googleapis.com`、第一方 `client_secret`、`buildAntigravityHarnessBootstrapHeaders`、`acp_token.json` 的引用为 **0**，从根上消除 §6(a) 风险与「公开 secret 被轮换导致集体断登」的供应链风险。
+- **登录改走官方 `agy acp --login`（新增 [`src/accounts/agy-auth-driver.ts`](../src/accounts/agy-auth-driver.ts)）**：以 `--gemini-dir <dir>/.gemini --app-data-dir antigravity-cli` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 拉起官方登录，实测 <200ms 即输出官方 Google 授权链接（回调 `https://antigravity.google/oauth-callback`，远程无头主机不再看到打不开的 localhost 回调页），并向 stdin 提交用户粘贴的回调 URL 或授权码；`agy` 自身换发并写入凭据，**插件不打开、不读取任何凭据文件**。登录态与邮箱改由官方 `agy acp --log-file` 的 `OAuth: authenticated successfully as <email>` 探测。
+- **多账号隔离改用官方参数（新增 [`src/accounts/isolation.ts`](../src/accounts/isolation.ts)）**：隔离目录仍为 `~/.antigravity-acp-accounts/<id>`，但改用官方 `--gemini-dir` / `--app-data-dir` 而非仅改 HOME，并加 `.dsh-isolation-unverified` **fail-closed 隔离自证**（登录/导入期间先标记，仅当官方 `agy` 确实在该目录落盘且探测证明未穿透系统登录后才清除；未通过隔离验证的账号一律视为未登录、不参与启动）。所有检查只读目录元数据（`readdir` + `lstat`），不读文件内容。
+- **额度取数全切官方 CLI，插件零直连 Google HTTP**（[`src/runtime/agy-cli.ts`](../src/runtime/agy-cli.ts)、[`src/remote/service.ts`](../src/remote/service.ts)）：唯一路径 `agy --output-format json --print /usage`；原 `cliQuotaEnabled` 由「CLI vs HTTP 二选一」改为按需开关 **`cliCreditsEnabled`**（默认关闭，开启才好额外出一次 `/credits`，避免每次刷新双起 CLI）。Host 缓存 2 分钟；未安装 CLI 报 `cli-missing` 且**不回落 HTTP**。
+- **未登录快速中止**：`createSubprocessCliRun` 改为流式读 `stderr`，一出现 `Authentication required` 立即 abort —— 未登录时查额度由最多 45s 压到约 1.5s（此前会静默等满 60s 人工登录）。
+- **新增 `VALIDATION_REQUIRED` 验证提示**（同一文件 + [`src/client/quota-view.tsx`](../src/client/quota-view.tsx)）：从 `agy /usage` 错误中按严格白名单提取 Google 验证链接（仅 `https://accounts.google.com/v3/signin/continue?...` 且 `continue` 精确为 `developers.google.com/gemini-code-assist/auth/auth_success_gemini`），在设置页与额度弹层直接给出可点击链接。
+- **保留 Refresh Token 导入，但改为「无 secret、官方校验」**（[`src/accounts/manager.ts`](../src/accounts/manager.ts)）：仅向暂存目录写入不含 `client_id` / `client_secret` 的最小过期种子（`token.refresh_token` + `1970` 过期时间），随即拉起官方 `agy` 自身刷新校验并落盘，成功才提交账号；失败清理暂存目录、绝不破坏已有可用账号。UI/文档标注「仅限本人账号迁移，禁止跨人共享或池化」（§6(c)）。
+- **红线固化**：在 [AGENTS.md](../AGENTS.md) 与 [claims.md](claims.md) 写死「零自管 OAuth / 零直连 Google HTTP / 不做指纹对抗（绝不改写 Harness 字样以绕过风控，也不修改官方 `agy`）」；README 增补使用范围说明。
+- **断言**：[claims.md](claims.md) 新增 **#40**（真机实测官方隔离登录与探测链路），#20 自管 OAuth 标记为已下线，#32 钥匙串降级为「仅登记上游行为、插件不再读取」。
+- **测试**：重写 [tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts) 覆盖隔离元数据/fail-closed 标记/日志邮箱解析/无 secret 种子/验证链接白名单/账号状态机，并新增实机用例（真实 `agy acp --login` 出 URL、空 `--gemini-dir` 严格未登录、系统账号探测邮箱、未登录 `/usage` 15s 内中止）；[tests/remote-and-plugin.test.ts](../tests/remote-and-plugin.test.ts) 改为校验「无 CLI → `cli-missing` 且不回落 HTTP」与可选 `/credits`。
+
 ## 1.2.8 · 2026-12-01（修复常规对话在 Gemini 4 Neon 触发上游连续 HTTP 429 的回归）
 
 - **修复（回退 `v1.2.5`～`v1.2.7` 回归）：常规对话不再将 DSH `role === 'system'` 消息注入 `_meta.antigravity.systemPrompt.append`**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[docs/claims.md](claims.md) #39）：真机 A/B 探针证实 Cloud Code Assist 上游对 `systemInstruction`（`systemPrompt.append`）执行第三方 Harness 身份风控，哪怕仅注入 48 字节 `"You are an AI agent powered by DeepSeek Harness."` 也会在 `Gemini 4 Neon` 上 100% 触发连续 8 次 `HTTP 429 RESOURCE_EXHAUSTED`。现恢复为**仅显式 one-shot `options.system`**（如 `session-title`）走 `systemPrompt.append`，常规对话的 DSH 系统消息与工具策略/签名留在 `USER_INPUT`；`v1.2.5`～`v1.2.7` 的其余全部能力（`_meta.disableBuiltInTools`、`models.availableModels` 吸收、MCP `listChanged`、额度缓存与模型即时切换）完整保留。

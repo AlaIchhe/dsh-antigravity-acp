@@ -35,8 +35,10 @@ export function matchSettingsNamespace<T extends SettingsNamespaceLike>(
 /* ── 共享 DTO 类型 ─────────────────────────────────────────────────── */
 
 export type QuotaErrorCode =
+  | 'cli-missing'
   | 'token-missing'
   | 'token-expired'
+  | 'verification-required'
   | 'refresh-unavailable'
   | 'refresh-failed'
   | 'request-failed'
@@ -83,7 +85,7 @@ export interface QuotaSnapshot {
   groups: QuotaGroup[]
   requestedModel?: string
   credits?: CreditsSnapshot
-  error?: { code: QuotaErrorCode; message: string }
+  error?: { code: QuotaErrorCode; message: string; verificationUrl?: string }
 }
 
 export interface AccountView {

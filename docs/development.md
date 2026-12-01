@@ -10,8 +10,7 @@
 | [`src/settings.ts`](../src/settings.ts) | 唯一配置 Schema（`Config`）与 `liveHostConfig` |
 | [`src/shared/`](../src/shared/) | Host + Client 共享契约（`rpc-contract.ts`、`model-groups.ts`，零 Node 依赖） |
 | [`src/storage/`](../src/storage/) | 统一原子文件写入原语（`atomic-json.ts`） |
-| [`src/auth/`](../src/auth/) | 统一 OAuth / PKCE、凭据只读导入与 Cloud Code Assist HTTP 客户端 |
-| [`src/accounts/`](../src/accounts/) | 多账号隔离存储与登录编排 |
+| [`src/accounts/`](../src/accounts/) | 多账号目录隔离（`isolation.ts`）、官方 `agy` 登录与登录态探测驱动（`agy-auth-driver.ts`）、账号状态机（`manager.ts`）；插件零自管 OAuth、零凭据文件读写 |
 | [`src/protocol/`](../src/protocol/) | ACP v1 stdio JSON-RPC 链路（`agent-link.ts`） |
 | [`src/bridge/`](../src/bridge/) | 私有 loopback 多作用域并发 MCP 桥（`mcp-bridge.ts`） |
 | [`src/session/`](../src/session/) | 核心领域：`adapter`、`catalog-store`、`model-router`、`session-coordinator`、`session-reuse`、`session-store`、`transcript`、`turn-runner`、`usage-accounting`、`permission`、`tool-args` |

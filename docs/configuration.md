@@ -2,7 +2,7 @@
 
 [返回主页](../README.md) · [使用与排障](reference.md) · [开发与验证](development.md)
 
-以下对应 **1.1.0**，以 [`src/settings.ts`](../src/settings.ts) 的 `Config` 为唯一来源。字段位于 `llm-antigravity-acp` 插件配置根级。设置页提供「账号」「模型」「连接与高级」三页，可直接在线编辑 `hiddenModels` 及全部可热更新字段（`proxyUrl`、`agentMode`、`agyCliPath`、`cliQuotaEnabled`、`resumeSessions`、`idleRecycleMs`、`cancelGraceMs`）；其余启动期静态字段在配置文件中维护。
+以下对应 **1.3.0**，以 [`src/settings.ts`](../src/settings.ts) 的 `Config` 为唯一来源。字段位于 `llm-antigravity-acp` 插件配置根级。设置页提供「账号」「模型」「连接与高级」三页，可直接在线编辑 `hiddenModels` 及全部可热更新字段（`proxyUrl`、`agentMode`、`agyCliPath`、`cliCreditsEnabled`、`resumeSessions`、`idleRecycleMs`、`cancelGraceMs`）；其余启动期静态字段在配置文件中维护。
 
 ## 配置清单
 
@@ -15,7 +15,7 @@
 | `resumeSessions` | `true` | 是 | 跨进程通过 `session/resume` 接回原 ACP 会话；映射存于 `$DSH_HOME/cache/antigravity-acp/sessions.json`（格式 v3）。 |
 | `cancelGraceMs` | `30000` | 是 | 用户取消后等待 agent 确认停止的上限（毫秒）；`0` 表示立即回收进程。 |
 | `idleRecycleMs` | `900000` | 是 | 空闲共享 ACP 进程保留时长（毫秒，默认 15 分钟）；超时回收，下次按 `session/resume` 接回。`0` 表示不回收。 |
-| `cliQuotaEnabled` | `false` | 是 | 是否允许额度取数调用本机 `agy` CLI。关闭时套餐额度走 Cloud Code Assist HTTP，不查 AI Credits；开启后仅运行 `agy -p /usage` 与 `/credits`，未找到 CLI 时直接报错（不回落 HTTP）。 |
+| `cliCreditsEnabled` | `false` | 是 | 套餐额度**固定**经官方 `agy --output-format json --print /usage` 获取（插件不再直连 Google HTTP）。开启此项后额外运行 `agy --output-format json --print /credits` 一并显示 AI Credits 余额；开启会多启动一次 CLI 进程（单次约 6–7s，命中缓存不重复）。 |
 | `binaryPath` | 未设置 | 否 | 官方 ACP server 或 `agy` CLI 可执行文件路径，优先级高于 `AGY_ACP_BIN`、缓存目录与本机 `agy` CLI 自动发现；指向 `agy` 时自动以 `acp` 子命令启动，找不到直接报错（不自动下载）。 |
 | `extraArgs` | `[]` | 否 | 传给 ACP server 的额外命令行参数。 |
 | `acpVersion` | `"1.4.0"` | 否 | 缓存目录与目录缓存匹配的目标版本。 |
@@ -32,7 +32,6 @@
 | `AGY_ACP_BIN` | 官方 ACP 可执行文件覆盖，优先级低于 `binaryPath`。 |
 | `AGY_ACP_HOME` | 官方可执行文件安装根目录覆盖（避开 Windows Low 完整性目录）。 |
 | `AGY_CLI_BIN` | 官方 CLI 路径覆盖，低于 `agyCliPath`。 |
-| `AGY_ACP_ACCOUNTS_DIR` | 多账号根目录覆盖（默认 `~/.antigravity-acp-accounts`）。 |
-| `AGY_OAUTH_CLIENT_ID` / `AGY_OAUTH_CLIENT_SECRET` | OAuth client 元数据覆盖；未设置时使用 `@cortexkit/antigravity-auth-core`。 |
+| `AGY_ACP_ACCOUNTS_DIR` | 多账号根目录覆盖（默认 `~/.antigravity-acp-accounts`）；每个账号目录经官方 `--gemini-dir` + `--app-data-dir antigravity-cli` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 隔离。 |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`（含小写） | `proxyUrl` 留空时继承的宿主代理环境。 |
 | `DSH_HOME` | 数据缓存目录（`catalog.json`、`sessions.json`）所在宿主目录。 |

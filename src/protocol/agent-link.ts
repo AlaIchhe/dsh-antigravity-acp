@@ -23,6 +23,7 @@ import type {
   AuthMethodId,
   AuthenticateResponse,
   CancelNotification,
+  ClientCapabilities,
   Implementation,
   InitializeRequest,
   InitializeResponse,
@@ -181,6 +182,12 @@ function safeMessagePreview(message: unknown): string {
 
 /** 官方 client 实现信息（initialize 上报）。 */
 export const AGY_CLIENT_INFO: Implementation = { name: 'dsh-bundle-antigravity-acp', version: readPackageVersion() }
+
+/** 向官方 agent 声明的 client 能力：一律关闭，工具全走私有 MCP 桥回到 DSH。 */
+export const AGY_CLIENT_CAPABILITIES: ClientCapabilities = {
+  fs: { readTextFile: false, writeTextFile: false },
+  terminal: false,
+}
 
 /** 读本包 package.json 的版本（src 与 dist 到它的相对路径一致）；读不到不影响启动。 */
 function readPackageVersion(): string {
@@ -784,6 +791,8 @@ export function officialAgentEnv(options: {
   tmpDir: string
   proxy?: ProxySettings | undefined
   homeDir?: string
+  forceFileTokenStorage?: boolean
+  disableAutoUpdate?: boolean
   parent?: NodeJS.ProcessEnv
 }): NodeJS.ProcessEnv {
   return buildSubprocessEnv(options)
@@ -798,8 +807,10 @@ export function launchAcpAgent(
     cwd?: string
     tmpDir: string
     proxy?: ProxySettings | undefined
-    /** 隔离账号的 HOME；系统账号省略。 */
+    /** 隔离账号目录；系统账号省略。 */
     homeDir?: string
+    /** 隔离账号开启文件凭据隔离，防止静默退回 OS 钥匙串。 */
+    forceFileTokenStorage?: boolean
     signal?: AbortSignal
   },
 ): SubprocessHandle {
@@ -811,7 +822,14 @@ export function launchAcpAgent(
   return subprocess.spawn({
     argv: [executable, ...(options.extraArgs ?? [])],
     cwd,
-    env: officialAgentEnv({ binaryDir, tmpDir: options.tmpDir, proxy: options.proxy, ...(options.homeDir ? { homeDir: options.homeDir } : {}) }),
+    env: officialAgentEnv({
+      binaryDir,
+      tmpDir: options.tmpDir,
+      proxy: options.proxy,
+      disableAutoUpdate: true,
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      ...(options.forceFileTokenStorage ? { forceFileTokenStorage: true } : {}),
+    }),
     stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },
     graceMs: 5_000,
     signal: options.signal,

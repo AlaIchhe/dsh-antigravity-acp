@@ -41,8 +41,8 @@ export interface AntigravityHostConfig {
   cancelGraceMs?: number
   /** 空闲 ACP 进程保留时长（毫秒）；超时回收，下次按 `session/resume` 接回。0 表示不回收。 */
   idleRecycleMs?: number
-  /** 允许额度取数调用本机 agy CLI（默认关闭）。开启后仅走 `agy -p /usage` 与 `/credits`，未找到 CLI 时明确报错。 */
-  cliQuotaEnabled?: boolean
+  /** 查询额度时同时运行 `agy -p /credits` 获取 AI Credits（默认关闭，开启后会额外启动一次 CLI 进程）。 */
+  cliCreditsEnabled?: boolean
 }
 
 export const LIVE_SETTING_KEYS = [
@@ -53,7 +53,7 @@ export const LIVE_SETTING_KEYS = [
   'resumeSessions',
   'cancelGraceMs',
   'idleRecycleMs',
-  'cliQuotaEnabled',
+  'cliCreditsEnabled',
 ] as const
 
 export type LiveSettingKey = (typeof LIVE_SETTING_KEYS)[number]
@@ -80,7 +80,7 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
     get resumeSessions() { return readSetting(config.resumeSessions) },
     get cancelGraceMs() { return readSetting(config.cancelGraceMs) },
     get idleRecycleMs() { return readSetting(config.idleRecycleMs) },
-    get cliQuotaEnabled() { return readSetting(config.cliQuotaEnabled) },
+    get cliCreditsEnabled() { return readSetting(config.cliCreditsEnabled) },
   }
 }
 
@@ -100,5 +100,5 @@ export const Config = Schema.object({
   resumeSessions: Schema.boolean().default(true).volatile().description('重启后用 session/resume 接回原 ACP 会话'),
   cancelGraceMs: Schema.natural().max(60_000).default(30_000).volatile().description('取消后等待 agent 确认停止的上限（毫秒）；0 表示立即回收'),
   idleRecycleMs: Schema.natural().max(3_600_000).default(900_000).volatile().description('空闲 ACP 进程保留时长（毫秒）；默认 15 分钟后回收，0 表示不回收'),
-  cliQuotaEnabled: Schema.boolean().default(false).volatile().description('允许额度取数调用本机 agy CLI（默认关闭）。开启后运行 agy -p /usage 与 /credits，找不到 CLI 时明确报错'),
+  cliCreditsEnabled: Schema.boolean().default(false).volatile().description('查询额度时同时运行 agy -p /credits 获取 AI Credits（默认关闭，开启后会额外启动一次 CLI 进程）'),
 })

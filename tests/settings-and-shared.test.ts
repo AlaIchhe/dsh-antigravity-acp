@@ -24,22 +24,23 @@ import {
 
 describe('v1.0 settings schema & shared contracts', () => {
   it('Config exposes slimmed volatile fields and reflects live updates', () => {
-    const parsed = Config({ hiddenModels: ['model-a'], cliQuotaEnabled: false })
+    const parsed = Config({ hiddenModels: ['model-a'], cliCreditsEnabled: false })
     const live = liveHostConfig(parsed)
     expect(live.hiddenModels).toEqual(['model-a'])
-    expect(live.cliQuotaEnabled).toBe(false)
+    expect(live.cliCreditsEnabled).toBe(false)
     expect(live.resumeSessions).toBe(true)
 
-    const next = Config({ hiddenModels: ['model-b'], cliQuotaEnabled: true })
-    for (const key of ['hiddenModels', 'cliQuotaEnabled'] as const) {
+    const next = Config({ hiddenModels: ['model-b'], cliCreditsEnabled: true })
+    for (const key of ['hiddenModels', 'cliCreditsEnabled'] as const) {
       if (isVolatile(parsed[key]) && isVolatile(next[key])) {
         updateVolatile(parsed[key], next[key])
       }
     }
     expect(live.hiddenModels).toEqual(['model-b'])
-    expect(live.cliQuotaEnabled).toBe(true)
+    expect(live.cliCreditsEnabled).toBe(true)
     expect(LIVE_SETTING_KEYS).not.toContain('proxyBypass')
     expect(LIVE_SETTING_KEYS).not.toContain('modelOverrides')
+    expect(LIVE_SETTING_KEYS).not.toContain('cliQuotaEnabled')
   })
 
   it('canonicalHiddenModels trims, deduplicates and sorts stably', () => {

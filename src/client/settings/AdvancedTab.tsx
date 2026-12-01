@@ -1,6 +1,6 @@
 /**
  * 设置页「连接与高级」标签：可视化编辑全部热更新配置项
- * （proxyUrl、agentMode、agyCliPath、cliQuotaEnabled、resumeSessions、idleRecycleMs、cancelGraceMs）。
+ * （proxyUrl、agentMode、agyCliPath、cliCreditsEnabled、resumeSessions、idleRecycleMs、cancelGraceMs）。
  */
 import React from 'react'
 import { Field, SwitchRow, TextInput } from 'dsh-provider-ui'
@@ -10,7 +10,7 @@ export interface AdvancedSettingsDraft {
   proxyUrl: string
   agentMode: string
   agyCliPath: string
-  cliQuotaEnabled: boolean
+  cliCreditsEnabled: boolean
   resumeSessions: boolean
   idleRecycleMs: string
   cancelGraceMs: string
@@ -27,7 +27,7 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
     proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
     agentMode: typeof value?.agentMode === 'string' ? value.agentMode : '',
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
-    cliQuotaEnabled: value?.cliQuotaEnabled === true,
+    cliCreditsEnabled: value?.cliCreditsEnabled === true,
     resumeSessions: value?.resumeSessions !== false,
     idleRecycleMs: idleRaw,
     cancelGraceMs: graceRaw,
@@ -39,7 +39,7 @@ export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettin
     a.proxyUrl.trim() === b.proxyUrl.trim()
     && a.agentMode.trim() === b.agentMode.trim()
     && a.agyCliPath.trim() === b.agyCliPath.trim()
-    && a.cliQuotaEnabled === b.cliQuotaEnabled
+    && a.cliCreditsEnabled === b.cliCreditsEnabled
     && a.resumeSessions === b.resumeSessions
     && a.idleRecycleMs.trim() === b.idleRecycleMs.trim()
     && a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
@@ -103,11 +103,11 @@ export function AdvancedTab({
       </Field>
 
       <SwitchRow
-        label={t('advanced.cliQuotaEnabled.label')}
-        description={t('advanced.cliQuotaEnabled.desc')}
-        checked={draft.cliQuotaEnabled}
+        label={t('advanced.cliCreditsEnabled.label')}
+        description={t('advanced.cliCreditsEnabled.desc')}
+        checked={draft.cliCreditsEnabled}
         disabled={disabled}
-        onChange={(checked) => onChange({ ...draft, cliQuotaEnabled: checked })}
+        onChange={(checked) => onChange({ ...draft, cliCreditsEnabled: checked })}
       />
 
       <SwitchRow

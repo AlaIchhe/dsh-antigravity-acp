@@ -29,6 +29,7 @@ export function isolatedHomeEnv(
     GEMINI_CLI_HOME: geminiDir,
     ANTIGRAVITY_GEMINI_DIR: geminiDir,
     ANTIGRAVITY_APP_DATA_DIR: join(geminiDir, 'antigravity-cli'),
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
   }
   if (platform === 'win32') {
     env.USERPROFILE = homeDir
@@ -46,8 +47,12 @@ export interface SubprocessEnvOptions {
   binaryDir?: string
   /** 可选：覆盖 TEMP/TMP/TMPDIR（PyInstaller 冻结二进制需要独立可写目录）。 */
   tmpDir?: string
-  /** 可选：隔离账号 HOME。 */
+  /** 可选：隔离账号 HOME（同时开启 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）。 */
   homeDir?: string
+  /** 可选：显式强制文件凭据存储（用于配合 `--gemini-dir` 隔离而不改 HOME）。 */
+  forceFileTokenStorage?: boolean
+  /** 可选：在 Windows 上关闭 CLI 后台自动更新器弹窗。 */
+  disableAutoUpdate?: boolean
   /** 可选：显式代理配置；未传时继承 parent 中的代理环境。 */
   proxy?: ProxySettings | undefined
   parent?: Readonly<Record<string, string | undefined>>
@@ -82,6 +87,14 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): Record<s
 
   if (options.homeDir) {
     Object.assign(env, isolatedHomeEnv(options.homeDir, platform))
+  }
+
+  if (options.forceFileTokenStorage) {
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1'
+  }
+
+  if (options.disableAutoUpdate && platform === 'win32') {
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
   }
 
   const proxyEnv = options.proxy ? buildProxyEnv(options.proxy) : ambientProxyEnv(parent)

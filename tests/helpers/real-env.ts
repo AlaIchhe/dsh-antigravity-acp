@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { resolveAccountsDir } from '../../src/accounts/paths.js'
 import { loadAccountsFile } from '../../src/accounts/store.js'
-import { ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME, CLI_TOKEN_SUBPATH } from '../../src/auth/token-store.js'
+import { CLI_TOKEN_SUBPATH, hasIsolatedStoreFile } from '../../src/accounts/isolation.js'
 import { agyCliCandidates } from '../../src/runtime/agy-cli.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from '../../src/runtime/proxy.js'
 import type { ManagedFetch } from '../../src/runtime/proxy.js'
@@ -48,7 +48,7 @@ export function discoverRealAccounts(): RealAccountProbe[] {
       home: sysHome,
       system: true,
       hasCliToken: existsSync(join(sysHome, ...CLI_TOKEN_SUBPATH)),
-      hasAcpToken: existsSync(join(sysHome, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME)),
+      hasAcpToken: hasIsolatedStoreFile(sysHome),
     },
   ]
   try {
@@ -62,7 +62,7 @@ export function discoverRealAccounts(): RealAccountProbe[] {
         dir: row.dir,
         system: false,
         hasCliToken: existsSync(join(row.dir, ...CLI_TOKEN_SUBPATH)),
-        hasAcpToken: existsSync(join(row.dir, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME)),
+        hasAcpToken: hasIsolatedStoreFile(row.dir),
       })
     }
   } catch {

@@ -288,8 +288,8 @@ export function AntigravitySettingsCard({
     if (advDraft.agyCliPath.trim() !== advBaseline.agyCliPath.trim()) {
       ops.push({ op: 'set', path: ['agyCliPath'], value: advDraft.agyCliPath.trim() })
     }
-    if (advDraft.cliQuotaEnabled !== advBaseline.cliQuotaEnabled) {
-      ops.push({ op: 'set', path: ['cliQuotaEnabled'], value: advDraft.cliQuotaEnabled })
+    if (advDraft.cliCreditsEnabled !== advBaseline.cliCreditsEnabled) {
+      ops.push({ op: 'set', path: ['cliCreditsEnabled'], value: advDraft.cliCreditsEnabled })
     }
     if (advDraft.resumeSessions !== advBaseline.resumeSessions) {
       ops.push({ op: 'set', path: ['resumeSessions'], value: advDraft.resumeSessions })
@@ -305,7 +305,7 @@ export function AntigravitySettingsCard({
       proxyUrl: advDraft.proxyUrl.trim(),
       agentMode: advDraft.agentMode.trim(),
       agyCliPath: advDraft.agyCliPath.trim(),
-      cliQuotaEnabled: advDraft.cliQuotaEnabled,
+      cliCreditsEnabled: advDraft.cliCreditsEnabled,
       resumeSessions: advDraft.resumeSessions,
       idleRecycleMs: String(idleParsed),
       cancelGraceMs: String(graceParsed),
@@ -314,7 +314,7 @@ export function AntigravitySettingsCard({
       advBaselineRef.current = normalized
       setAdvBaseline(normalized)
       setAdvDraft(normalized)
-      if (normalized.cliQuotaEnabled !== advBaseline.cliQuotaEnabled) {
+      if (normalized.cliCreditsEnabled !== advBaseline.cliCreditsEnabled) {
         api.notifyAccountChanged({ invalidate: true })
       }
     })

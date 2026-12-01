@@ -1,38 +1,31 @@
 /**
- * 多账号管理器：系统账号（真实 HOME 只读导入）+ 隔离账号（独立 HOME + OAuth 登录）。
+ * 多账号管理器：系统账号（原生 ~/.gemini 与系统钥匙串，完全不碰凭据）+
+ * 隔离账号（官方 `--gemini-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）。
  *
- * v1.0 直接暴露清晰领域方法（startLogin / submitCallback / cancelLogin / activate / remove），
- * 不再经过字符串 action 联合分发，统一依赖 `src/auth/`。
+ * 合规边界（Issue #7 / ToS §6）：
+ * - 常规登录全部走官方 `agy acp --login`，由 `agy` 自身换发并写入凭据，插件零接触凭据文件；
+ * - 账号状态与邮箱全部通过官方 `agy acp --log-file` 探测，不读凭据文件、不调系统钥匙串；
+ * - RT 导入仅写入不含 `client_id`/`client_secret` 的过期种子文件，随即交由官方 `agy` 自身刷新校验；
+ * - 登录/导入全程采用 `.dsh-isolation-unverified` fail-closed 隔离自证。
  */
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { mkdir, rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import {
-  buildAuthorizeUrl,
-  CallbackRejected,
-  exchangeCode,
-  fetchUserEmail,
-  generatePkce,
-  OAUTH_CALLBACK_PATH,
-  parseManualCallback,
-  refreshAccessToken,
-  resolveOAuthClient,
-  startCallbackListener,
-} from '../auth/oauth-client.js'
-import type { CallbackListener, OAuthClientMeta, TokenSet } from '../auth/oauth-client.js'
-import {
-  ACP_HOME_SUBPATH,
-  ACP_TOKEN_FILENAME,
-  CLI_TOKEN_SUBPATH,
-  parseTokenState,
-  readCliTokenDetail,
-  writeAcpCredentialFiles,
-  writeCliTokenFile,
-} from '../auth/token-store.js'
 import { redactSensitiveText } from '../runtime/redact.js'
-import type { KeyringReader } from '../auth/token-store.js'
+import type { AgyAuthDriver, AgyInteractiveLoginSession } from './agy-auth-driver.js'
+import {
+  clearIsolationUnverified,
+  ensureAccountSubdirs,
+  hasIsolatedStoreFile,
+  hasUpdatedIsolatedStoreFile,
+  hasVerifiedIsolatedSignIn,
+  markIsolationUnverified,
+  snapshotIsolatedStoreFiles,
+  writeRefreshTokenSeed,
+} from './isolation.js'
+import type { StoreFileStat } from './isolation.js'
 import { accountsFilePath } from './paths.js'
 import { accountDirFor, isValidAccountId, loadAccountsFile, saveAccountsFile } from './store.js'
 import type { AccountsFile } from './store.js'
@@ -61,14 +54,10 @@ export interface AccountsManagerOptions {
   homeDir?: string
   now?: () => number
   randomId?: () => string
-  fetchImpl?: typeof fetch
-  resolveClient?: () => OAuthClientMeta
-  writeCredentials?: (input: { home: string; client: OAuthClientMeta; tokens: TokenSet }) => Promise<void>
-  /** 仅系统账号使用：在 CLI token 文件缺失时只读探测系统钥匙串登录态。 */
-  readKeyring?: KeyringReader
+  /** 官方 `agy` 登录与登录态探测驱动；未注入时仅能管理已有目录与切换账号。 */
+  authDriver?: AgyAuthDriver
   openBrowser?: (url: string) => Promise<boolean>
   loginTimeoutMs?: number
-  loginPort?: number
   onChange?: () => void
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
@@ -83,15 +72,30 @@ interface LoginTarget {
 
 interface ActiveLogin {
   target: LoginTarget
-  verifier: string
-  redirectUri: string
-  listener: CallbackListener
-  submit(raw: string): void
-  cancel(): void
+  workDir: string
+  session: AgyInteractiveLoginSession
+  cancelled: boolean
 }
 
 const AUTH_TERMINAL_RESET_MS = 15_000
-const SYSTEM_KEYRING_CACHE_MS = 15_000
+const SYSTEM_PROBE_CACHE_MS = 60_000
+
+function readRefreshTokenField(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const nested = record.token && typeof record.token === 'object' && !Array.isArray(record.token)
+    ? (record.token as Record<string, unknown>)
+    : undefined
+  for (const candidate of [
+    record.refresh_token,
+    record.refreshToken,
+    nested?.refresh_token,
+    nested?.refreshToken,
+  ]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  return undefined
+}
 
 /**
  * 从用户输入提取 refresh_token：支持裸 token 字符串、`refresh_token=...` 键值行，
@@ -107,11 +111,7 @@ export function extractRefreshTokenInput(raw: string): string {
     } catch {
       throw new Error('JSON 格式不合法，无法解析 refresh_token')
     }
-    const state = parseTokenState(parsed)
-    const camel = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as { refreshToken?: unknown }).refreshToken
-      : undefined
-    const token = state.refreshToken ?? (typeof camel === 'string' && camel.trim() ? camel.trim() : undefined)
+    const token = readRefreshTokenField(parsed)
     if (!token) throw new Error('JSON 中未找到 refresh_token 字段')
     return token
   }
@@ -135,9 +135,10 @@ export class AccountsManager {
   private importing = false
   private authReset?: ReturnType<typeof setTimeout>
   private disposed = false
-  private systemKeyringReady = false
-  private systemKeyringCheckedAt = 0
-  private systemKeyringInflight?: Promise<boolean>
+  private systemProbedReady = false
+  private systemEmail: string | undefined
+  private systemCheckedAt = 0
+  private systemProbeInflight?: Promise<boolean>
   private lastDiskSig: string | undefined
   private readonly revisions = new Map<string, number>()
   private readonly knownIds = new Set<string>()
@@ -146,13 +147,9 @@ export class AccountsManager {
   private readonly homeDir: string
   private readonly now: () => number
   private readonly randomId: () => string
-  private readonly fetchImpl: typeof fetch
-  private readonly resolveClient: () => OAuthClientMeta
-  private readonly writeCredentials: NonNullable<AccountsManagerOptions['writeCredentials']>
-  private readonly readKeyring: KeyringReader | undefined
+  private readonly authDriver: AgyAuthDriver | undefined
   private readonly openBrowser: AccountsManagerOptions['openBrowser']
   private readonly loginTimeoutMs: number
-  private readonly loginPort: number | undefined
   private readonly onChange: (() => void) | undefined
   private readonly log: AccountsManagerOptions['log']
 
@@ -161,19 +158,9 @@ export class AccountsManager {
     this.homeDir = options.homeDir ?? homedir()
     this.now = options.now ?? Date.now
     this.randomId = options.randomId ?? (() => `acc_${this.now()}_${randomBytes(4).toString('hex')}`)
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
-    this.resolveClient = options.resolveClient ?? (() => resolveOAuthClient())
-    this.writeCredentials = options.writeCredentials ?? (async ({ home, client, tokens }) => {
-      await writeAcpCredentialFiles(home, client, {
-        accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
-        ...(tokens.expiresAt === undefined ? {} : { expiry: new Date(tokens.expiresAt).toISOString() }),
-      })
-    })
-    this.readKeyring = options.readKeyring
+    this.authDriver = options.authDriver
     this.openBrowser = options.openBrowser
     this.loginTimeoutMs = options.loginTimeoutMs ?? 300_000
-    this.loginPort = options.loginPort
     this.onChange = options.onChange
     this.log = options.log
     this.file = loadAccountsFile(this.baseDir)
@@ -189,39 +176,43 @@ export class AccountsManager {
   }
 
   /**
-   * 异步探测系统账号是否已通过本机文件或系统钥匙串登录（带短 TTL 缓存与并发去重）。
-   * 若磁盘上已有 `antigravity-oauth-token` 文件则立即返回 `true`，不触发钥匙串子进程。
+   * 异步探测系统账号是否已通过本机官方 `agy` 登录（带 TTL 缓存与并发去重）。
+   * 绝不打开凭据文件、不调系统钥匙串命令；文件元数据命中时立即返回 `true`。
    */
   async refreshSystemReady(force = false): Promise<boolean> {
-    if (this.tokenExists(this.homeDir, false)) {
-      this.systemKeyringReady = true
-      this.systemKeyringCheckedAt = this.now()
-      return true
+    const filePresent = hasIsolatedStoreFile(this.homeDir)
+    if (filePresent) {
+      this.systemProbedReady = true
+      if (!force && (this.systemEmail || !this.authDriver)) {
+        this.systemCheckedAt = this.now()
+        return true
+      }
     }
-    if (!this.readKeyring) {
-      this.systemKeyringReady = false
-      return false
+    if (!this.authDriver) {
+      this.systemProbedReady = filePresent
+      return filePresent
     }
-    if (!force && this.systemKeyringCheckedAt > 0 && this.now() - this.systemKeyringCheckedAt < SYSTEM_KEYRING_CACHE_MS) {
-      return this.systemKeyringReady
+    if (!force && this.systemCheckedAt > 0 && this.now() - this.systemCheckedAt < SYSTEM_PROBE_CACHE_MS) {
+      return this.isSystemReady()
     }
-    if (this.systemKeyringInflight) return this.systemKeyringInflight
+    if (this.systemProbeInflight) return this.systemProbeInflight
     const probe = (async () => {
       try {
-        const detail = await readCliTokenDetail(this.homeDir, { readKeyring: this.readKeyring })
-        this.systemKeyringReady = Boolean(detail.state?.accessToken || detail.state?.refreshToken)
+        const outcome = await this.authDriver!.probeAccountStatus({})
+        this.systemProbedReady = outcome.signedIn || hasIsolatedStoreFile(this.homeDir)
+        if (outcome.email) this.systemEmail = outcome.email
       } catch {
-        this.systemKeyringReady = false
+        this.systemProbedReady = hasIsolatedStoreFile(this.homeDir)
       } finally {
-        this.systemKeyringCheckedAt = this.now()
+        this.systemCheckedAt = this.now()
       }
-      return this.systemKeyringReady
+      return this.systemProbedReady
     })()
-    this.systemKeyringInflight = probe
+    this.systemProbeInflight = probe
     try {
       return await probe
     } finally {
-      if (this.systemKeyringInflight === probe) this.systemKeyringInflight = undefined
+      if (this.systemProbeInflight === probe) this.systemProbeInflight = undefined
     }
   }
 
@@ -231,6 +222,7 @@ export class AccountsManager {
     const system: AccountView = {
       id: SYSTEM_ACCOUNT_ID,
       alias: SYSTEM_ACCOUNT_ALIAS,
+      ...(this.systemEmail ? { email: this.systemEmail } : {}),
       system: true,
       active: activeId === SYSTEM_ACCOUNT_ID,
       ready: this.isSystemReady(),
@@ -242,7 +234,7 @@ export class AccountsManager {
       ...(row.email ? { email: row.email } : {}),
       system: false,
       active: activeId === row.id,
-      ready: row.dir ? this.tokenExists(row.dir, true) : false,
+      ready: row.dir ? hasVerifiedIsolatedSignIn(row.dir) : false,
       createdAt: row.createdAt,
       ...(row.lastUsedAt === undefined ? {} : { lastUsedAt: row.lastUsedAt }),
     }))
@@ -279,10 +271,12 @@ export class AccountsManager {
     if (this.login || this.importing) {
       throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录')
     }
+    const driver = this.requireAuthDriver()
+
     let target: LoginTarget
     if (input.mode === 'relogin') {
       const id = input.id?.trim() ?? ''
-      if (id === SYSTEM_ACCOUNT_ID) throw new Error('系统账号使用本机官方 CLI 登录态，请在终端执行 agy 登录')
+      if (id === SYSTEM_ACCOUNT_ID) throw new Error('系统账号使用本机官方 CLI 登录态，请在终端执行 agy acp --login')
       const record = this.file.accounts.find((row) => row.id === id)
       if (!record || !record.dir) throw new Error('账号不存在或已删除')
       target = { kind: 'relogin', id: record.id, alias: record.alias, home: record.dir }
@@ -295,75 +289,66 @@ export class AccountsManager {
       target = { kind: 'add', id, ...(alias ? { alias } : {}), staging, home: finalDir }
     }
 
-    this.setAuth({ phase: 'preparing', message: '正在准备授权流程…', accountId: target.id, startedAt: this.now() })
-    const pkce = generatePkce()
-    const state = randomBytes(16).toString('hex')
-    const client = this.resolveClient()
+    const workDir = target.staging ?? target.home
+    this.setAuth({ phase: 'preparing', message: '正在启动官方 agy 登录流程…', accountId: target.id, startedAt: this.now() })
 
-    let listener: CallbackListener
+    ensureAccountSubdirs(workDir)
+    const beforeStore = snapshotIsolatedStoreFiles(workDir)
+    markIsolationUnverified(workDir)
+
+    let session: AgyInteractiveLoginSession
     try {
-      listener = await startCallbackListener({
-        expectedState: state,
-        ...(this.loginPort === undefined ? {} : { port: this.loginPort }),
-        timeoutMs: this.loginTimeoutMs,
-      })
+      session = await driver.startInteractiveLogin({ accountDir: workDir, timeoutMs: this.loginTimeoutMs })
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.setAuth({ phase: 'failed', message: `无法启动本机授权回调监听：${message}`, accountId: target.id })
-      throw new Error(`无法启动本机授权回调监听：${message}`)
+      if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+      this.setAuth({ phase: 'failed', message, accountId: target.id })
+      throw new Error(message)
     }
-
-    const redirectUri = `http://localhost:${listener.port}${OAUTH_CALLBACK_PATH}`
-    const authUrl = buildAuthorizeUrl({ clientId: client.clientId, challenge: pkce.challenge, state, redirectUri })
-
-    let manualResolve!: (code: string) => void
-    const manualPromise = new Promise<{ code: string; state: string }>((resolve) => {
-      manualResolve = (code) => resolve({ code, state })
-    })
 
     const active: ActiveLogin = {
       target,
-      verifier: pkce.verifier,
-      redirectUri,
-      listener,
-      submit: (raw: string) => {
-        const parsed = parseManualCallback(raw, state)
-        if (!parsed.ok) throw new Error(parsed.reason)
-        manualResolve(parsed.code)
-      },
-      cancel: () => {
-        listener.cancel('登录已取消')
-      },
+      workDir,
+      session,
+      cancelled: false,
     }
     this.login = active
 
-    const opened = await this.openBrowser?.(authUrl).catch(() => false)
+    const opened = await this.openBrowser?.(session.authUrl).catch(() => false)
     this.setAuth({
       phase: 'waiting',
       message: opened
-        ? '已打开浏览器，请在页面中完成 Google 授权…'
-        : '请点击授权链接在浏览器中完成登录；无头主机可直接粘贴回调地址',
-      authUrl,
+        ? '已打开浏览器，请在页面完成 Google 授权并粘贴回调地址或授权码…'
+        : '请点击授权链接在浏览器完成登录，再将回调页面 URL 或授权码粘贴到下方提交',
+      authUrl: session.authUrl,
       accountId: target.id,
       startedAt: this.auth.startedAt,
     })
 
-    void this.finishLogin(active, client, Promise.race([listener.result, manualPromise]))
+    void this.finishLogin(active, beforeStore)
     return {
       snapshot: this.snapshot(),
-      message: this.auth.message ?? '等待浏览器授权…',
+      message: this.auth.message ?? '等待 Google 授权…',
     }
   }
 
   submitCallback(callbackUrl: string): AccountActionResult {
     if (!this.login) throw new Error('当前没有等待中的登录流程')
-    this.login.submit(callbackUrl)
-    return { snapshot: this.snapshot(), message: '已收到回调地址，正在完成登录…' }
+    this.login.session.submitCode(callbackUrl)
+    this.setAuth({
+      phase: 'exchanging',
+      message: '已提交授权码，官方 agy 正在完成登录…',
+      authUrl: this.auth.authUrl,
+      accountId: this.login.target.id,
+      startedAt: this.auth.startedAt,
+    })
+    return { snapshot: this.snapshot(), message: '已提交给官方 agy，正在完成登录…' }
   }
 
   /**
-   * 通过 refresh_token 直接新增或覆盖隔离账号：
-   * 换取 access_token 校验有效性 → 拉取邮箱 → 0600 原子落盘 CLI & ACP 凭据 → 提交账号记录。
+   * 通过 refresh_token 导入隔离账号（无 `client_secret` / 无插件直连 Google OAuth）：
+   * 仅向暂存目录写入最小过期种子文件 → 拉起官方 `agy` 自身完成刷新校验并落盘 →
+   * 从临时 `--log-file` 读取邮箱 → 隔离自证通过后原子提交账号目录。
    */
   async importRefreshToken(input: {
     mode?: 'add' | 'relogin'
@@ -372,9 +357,11 @@ export class AccountsManager {
     refreshToken: string
   }): Promise<AccountActionResult> {
     this.syncFromDisk()
+    if (this.disposed) throw new Error('账号服务已卸载')
     if (this.login || this.importing) {
       throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录')
     }
+    const driver = this.requireAuthDriver()
     const refreshToken = extractRefreshTokenInput(input.refreshToken)
     const mode = input.mode ?? 'add'
 
@@ -384,34 +371,39 @@ export class AccountsManager {
       if (id === SYSTEM_ACCOUNT_ID) throw new Error('系统账号使用本机官方 CLI 登录态，不支持通过 RT 覆盖')
       const record = this.file.accounts.find((row) => row.id === id)
       if (!record || !record.dir) throw new Error('账号不存在或已删除')
-      target = { kind: 'relogin', id: record.id, alias: record.alias, home: record.dir }
+      const staging = join(this.baseDir, `.staging-rt-${record.id}-${this.now()}`)
+      target = { kind: 'relogin', id: record.id, alias: record.alias, staging, home: record.dir }
     } else {
       const id = this.randomId()
       if (!isValidAccountId(id)) throw new Error('生成的账号标识不合法')
       const finalDir = accountDirFor(this.baseDir, id)
-      const staging = join(this.baseDir, `.staging-${id}`)
+      const staging = join(this.baseDir, `.staging-rt-${id}`)
       const alias = input.alias?.trim().slice(0, 80) || undefined
       target = { kind: 'add', id, ...(alias ? { alias } : {}), staging, home: finalDir }
     }
 
+    const staging = target.staging as string
     this.importing = true
-    this.setAuth({ phase: 'exchanging', message: '正在验证 refresh_token 并换取登录态…', accountId: target.id, startedAt: this.now() })
-    const client = this.resolveClient()
+    this.setAuth({ phase: 'exchanging', message: '正在交由官方 agy 验证并刷新 refresh_token…', accountId: target.id, startedAt: this.now() })
 
     try {
-      const tokens = await refreshAccessToken({
-        refreshToken,
-        client,
-        fetchImpl: this.fetchImpl,
-        now: this.now,
-      })
-      if (this.disposed) throw new Error('插件已停止，导入已取消')
+      ensureAccountSubdirs(staging)
+      markIsolationUnverified(staging)
+      await writeRefreshTokenSeed(staging, refreshToken)
 
-      const finalTokens: TokenSet = {
-        ...tokens,
-        refreshToken: tokens.refreshToken ?? refreshToken,
+      const probe = await driver.probeAccountStatus({ accountDir: staging, timeoutMs: 25_000 })
+      if (this.disposed) throw new Error('插件已停止，导入已取消')
+      if (!probe.signedIn) {
+        throw new Error(
+          probe.error
+            ? `官方 agy 无法使用该 refresh_token 登录：${probe.error}`
+            : 'refresh_token 无效、已过期，或不属于官方 Antigravity 客户端',
+        )
       }
-      const email = await fetchUserEmail(finalTokens.accessToken, this.fetchImpl)
+      if (!hasIsolatedStoreFile(staging)) {
+        throw new Error('官方 agy 未在隔离目录保存登录态，已中止导入以保护系统登录')
+      }
+      clearIsolationUnverified(staging)
 
       if (target.kind === 'relogin') {
         this.syncFromDisk()
@@ -420,49 +412,33 @@ export class AccountsManager {
         }
       }
 
-      let tokenHome = target.staging ?? target.home
-      await mkdir(join(tokenHome, '.gemini'), { recursive: true })
-      await writeCliTokenFile(tokenHome, finalTokens)
-
-      if (target.kind === 'add') {
-        await rm(target.home, { recursive: true, force: true }).catch(() => undefined)
-        await mkdir(this.baseDir, { recursive: true })
-        await rename(target.staging as string, target.home)
-        tokenHome = target.home
-      }
-
-      let credNote: string | undefined
-      try {
-        await this.writeCredentials({ home: tokenHome, client, tokens: finalTokens })
-      } catch (error) {
-        credNote = redactSensitiveText(error instanceof Error ? error.message : String(error))
-      }
+      await mkdir(this.baseDir, { recursive: true })
+      await rm(target.home, { recursive: true, force: true }).catch(() => undefined)
+      await rename(staging, target.home)
 
       let autoActivated = false
       if (target.kind === 'add') {
-        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !this.tokenExists(this.homeDir, false) && this.readKeyring) {
+        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !hasIsolatedStoreFile(this.homeDir) && this.authDriver) {
           await this.refreshSystemReady(true)
         }
-        autoActivated = this.commitNewAccount(target, tokenHome, email)
+        autoActivated = this.commitNewAccount(target, target.home, probe.email)
       } else {
         this.syncFromDisk()
         const record = this.file.accounts.find((row) => row.id === target.id)
         if (!record) throw new Error('目标账号已删除，导入已取消')
-        if (email) record.email = email
+        if (probe.email) record.email = probe.email
         this.persist()
       }
 
       this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
-      const doneMessage = credNote
-        ? `RT 导入成功，但 ACP 登录态写入失败：${credNote}`
-        : autoActivated
-          ? 'RT 导入成功，已切换到该账号'
-          : 'RT 导入成功；点「使用此账号」切换'
+      const doneMessage = autoActivated
+        ? 'RT 导入成功（已由官方 agy 校验），已切换到该账号'
+        : 'RT 导入成功（已由官方 agy 校验）；点「使用此账号」切换'
       this.setAuth({ phase: 'done', message: doneMessage, accountId: target.id })
       this.emitChange({ kind: 'login', accountId: target.id })
       return { snapshot: this.snapshot(), message: doneMessage }
     } catch (error) {
-      if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+      void rm(staging, { recursive: true, force: true }).catch(() => undefined)
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       if (!this.disposed) {
         this.setAuth({ phase: 'failed', message, accountId: target.id })
@@ -477,9 +453,9 @@ export class AccountsManager {
   async cancelLogin(): Promise<AccountActionResult> {
     const active = this.login
     if (!active) return { snapshot: this.snapshot(), message: '当前没有进行中的登录' }
+    active.cancelled = true
     this.login = undefined
-    active.cancel()
-    await active.listener.close().catch(() => undefined)
+    active.session.cancel()
     if (active.target.staging) void rm(active.target.staging, { recursive: true, force: true }).catch(() => undefined)
     this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: active.target.id })
     return { snapshot: this.snapshot(), message: '已取消登录' }
@@ -503,12 +479,11 @@ export class AccountsManager {
     this.syncFromDisk()
     const index = this.file.accounts.findIndex((row) => row.id === id)
     if (index < 0) throw new Error('账号不存在或已删除')
-    // 若该账号正在重新登录，先中止并清理监听与临时目录，防止换码完成后把凭据写回已删目录。
     if (this.login?.target.id === id) {
       const active = this.login
+      active.cancelled = true
       this.login = undefined
-      active.cancel()
-      await active.listener.close().catch(() => undefined)
+      active.session.cancel()
       if (active.target.staging) {
         await rm(active.target.staging, { recursive: true, force: true }).catch(() => undefined)
       }
@@ -533,42 +508,51 @@ export class AccountsManager {
     const active = this.login
     this.login = undefined
     if (active) {
-      active.cancel()
-      await active.listener.close().catch(() => undefined)
+      active.cancelled = true
+      active.session.cancel()
       if (active.target.staging) await rm(active.target.staging, { recursive: true, force: true }).catch(() => undefined)
     }
   }
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
 
-  private async finishLogin(
-    active: ActiveLogin,
-    client: OAuthClientMeta,
-    callbackPromise: Promise<{ code: string; state: string }>,
-  ): Promise<void> {
-    const { target, verifier, redirectUri } = active
-    try {
-      const callback = await callbackPromise
-      await active.listener.close().catch(() => undefined)
-      if (this.login !== active || this.disposed) return
+  private requireAuthDriver(): AgyAuthDriver {
+    if (!this.authDriver) {
+      throw new Error('官方 agy 登录驱动未初始化：请先安装官方 agy CLI')
+    }
+    return this.authDriver
+  }
 
-      this.setAuth({ phase: 'exchanging', message: '已收到授权，正在换取登录态…', accountId: target.id, startedAt: this.auth.startedAt })
-      const tokens = await exchangeCode({
-        code: callback.code,
-        verifier,
-        client,
-        fetchImpl: this.fetchImpl,
-        redirectUri,
-        now: this.now,
-      })
-      if (this.login !== active || this.disposed) {
+  private async finishLogin(active: ActiveLogin, beforeStore: ReadonlyMap<string, StoreFileStat>): Promise<void> {
+    const { target, workDir } = active
+    try {
+      const outcome = await active.session.result
+      if (active.cancelled || this.login !== active || this.disposed) {
         if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
         return
       }
-      if (!tokens.refreshToken) {
-        throw new Error('Google 未返回 refresh_token；请重新授权并确认 consent')
+
+      // Fail-closed 隔离自证：仅通过目录元数据检查官方 agy 是否确实在隔离目录落盘，不打开凭据文件。
+      const afterStore = snapshotIsolatedStoreFiles(workDir)
+      if (afterStore.size === 0 || (beforeStore.size === 0 && !hasUpdatedIsolatedStoreFile(beforeStore, afterStore))) {
+        throw new Error('官方 agy 未在隔离账号目录写入登录态，已中止以保护系统账号')
       }
-      const email = await fetchUserEmail(tokens.accessToken, this.fetchImpl)
+
+      let email = outcome.email
+      if (!email && this.authDriver) {
+        const probe = await this.authDriver.probeAccountStatus({ accountDir: workDir, timeoutMs: 20_000 })
+        if (!probe.signedIn) {
+          throw new Error(probe.error ? `隔离账号登录后验证失败：${probe.error}` : '隔离账号登录后未检测到有效登录态')
+        }
+        email = probe.email
+      }
+
+      if (active.cancelled || this.login !== active || this.disposed) {
+        if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+        return
+      }
+
+      clearIsolationUnverified(workDir)
 
       if (target.kind === 'relogin') {
         this.syncFromDisk()
@@ -579,65 +563,52 @@ export class AccountsManager {
         }
       }
 
-      let tokenHome = target.staging ?? target.home
-      await mkdir(join(tokenHome, '.gemini'), { recursive: true })
-      await writeCliTokenFile(tokenHome, tokens)
-
+      let finalHome = target.home
       if (target.kind === 'add') {
         await rm(target.home, { recursive: true, force: true }).catch(() => undefined)
         await mkdir(this.baseDir, { recursive: true })
         await rename(target.staging as string, target.home)
-        tokenHome = target.home
+        finalHome = target.home
       }
 
-      let credNote: string | undefined
-      try {
-        await this.writeCredentials({ home: tokenHome, client, tokens })
-      } catch (error) {
-        credNote = error instanceof Error ? error.message : String(error)
-      }
-
-      if (this.login !== active || this.disposed) {
-        if (target.kind === 'add') void rm(tokenHome, { recursive: true, force: true }).catch(() => undefined)
+      if (active.cancelled || this.login !== active || this.disposed) {
+        if (target.kind === 'add') void rm(finalHome, { recursive: true, force: true }).catch(() => undefined)
         return
       }
 
       let autoActivated = false
       if (target.kind === 'add') {
-        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !this.tokenExists(this.homeDir, false) && this.readKeyring) {
+        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !hasIsolatedStoreFile(this.homeDir) && this.authDriver) {
           await this.refreshSystemReady(true)
         }
-        autoActivated = this.commitNewAccount(target, tokenHome, email)
+        autoActivated = this.commitNewAccount(target, finalHome, email)
       } else {
         this.syncFromDisk()
         const record = this.file.accounts.find((row) => row.id === target.id)
         if (!record) {
           this.login = undefined
-          void rm(tokenHome, { recursive: true, force: true }).catch(() => undefined)
+          void rm(finalHome, { recursive: true, force: true }).catch(() => undefined)
           this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: target.id })
           return
         }
         if (email) record.email = email
         this.persist()
       }
+
       this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
       this.login = undefined
-      const doneMessage = credNote
-        ? `登录成功，但 ACP 登录态写入失败：${credNote}`
-        : autoActivated
-          ? '登录成功，已切换到该账号'
-          : '登录成功；点「使用此账号」切换'
+      const doneMessage = autoActivated
+        ? '登录成功，已切换到该账号'
+        : '登录成功；点「使用此账号」切换'
       this.setAuth({ phase: 'done', message: doneMessage, accountId: target.id })
       this.emitChange({ kind: 'login', accountId: target.id })
     } catch (error) {
       if (this.login === active) this.login = undefined
-      await active.listener.close().catch(() => undefined)
       if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
-      if (this.disposed) return
-      if (error instanceof CallbackRejected && error.reason === 'cancelled') return
-      const message = error instanceof Error ? error.message : String(error)
+      if (active.cancelled || this.disposed) return
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       this.setAuth({ phase: 'failed', message, accountId: target.id })
-      this.log?.warn?.('antigravity-acp: 账号登录失败', error)
+      this.log?.warn?.('antigravity-acp: 账号登录失败', message)
     }
   }
 
@@ -656,7 +627,7 @@ export class AccountsManager {
     const activeId = this.activeRecordId()
     const activeReady = activeId === SYSTEM_ACCOUNT_ID
       ? this.isSystemReady()
-      : this.tokenExists(this.file.accounts.find((row) => row.id === activeId)?.dir ?? '', true)
+      : hasVerifiedIsolatedSignIn(this.file.accounts.find((row) => row.id === activeId)?.dir ?? '')
     if (!activeReady) {
       this.file.activeAccountId = record.id
       record.lastUsedAt = this.now()
@@ -728,13 +699,7 @@ export class AccountsManager {
   }
 
   private isSystemReady(): boolean {
-    return this.tokenExists(this.homeDir, false) || this.systemKeyringReady
-  }
-
-  private tokenExists(home: string, checkAcpToken: boolean): boolean {
-    if (!home) return false
-    if (existsSync(join(home, ...CLI_TOKEN_SUBPATH))) return true
-    return checkAcpToken && existsSync(join(home, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME))
+    return hasIsolatedStoreFile(this.homeDir) || this.systemProbedReady
   }
 
   private cleanupStagingDirs(): void {

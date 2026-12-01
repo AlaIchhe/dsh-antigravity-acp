@@ -30,9 +30,7 @@ import type {
   StartLoginRequest,
   SubmitCallbackRequest,
 } from '../shared/rpc-contract.js'
-import { fetchQuotaSnapshot, QUOTA_CACHE_MS, QuotaError } from '../auth/code-assist.js'
-import type { CodeAssistDeps, CodeAssistSessionCache } from '../auth/code-assist.js'
-import { fetchAgyCredits, fetchAgyUsage } from '../runtime/agy-cli.js'
+import { fetchAgyCredits, fetchAgyUsage, QUOTA_CACHE_MS } from '../runtime/agy-cli.js'
 import type { CliRun } from '../runtime/agy-cli.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import type { AccountsManager } from '../accounts/manager.js'
@@ -83,8 +81,8 @@ export interface AntigravityRemoteOptions {
   accounts: AccountsManager
   listModels: (force: boolean) => Promise<ModelsResult>
   installCli: () => Promise<InstallCliResult>
-  deps?: CodeAssistDeps
-  cliQuotaEnabled?: () => boolean
+  /** 可选：是否在查额度时附带运行 `agy --output-format json --print /credits`（默认关闭）。 */
+  cliCreditsEnabled?: () => boolean
   resolveCli?: () => { run: CliRun; cliPath: string } | undefined
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
@@ -95,7 +93,6 @@ interface QuotaCacheEntry {
   quotaAt?: number
   credits?: CreditsSnapshot
   creditsAt?: number
-  codeAssistCache?: CodeAssistSessionCache
   inflight?: Promise<QuotaSnapshot>
   inflightForced?: boolean
 }
@@ -121,8 +118,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
       this._entries.clear()
       return
     }
-    this._entries.delete(`${accountId}:http`)
-    this._entries.delete(`${accountId}:cli`)
+    this._entries.delete(accountId)
   }
 
   /* ── 账号管理 RPC ────────────────────────────────────────────────── */
@@ -185,10 +181,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
     const parsed = parseReadQuotaRequest(request)
     const requestedId = parsed?.accountId
     const account = this.resolveAccount(requestedId)
-    const cliOn = this._options.cliQuotaEnabled?.() === true
+    const creditsOn = this._options.cliCreditsEnabled?.() === true
     const force = parsed?.force === true
-    const key = `${account.id}:${cliOn ? 'cli' : 'http'}`
-    const entry = this.entryFor(key)
+    const entry = this.entryFor(account.id)
 
     while (entry.inflight) {
       const existing = entry.inflight
@@ -199,7 +194,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
       await existing.catch(() => undefined)
     }
 
-    const run = this.fetchQuotaForAccount(account, cliOn, entry, force)
+    const run = this.fetchQuotaForAccount(account, creditsOn, entry, force)
     entry.inflight = run
     entry.inflightForced = force
     try {
@@ -253,57 +248,55 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   private async fetchQuotaForAccount(
     account: { id: string; home: string; system: boolean; revision: number },
-    cliOn: boolean,
+    creditsOn: boolean,
     entry: QuotaCacheEntry,
     force: boolean,
   ): Promise<QuotaSnapshot> {
-    const cli = cliOn ? this._options.resolveCli?.() : undefined
+    const cli = this._options.resolveCli?.()
     this._options.log?.info(
-      `antigravity-acp: 额度取数（账号=${account.id}，force=${force}，方式=${cliOn ? (cli ? 'cli' : 'cli-missing') : 'http'}）`,
+      `antigravity-acp: 额度取数（账号=${account.id}，force=${force}，credits=${creditsOn}，cli=${cli ? 'ready' : 'missing'}）`,
     )
     try {
-      if (cliOn && !cli) {
-        throw new Error('已开启 cliQuotaEnabled 但找不到 agy CLI：请配置 agyCliPath 或关闭该开关（不回落 HTTP）')
+      if (!cli) {
+        return {
+          status: 'error',
+          updatedAt: new Date().toISOString(),
+          groups: [],
+          error: {
+            code: 'cli-missing',
+            message: '未找到官方 agy CLI：请先安装 agy CLI 或在「连接与高级」中配置 agyCliPath',
+          },
+        }
       }
       const now = Date.now()
       const sameRevision = entry.revision === account.revision
       const quotaCached = !force && sameRevision && entry.quota !== undefined && entry.quotaAt !== undefined
         && now - entry.quotaAt < QUOTA_CACHE_MS && entry.quota.status === 'ok'
-      const creditsCached = !force && sameRevision && entry.credits !== undefined && entry.creditsAt !== undefined
-        && now - entry.creditsAt < QUOTA_CACHE_MS && entry.credits.status !== 'error'
+      const creditsCached = !creditsOn
+        ? true
+        : (!force && sameRevision && entry.credits !== undefined && entry.creditsAt !== undefined
+            && now - entry.creditsAt < QUOTA_CACHE_MS && entry.credits.status !== 'error')
+
+      const disabledCredits: CreditsSnapshot = {
+        status: 'unavailable',
+        updatedAt: new Date(now).toISOString(),
+        error: { code: 'cli-disabled', message: '未开启 cliCreditsEnabled，不查询 AI Credits' },
+      }
 
       if (quotaCached && creditsCached) {
-        return { ...entry.quota!, credits: entry.credits }
+        return { ...entry.quota!, credits: creditsOn ? entry.credits : disabledCredits }
       }
 
-      if (!sameRevision) {
-        entry.codeAssistCache = {}
-      } else {
-        entry.codeAssistCache ??= {}
-      }
-
-      const httpDeps = {
-        ...(this._options.deps ?? {}),
-        homedir: () => account.home,
-        readKeyring: account.system ? this._options.deps?.readKeyring : undefined,
-        sessionCache: entry.codeAssistCache,
-      }
-
+      const cliHome = account.system ? undefined : account.home
       const [freshQuota, freshCredits] = await Promise.all([
         quotaCached
           ? Promise.resolve(entry.quota!)
-          : cli
-            ? fetchAgyUsage(cli.run, cli.cliPath, account.home)
-            : fetchQuotaSnapshot(httpDeps),
-        creditsCached
-          ? Promise.resolve(entry.credits!)
-          : cli
-            ? fetchAgyCredits(cli.run, cli.cliPath, account.home)
-            : Promise.resolve<CreditsSnapshot>({
-                status: 'unavailable',
-                updatedAt: new Date(now).toISOString(),
-                error: { code: 'cli-disabled', message: '未开启 cliQuotaEnabled，不查询 AI Credits' },
-              }),
+          : fetchAgyUsage(cli.run, cli.cliPath, cliHome),
+        !creditsOn
+          ? Promise.resolve(disabledCredits)
+          : creditsCached
+            ? Promise.resolve(entry.credits!)
+            : fetchAgyCredits(cli.run, cli.cliPath, cliHome),
       ])
 
       entry.revision = account.revision
@@ -315,12 +308,14 @@ export class AntigravityRemoteService extends TypertRemoteService {
         delete entry.quotaAt
       }
 
-      if (freshCredits.status !== 'error') {
-        entry.credits = freshCredits
-        if (!creditsCached) entry.creditsAt = now
-      } else if (!sameRevision || !entry.credits || entry.credits.status === 'error') {
-        entry.credits = freshCredits
-        delete entry.creditsAt
+      if (creditsOn) {
+        if (freshCredits.status !== 'error') {
+          entry.credits = freshCredits
+          if (!creditsCached) entry.creditsAt = now
+        } else if (!sameRevision || !entry.credits || entry.credits.status === 'error') {
+          entry.credits = freshCredits
+          delete entry.creditsAt
+        }
       }
 
       return { ...freshQuota, credits: freshCredits }
@@ -331,7 +326,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
         status: 'error',
         updatedAt: new Date().toISOString(),
         groups: [],
-        error: { code: error instanceof QuotaError ? error.code : 'request-failed', message },
+        error: { code: 'request-failed', message },
       }
     }
   }

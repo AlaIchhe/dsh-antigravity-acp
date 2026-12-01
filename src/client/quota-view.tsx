@@ -19,8 +19,9 @@ import { createStaticTranslator, useClientTranslator } from './i18n.js'
 import type { ClientLocaleServiceLike, TranslateFn } from './i18n.js'
 import type { AntigravityClientApi } from './remote.js'
 
-const POLL_INTERVAL_MS = 180_000
+const POLL_INTERVAL_MS = 300_000
 const DEFAULT_T = createStaticTranslator('zh')
+const SAFE_VERIFICATION_PREFIX = 'https://accounts.google.com/v3/signin/continue?'
 
 export { matchQuotaGroupForModel, resolveQuotaGroupForModel }
 export type { GroupedQuotaEntry, QuotaGroupMatch }
@@ -123,10 +124,27 @@ export function QuotaDetails({
   t?: TranslateFn
 }) {
   const groups = groupedQuotas(data, t)
+  const verificationUrl = data?.error?.verificationUrl?.startsWith(SAFE_VERIFICATION_PREFIX)
+    ? data.error.verificationUrl
+    : undefined
   return (
     <div style={{ display: 'grid', gap: '10px' }}>
       {data?.error?.message ? (
-        <Notice kind="error">{data.error.message}</Notice>
+        <Notice kind="error">
+          <div style={{ display: 'grid', gap: '6px' }}>
+            <span>{data.error.message}</span>
+            {verificationUrl ? (
+              <a
+                href={verificationUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ fontWeight: 600, textDecoration: 'underline' }}
+              >
+                {t('quota.openVerification')}
+              </a>
+            ) : null}
+          </div>
+        </Notice>
       ) : null}
       {groups.length > 0 ? (
         groups.map((group) => (

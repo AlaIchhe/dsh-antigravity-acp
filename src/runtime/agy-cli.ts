@@ -25,6 +25,38 @@ export interface CliRunRequest {
 export type CliRun = (request: CliRunRequest) => Promise<CliRunResult>
 
 export const AGY_CLI_TIMEOUT_MS = 45_000
+/** Host 侧额度快照缓存有效期（CLI 单次冷启约 6–7s，2 分钟缓存 + SWR 兼顾实时性与流畅度）。 */
+export const QUOTA_CACHE_MS = 120_000
+
+const VERIFICATION_CONTINUE = 'https://developers.google.com/gemini-code-assist/auth/auth_success_gemini'
+const VERIFICATION_URL_RE = /https:\/\/accounts\.google\.com\/v3\/signin\/continue\?[^\s"'<>]+/g
+const MAX_VERIFICATION_TEXT = 8_192
+
+/**
+ * 从 `agy /usage` 的错误报告中提取 Google 账号二次验证链接（VALIDATION_REQUIRED）。
+ * 严格白名单：仅接受 `https://accounts.google.com/v3/signin/continue?...` 且 `continue`
+ * 参数精确指向 `developers.google.com/gemini-code-assist/auth/auth_success_gemini` 的链接，
+ * 绝不透传其它来源 URL。
+ */
+export function extractVerificationUrl(text: string): string | undefined {
+  if (typeof text !== 'string' || text.length === 0 || text.length > MAX_VERIFICATION_TEXT) return undefined
+  if (!/verify your account|VALIDATION_REQUIRED/i.test(text)) return undefined
+  const matches = text.match(VERIFICATION_URL_RE)
+  if (!matches) return undefined
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[).,;]+$/, '')
+    try {
+      const parsed = new URL(cleaned)
+      if (parsed.protocol !== 'https:' || parsed.hostname !== 'accounts.google.com') continue
+      if (parsed.pathname !== '/v3/signin/continue') continue
+      if (parsed.searchParams.get('continue') !== VERIFICATION_CONTINUE) continue
+      return parsed.toString()
+    } catch {
+      continue
+    }
+  }
+  return undefined
+}
 
 export class AgyCliError extends Error {
   readonly code: 'cli-missing' | 'cli-failed' | 'cli-bad-output'
@@ -226,31 +258,76 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: stri
   const updatedAt = new Date().toISOString()
   try {
     const result = await run({
-      argv: [cliPath, '-p', '/usage', '--output-format', 'json'],
+      argv: [cliPath, '--output-format', 'json', '--print', '/usage'],
       timeoutMs: AGY_CLI_TIMEOUT_MS,
       ...(homeDir ? { homeDir } : {}),
     })
-    if (result.exitCode !== 0) {
-      const message = redactSensitiveText(result.stderr.slice(-500))
+    let parsedJson: unknown
+    try {
+      if (result.stdout.trim()) parsedJson = JSON.parse(result.stdout)
+    } catch {
+      parsedJson = undefined
+    }
+    const jsonErrorText = typeof asRecord(parsedJson).error === 'string' ? (asRecord(parsedJson).error as string) : ''
+    const verificationUrl = extractVerificationUrl(jsonErrorText) ?? extractVerificationUrl(result.stderr)
+    if (verificationUrl) {
       return {
         status: 'error',
         updatedAt,
         groups: [],
-        error: { code: 'request-failed', message: `agy /usage 退出码 ${result.exitCode}${message ? `：${message}` : ''}` },
+        error: {
+          code: 'verification-required',
+          message: 'Google 要求完成账号验证后才能继续使用，请点击下方验证链接完成验证',
+          verificationUrl,
+        },
       }
     }
-    let payload: unknown
-    try { payload = JSON.parse(result.stdout) }
-    catch { throw new AgyCliError('cli-bad-output', 'agy /usage 输出不是合法 JSON') }
-    return parseAgyUsage(payload, updatedAt)
+    if (result.exitCode !== 0) {
+      const detail = redactSensitiveText((jsonErrorText || result.stderr).slice(-500))
+      const unauth = /Authentication required|Please visit the URL to log in|not logged (?:in|into)|authentication failed/i.test(detail)
+      return {
+        status: 'error',
+        updatedAt,
+        groups: [],
+        error: {
+          code: unauth ? 'token-missing' : 'request-failed',
+          message: unauth
+            ? '当前账号未登录或登录已失效，请重新登录 Antigravity 账号'
+            : `agy /usage 退出码 ${result.exitCode}${detail ? `：${detail}` : ''}`,
+        },
+      }
+    }
+    if (parsedJson === undefined) {
+      throw new AgyCliError('cli-bad-output', 'agy /usage 输出不是合法 JSON')
+    }
+    return parseAgyUsage(parsedJson, updatedAt)
   } catch (error) {
+    const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+    const verificationUrl = extractVerificationUrl(message)
+    if (verificationUrl) {
+      return {
+        status: 'error',
+        updatedAt,
+        groups: [],
+        error: {
+          code: 'verification-required',
+          message: 'Google 要求完成账号验证后才能继续使用，请点击下方验证链接完成验证',
+          verificationUrl,
+        },
+      }
+    }
+    const unauth = /无法完成登录态刷新|Authentication required|未登录/i.test(message)
     return {
       status: 'error',
       updatedAt,
       groups: [],
       error: {
-        code: error instanceof AgyCliError && error.code === 'cli-bad-output' ? 'bad-response' : 'request-failed',
-        message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+        code: error instanceof AgyCliError && error.code === 'cli-bad-output'
+          ? 'bad-response'
+          : unauth
+            ? 'token-missing'
+            : 'request-failed',
+        message,
       },
     }
   }
@@ -280,7 +357,7 @@ export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir?: st
   const updatedAt = new Date().toISOString()
   try {
     const result = await run({
-      argv: [cliPath, '-p', '/credits', '--output-format', 'json'],
+      argv: [cliPath, '--output-format', 'json', '--print', '/credits'],
       timeoutMs: AGY_CLI_TIMEOUT_MS,
       ...(homeDir ? { homeDir } : {}),
     })
@@ -312,9 +389,12 @@ export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir?: st
 
 /* ── Subprocess 实现 ───────────────────────────────────────────────── */
 
+const CLI_AUTH_REQUIRED_RE = /Authentication required|Please visit the URL to log in|not logged (?:in|into)/i
+const MAX_CLI_STDERR_BYTES = 32 * 1024
+
 function describeCliAuthFailure(stderr: string, exitCode: number | null): string | undefined {
-  if (!/Authentication required|Please visit the URL to log in|not logged (?:in|into)/i.test(stderr)) return undefined
-  return `官方 agy CLI 无法完成登录态刷新${exitCode === null ? '（等待登录超时）' : `（退出码 ${exitCode}）`}：登录已失效，或当前网络/代理无法访问 Google；请先检查出网代理，再重新登录 Antigravity 账号`
+  if (!CLI_AUTH_REQUIRED_RE.test(stderr)) return undefined
+  return `官方 agy CLI 无法完成登录态刷新${exitCode === null ? '（已提前中止等待）' : `（退出码 ${exitCode}）`}：登录已失效，或当前网络/代理无法访问 Google；请先检查出网代理，再重新登录 Antigravity 账号`
 }
 
 export function createSubprocessCliRun(
@@ -325,31 +405,55 @@ export function createSubprocessCliRun(
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs ?? AGY_CLI_TIMEOUT_MS)
     let handle: ReturnType<SubprocessRuntime['spawn']> | undefined
+    const stderrChunks: Buffer[] = []
+    let stderrBytes = 0
+    let stderrText = ''
+    let authAborted = false
     try {
       handle = subprocess.spawn({
         argv,
         cwd: dirname(String(argv[0])),
-        env: buildSubprocessEnv({ proxy: readProxy?.(), ...(homeDir ? { homeDir } : {}) }),
+        env: buildSubprocessEnv({
+          proxy: readProxy?.(),
+          disableAutoUpdate: true,
+          ...(homeDir ? { homeDir } : {}),
+        }),
         stdio: {
           stdin: 'ignore',
           stdout: { maxBytes: 512 * 1024 },
-          stderr: { maxBytes: 32 * 1024 },
+          stderr: 'pipe',
         },
-        graceMs: 5_000,
+        graceMs: 3_000,
         signal: controller.signal,
       })
+      if (handle.stderr) {
+        handle.stderr.on('data', (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          if (stderrBytes < MAX_CLI_STDERR_BYTES) {
+            const slice = buf.subarray(0, MAX_CLI_STDERR_BYTES - stderrBytes)
+            stderrChunks.push(slice)
+            stderrBytes += slice.length
+            stderrText = Buffer.concat(stderrChunks).toString('utf8')
+          }
+          // 未登录时 `agy --print /usage` 会等待 60 秒人工登录；一旦 stderr 出现登录提示立刻中止，避免卡死。
+          if (!authAborted && CLI_AUTH_REQUIRED_RE.test(stderrText)) {
+            authAborted = true
+            controller.abort()
+          }
+        })
+      }
       const outcome = await handle.done
-      const stderr = handle.collected.stderr?.readFrom(0).text ?? ''
-      const authMessage = describeCliAuthFailure(stderr, outcome.exitCode)
+      const finalStderr = stderrText || (handle.collected.stderr?.readFrom(0).text ?? '')
+      const authMessage = describeCliAuthFailure(finalStderr, authAborted ? null : outcome.exitCode)
       if (authMessage) throw new Error(authMessage)
       return {
         exitCode: outcome.exitCode,
         stdout: handle.collected.stdout?.readFrom(0).text ?? '',
-        stderr,
+        stderr: finalStderr,
       }
     } catch (error) {
-      const stderr = handle?.collected.stderr?.readFrom(0).text ?? ''
-      const authMessage = describeCliAuthFailure(stderr, null)
+      const finalStderr = stderrText || (handle?.collected.stderr?.readFrom(0).text ?? '')
+      const authMessage = describeCliAuthFailure(finalStderr, null)
       if (authMessage) throw new Error(authMessage)
       throw error
     } finally {

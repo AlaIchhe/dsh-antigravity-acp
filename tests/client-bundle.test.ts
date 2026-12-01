@@ -15,6 +15,7 @@ import TestRenderer, { act } from 'react-test-renderer'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol'
+import { createAgyAuthDriver } from '../src/accounts/agy-auth-driver.js'
 import { AccountsManager } from '../src/accounts/manager.js'
 import { AntigravityRemoteService } from '../src/remote/service.js'
 import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'
@@ -24,7 +25,6 @@ import { ANTIGRAVITY_REMOTE_INVOCATIONS, PACKAGE_NAME } from '../src/shared/rpc-
 import { createAntigravityClientApi } from '../src/client/remote.js'
 import type { ClientContextLike } from '../src/client/remote.js'
 import {
-  createRealProxiedFetch,
   createRealSubprocessRuntime,
   REAL_AGY_BIN,
   REAL_CLI_TOKEN_ACCOUNTS,
@@ -184,15 +184,19 @@ describe('dist/client.js bundled TSX client', () => {
       dirs.push(baseDir, cacheDir)
 
       const realAccount = REAL_CLI_TOKEN_ACCOUNTS[0]!
+      const { runtime, killAll } = createRealSubprocessRuntime()
+      const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
+      const authDriver = createAgyAuthDriver({
+        subprocess: runtime,
+        resolveCliPath: () => REAL_AGY_BIN,
+        readProxy: () => resolveHttpsProxy(undefined),
+      })
       const accounts = new AccountsManager({
         baseDir,
         homeDir: realAccount.home,
-        loginPort: 0,
+        authDriver,
         openBrowser: async () => false,
       })
-      const realFetch = createRealProxiedFetch()
-      const { runtime, killAll } = createRealSubprocessRuntime()
-      const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
       const catalog = new CatalogStore({
         cacheDir,
         acpVersion: '1.4.0',
@@ -201,8 +205,7 @@ describe('dist/client.js bundled TSX client', () => {
 
       const service = new AntigravityRemoteService(new Context(), {
         accounts,
-        deps: { fetchImpl: realFetch },
-        cliQuotaEnabled: () => false,
+        cliCreditsEnabled: () => false,
         resolveCli: () => (REAL_AGY_BIN ? { run: cliRun, cliPath: REAL_AGY_BIN } : undefined),
         listModels: async (force) => {
           await catalog.refreshCliModels(force)
@@ -264,7 +267,6 @@ describe('dist/client.js bundled TSX client', () => {
       } finally {
         killAll()
         await accounts.dispose()
-        await realFetch.close()
       }
     },
     120_000,

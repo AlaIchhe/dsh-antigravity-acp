@@ -15,8 +15,10 @@
 - **真正并发的私有 MCP 桥**：每个 DSH 对话拥有独立 Bearer token、工具目录、挂起队列与监听器；工具执行、审批与沙箱完全留在 DSH。
 - **原生模型目录与思考强度**：观测 ACP 1.5+ `category === 'model'` 与 `thought_level`（并集只读 `agy models` 家族清单）；设置页通过 `hiddenModels` 控制选择器显示/隐藏。
 - **跨进程会话恢复与活跃续期**：映射持久化在 `sessions.json`（v3），重启后通过 `session/resume` 接回；`promptTimeoutMs` 按无活动超时计时，长任务多步工具循环不会被误杀。
-- **多账号与实时额度**：支持系统账号（只读导入本机 CLI 登录态）与浏览器 OAuth 隔离账号（含无头主机手动粘贴回调）；套餐额度默认走 Cloud Code Assist HTTP，开启 `cliQuotaEnabled` 后切至 `agy -p /usage` 与 `/credits`。
+- **多账号与实时额度（ToS 合规路径）**：系统账号沿用本机官方 `agy` 登录态（不触碰凭据文件）；隔离账号经官方 `agy acp --login` + `--gemini-dir` / `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 独立隔离（无头主机直接粘贴回调 URL 或授权码，RT 导入亦交由官方 `agy` 自身刷新校验）；套餐额度统一经官方 `agy --output-format json --print /usage` 获取（可选开启 `cliCreditsEnabled` 附带查 `/credits`），插件自身对 Google 零直连 HTTP。
 - **类型安全的 RPC 与 TSX 客户端**：Host 与 Client 共享 `src/shared/rpc-contract.ts` 定义的 `remote.antigravity` 9 方法强类型契约，客户端经 rolldown 打包至 `dist/client.js`（零 `node:*` 依赖）。
+
+> **合规与使用范围说明**：本插件仅通过 Google Antigravity 官方未修改的 `agy acp` / `agy` CLI 接口运行。多账号与 Refresh Token 导入功能**仅限本人个人账号自用与迁移**，请勿跨用户共享、池化或转售账号额度（遵守 Google Antigravity Terms of Service §6）。
 
 ## 安装
 

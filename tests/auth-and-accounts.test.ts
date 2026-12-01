@@ -1,355 +1,290 @@
 /**
- * 认证与多账号域测试：零 mock fetch。
- * - 纯函数部分（PKCE、授权 URL、手动回调校验、目录包含性）离线验证；
- * - 凭据导入与 Cloud Code Assist 额度取数使用本机真实凭据直连 Google 端点（严格只读用户真实文件）；
- * - AccountsManager 使用临时目录 + 真实 loopback 回调服务器验证完整生命周期。
+ * 账号域与合规路径回归测试：
+ * - 官方 `--gemini-dir` 隔离元数据、fail-closed 隔离标记、日志邮箱解析与 RT 种子写入（零 `client_secret`）；
+ * - `extractVerificationUrl` 严格白名单（仅 `accounts.google.com/v3/signin/continue` → `auth_success_gemini`）
+ *   与 `fetchAgyUsage` 的 `VALIDATION_REQUIRED` / `token-missing` 处理；
+ * - `AccountsManager` 完整状态机（官方 `agy acp --login`、fail-closed 隔离自证、RT 官方校验导入、并发/取消/删除）；
+ * - 实机测试（本机有官方 `agy` 时运行）：真实 `agy acp --login` URL 生成、空目录隔离验证、
+ *   系统账号 `--log-file` 状态与邮箱探测、真实 `agy --output-format json --print /usage` 与未登录快速中止。
  */
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import {
-  buildAuthorizeUrl,
-  generatePkce,
-  parseManualCallback,
-  resolveOAuthClient,
-} from '../src/auth/oauth-client.js'
+import { createAgyAuthDriver } from '../src/accounts/agy-auth-driver.js'
+import type { AgyAuthDriver, AgyInteractiveLoginSession } from '../src/accounts/agy-auth-driver.js'
 import {
   CLI_TOKEN_SUBPATH,
-  decodeKeyringPayload,
-  ensureAcpCredentials,
-  isTokenUsable,
-  parseTokenState,
-  readCliTokenDetail,
-} from '../src/auth/token-store.js'
-import { fetchQuotaSnapshot, parseQuotaSummary } from '../src/auth/code-assist.js'
-import { isContainedDir, loadAccountsFile, saveAccountsFile } from '../src/accounts/store.js'
+  clearIsolationUnverified,
+  emailFromAgyLog,
+  ensureAccountSubdirs,
+  hasIsolatedStoreFile,
+  hasUpdatedIsolatedStoreFile,
+  hasVerifiedIsolatedSignIn,
+  isIsolationUnverified,
+  isolationArgsForAccount,
+  markIsolationUnverified,
+  snapshotIsolatedStoreFiles,
+  writeRefreshTokenSeed,
+} from '../src/accounts/isolation.js'
 import { AccountsManager, extractRefreshTokenInput } from '../src/accounts/manager.js'
-import { SYSTEM_ACCOUNT_ID } from '../src/accounts/types.js'
+import { createSubprocessCliRun, extractVerificationUrl, fetchAgyUsage } from '../src/runtime/agy-cli.js'
+import { resolveHttpsProxy } from '../src/runtime/proxy.js'
 import {
-  createRealProxiedFetch,
+  createRealSubprocessRuntime,
+  REAL_AGY_BIN,
   REAL_CLI_TOKEN_ACCOUNTS,
   REAL_TESTS_ENABLED,
 } from './helpers/real-env.js'
 
 const dirs: string[] = []
-function makeTemp(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
-  dirs.push(dir)
-  return dir
-}
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-describe('auth & accounts domain (pure invariants)', () => {
-  it('oauth-client generates PKCE, resolves client without binary scan, and validates manual callbacks', () => {
-    const pkce = generatePkce()
-    expect(pkce.verifier.length).toBeGreaterThan(20)
-    expect(pkce.challenge.length).toBeGreaterThan(20)
+describe('accounts isolation, verification whitelist & AccountsManager', () => {
+  it('isolation helpers enforce metadata-only checks, fail-closed marker, log email parsing, and secret-free RT seed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-iso-unit-'))
+    dirs.push(dir)
 
-    const envClient = resolveOAuthClient({ AGY_OAUTH_CLIENT_ID: 'cid', AGY_OAUTH_CLIENT_SECRET: 'csec' })
-    expect(envClient).toEqual({ clientId: 'cid', clientSecret: 'csec' })
-    const defaultClient = resolveOAuthClient({})
-    expect(defaultClient.clientId.length).toBeGreaterThan(5)
+    ensureAccountSubdirs(dir)
+    expect(hasIsolatedStoreFile(dir)).toBe(false)
+    expect(hasVerifiedIsolatedSignIn(dir)).toBe(false)
 
-    const url = buildAuthorizeUrl({ clientId: 'cid', challenge: pkce.challenge, state: 'st123' })
-    expect(url).toContain('code_challenge_method=S256')
-    expect(url).not.toContain('openid')
+    // 已知非凭据启动文件不得误判为已登录
+    writeFileSync(join(dir, '.gemini', 'antigravity-cli', 'installation_id'), 'uuid-1')
+    writeFileSync(join(dir, '.gemini', 'antigravity-cli', 'cli.log'), 'hello')
+    expect(hasIsolatedStoreFile(dir)).toBe(false)
 
-    expect(parseManualCallback('http://localhost:51121/oauth-callback?code=abc&state=st123', 'st123')).toEqual({ ok: true, code: 'abc' })
-    expect(parseManualCallback('http://localhost:51121/oauth-callback?code=abc&state=wrong', 'st123').ok).toBe(false)
-    expect(parseManualCallback('http://localhost:51121/oauth-callback?error=access_denied', 'st123').ok).toBe(false)
+    const before = snapshotIsolatedStoreFiles(dir)
+    markIsolationUnverified(dir)
+    expect(isIsolationUnverified(dir)).toBe(true)
 
-    expect(isTokenUsable(parseTokenState({ access_token: 'tok', expiry: new Date(Date.now() + 300_000).toISOString() }))).toBe(true)
-    expect(isTokenUsable(parseTokenState({ access_token: 'tok', expiry: new Date(Date.now() - 1_000).toISOString() }))).toBe(false)
-    expect(parseQuotaSummary({}).length).toBe(0)
-    expect(parseQuotaSummary({
-      groups: [{
-        groupId: 'grp_gemini',
-        displayName: 'Gemini Models',
-        modelIds: ['gemini-4-neon', 'gemini-4-argon'],
-        buckets: [{ bucketId: 'b1', window: '5h', remainingFraction: 0.8 }],
-      }],
-    })).toEqual([{
-      id: 'grp_gemini',
-      name: 'Gemini Models',
-      models: ['gemini-4-neon', 'gemini-4-argon'],
-      buckets: [{ name: 'b1', window: '5h', remainingFraction: 0.8, remainingPct: 80, disabled: false }],
-    }])
+    // 写入 RT 种子（不含 client_id / client_secret）
+    const seedPath = await writeRefreshTokenSeed(dir, '1//0g-sample-rt-token')
+    const raw = JSON.parse(readFileSync(seedPath, 'utf8')) as Record<string, unknown>
+    expect(raw.client_id).toBeUndefined()
+    expect(raw.client_secret).toBeUndefined()
+    expect((raw.token as { refresh_token?: string }).refresh_token).toBe('1//0g-sample-rt-token')
+    expect((raw.token as { expiry?: string }).expiry).toBe('1970-01-01T00:00:00Z')
+
+    const after = snapshotIsolatedStoreFiles(dir)
+    expect(hasUpdatedIsolatedStoreFile(before, after)).toBe(true)
+    // 仍带 unverified 标记时，fail-closed 视为未就绪
+    expect(hasVerifiedIsolatedSignIn(dir)).toBe(false)
+
+    clearIsolationUnverified(dir)
+    expect(isIsolationUnverified(dir)).toBe(false)
+    expect(hasVerifiedIsolatedSignIn(dir)).toBe(true)
+
+    // 参数构造：仅官方 agy CLI 带 --gemini-dir / --app-data-dir
+    expect(isolationArgsForAccount('/usr/local/bin/agy', dir)).toEqual([
+      '--gemini-dir',
+      join(dir, '.gemini'),
+      '--app-data-dir',
+      'antigravity-cli',
+    ])
+    expect(isolationArgsForAccount('/usr/local/bin/agy', undefined)).toEqual([])
+    expect(isolationArgsForAccount('/opt/agy_acp_server', dir)).toEqual([])
+
+    // 日志邮箱提取（取最后一次合法匹配，忽略非邮箱）
+    const log = [
+      'I1201 21:00:00 server_oauth.go:221] applyAuthResult: email=first@example.com, authMethod=consumer',
+      'I1201 21:00:01 server_oauth.go:226] OAuth: authenticated successfully as real.user@gmail.com',
+    ].join('\n')
+    expect(emailFromAgyLog(log)).toBe('real.user@gmail.com')
+    expect(emailFromAgyLog('OAuth: authenticated successfully as not-an-email')).toBeUndefined()
   })
 
-  it('accounts store enforces directory containment and real loopback OAuth listener starts & cancels cleanly', async () => {
-    const baseDir = makeTemp('agy-accounts-')
-    const sysHome = makeTemp('agy-syshome-')
+  it('extractVerificationUrl strictly whitelists Google sign-in continuation URLs and fetchAgyUsage surfaces verification-required', async () => {
+    const validUrl = 'https://accounts.google.com/v3/signin/continue?dsh=S123&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini'
+    expect(extractVerificationUrl(`VALIDATION_REQUIRED: Please verify your account at ${validUrl}.`)).toBe(validUrl)
 
-    expect(isContainedDir(baseDir, join(baseDir, 'acc_1'))).toBe(true)
-    expect(isContainedDir(baseDir, join(baseDir, '..', 'escape'))).toBe(false)
+    // 拒绝非 accounts.google.com、错误 continue 目标或不含验证提示的链接
+    expect(extractVerificationUrl(`Please verify your account at https://evil.example.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini`)).toBeUndefined()
+    expect(extractVerificationUrl(`Please verify your account at https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fevil.example.com`)).toBeUndefined()
+    expect(extractVerificationUrl(`Normal text mentioning ${validUrl}`)).toBeUndefined()
 
-    const disposableDir = join(baseDir, 'acc_disposable')
-    mkdirSync(disposableDir, { recursive: true })
-    saveAccountsFile(baseDir, {
-      version: 1,
-      accounts: [{ id: 'acc_disposable', alias: 'Disposable', dir: disposableDir, createdAt: 1 }],
-    })
-    expect(loadAccountsFile(baseDir).accounts).toHaveLength(1)
+    const quota = await fetchAgyUsage(
+      async () => ({
+        exitCode: 1,
+        stdout: JSON.stringify({
+          status: 'ERROR',
+          error: `Please verify your account to continue: ${validUrl}`,
+        }),
+        stderr: '',
+      }),
+      '/usr/local/bin/agy',
+    )
+    expect(quota.status).toBe('error')
+    expect(quota.error?.code).toBe('verification-required')
+    expect(quota.error?.verificationUrl).toBe(validUrl)
+  })
 
-    const manager = new AccountsManager({
-      baseDir,
-      homeDir: sysHome,
-      loginPort: 0,
-      openBrowser: async () => false,
-    })
-    try {
-      const started = await manager.startLogin({ mode: 'add', alias: 'Work' })
-      expect(started.snapshot.auth.phase).toBe('waiting')
-      const authUrl = new URL(started.snapshot.auth.authUrl!)
-      expect(authUrl.searchParams.get('code_challenge_method')).toBe('S256')
-      expect(authUrl.searchParams.get('redirect_uri')).toMatch(/^http:\/\/localhost:\d+\/oauth-callback$/)
+  it('AccountsManager drives official agy interactive login with fail-closed isolation verification and cancel/remove cleanup', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-mgr-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-mgr-sys-'))
+    dirs.push(baseDir, sysHome)
 
-      // 真实 loopback HTTP 服务器响应非法 state 拒绝
-      const badResp = await fetch(`${authUrl.searchParams.get('redirect_uri')}?code=x&state=wrong`)
-      expect(badResp.status).toBe(400)
+    let simulateLeak = false
+    let submittedCode: string | undefined
+    let resolveLogin!: (v: { email?: string }) => void
+    let rejectLogin!: (e: Error) => void
 
-      // 取消登录释放端口
-      const cancelled = await manager.cancelLogin()
-      expect(cancelled.snapshot.auth.phase).toBe('cancelled')
-
-      // 切换与删除临时账号，系统账号受保护
-      manager.activate('acc_disposable')
-      expect(manager.active().id).toBe('acc_disposable')
-      await manager.remove('acc_disposable')
-      expect(manager.active().id).toBe(SYSTEM_ACCOUNT_ID)
-      await expect(manager.remove(SYSTEM_ACCOUNT_ID)).rejects.toThrow('系统账号不可删除')
-    } finally {
-      await manager.dispose()
+    const driver: AgyAuthDriver = {
+      async startInteractiveLogin({ accountDir }) {
+        const result = new Promise<{ email?: string }>((resolve, reject) => {
+          resolveLogin = resolve
+          rejectLogin = reject
+        })
+        const session: AgyInteractiveLoginSession = {
+          authUrl: 'https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback',
+          submitCode(raw) {
+            submittedCode = raw
+            if (!simulateLeak) {
+              ensureAccountSubdirs(accountDir)
+              writeFileSync(join(accountDir, ...CLI_TOKEN_SUBPATH), '{"token":{"refresh_token":"rt-written-by-agy"}}')
+            }
+            resolveLogin({ email: 'alice@gmail.com' })
+          },
+          cancel() {
+            rejectLogin(new Error('登录已取消'))
+          },
+          result,
+        }
+        return session
+      },
+      async probeAccountStatus({ accountDir }) {
+        if (!accountDir) return { signedIn: false }
+        return { signedIn: true, email: 'alice@gmail.com' }
+      },
     }
+
+    const mgr = new AccountsManager({ baseDir, homeDir: sysHome, authDriver: driver, randomId: () => 'acc_test_1' })
+
+    // 1. 正常登录流程：等待 → 提交回调 → 隔离自证通过 → 落盘并自动激活（因系统账号未登录）
+    const started = await mgr.startLogin({ mode: 'add', alias: '工作号' })
+    expect(started.snapshot.auth.phase).toBe('waiting')
+    expect(started.snapshot.auth.authUrl).toContain('antigravity.google%2Foauth-callback')
+
+    mgr.submitCallback('https://antigravity.google/oauth-callback?code=4/0A-demo-code')
+    expect(submittedCode).toBe('https://antigravity.google/oauth-callback?code=4/0A-demo-code')
+
+    await new Promise((r) => setTimeout(r, 30))
+    const snap = mgr.snapshot()
+    expect(snap.auth.phase).toBe('done')
+    expect(snap.activeAccountId).toBe('acc_test_1')
+    const added = snap.accounts.find((a) => a.id === 'acc_test_1')
+    expect(added?.email).toBe('alice@gmail.com')
+    expect(added?.ready).toBe(true)
+
+    // 2. Fail-closed：若 agy 未向隔离目录写凭据，登录必须失败且不新增账号
+    simulateLeak = true
+    const mgr2 = new AccountsManager({ baseDir, homeDir: sysHome, authDriver: driver, randomId: () => 'acc_leak' })
+    await mgr2.startLogin({ mode: 'add', alias: '泄露测试' })
+    mgr2.submitCallback('4/0A-leak-code')
+    await new Promise((r) => setTimeout(r, 30))
+    const snap2 = mgr2.snapshot()
+    expect(snap2.auth.phase).toBe('failed')
+    expect(snap2.auth.message).toContain('隔离')
+    expect(snap2.accounts.some((a) => a.id === 'acc_leak')).toBe(false)
+
+    await mgr.dispose()
+    await mgr2.dispose()
   })
 
-  it('imports accounts via refresh_token (raw, kv, JSON) and validates/persists credentials', async () => {
-    expect(extractRefreshTokenInput('1//0e-raw-refresh-token')).toBe('1//0e-raw-refresh-token')
-    expect(extractRefreshTokenInput('refresh_token=1//0e-kv-token')).toBe('1//0e-kv-token')
-    expect(extractRefreshTokenInput(JSON.stringify({ refresh_token: '1//0e-flat-json' }))).toBe('1//0e-flat-json')
-    expect(extractRefreshTokenInput(JSON.stringify({ token: { refresh_token: '1//0e-nested-json' } }))).toBe('1//0e-nested-json')
+  it('AccountsManager imports refresh_token via official agy probe without client_secret and protects existing account on failure', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-rt-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-rt-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    expect(extractRefreshTokenInput('1//0g-raw-token-12345')).toBe('1//0g-raw-token-12345')
+    expect(extractRefreshTokenInput('refresh_token=1//0g-kv-token-12345')).toBe('1//0g-kv-token-12345')
+    expect(extractRefreshTokenInput(JSON.stringify({ token: { refresh_token: '1//0g-nested-12345' } }))).toBe('1//0g-nested-12345')
     expect(() => extractRefreshTokenInput('   ')).toThrow()
-    expect(() => extractRefreshTokenInput('{"access_token":"only"}')).toThrow('refresh_token')
-    expect(() => extractRefreshTokenInput('{bad json')).toThrow('JSON')
+    expect(() => extractRefreshTokenInput('{}')).toThrow()
 
-    const baseDir = makeTemp('agy-rt-accounts-')
-    const sysHome = makeTemp('agy-rt-syshome-')
-    const fakeFetch: typeof fetch = async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-      if (url.includes('/token')) {
-        return new Response(JSON.stringify({
-          access_token: 'ya29.imported-access-token',
-          expires_in: 3600,
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      }
-      if (url.includes('/userinfo')) {
-        return new Response(JSON.stringify({ email: 'imported@example.com' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      }
-      return new Response('not found', { status: 404 })
+    let nextProbe: { signedIn: boolean; email?: string; error?: string } = { signedIn: true, email: 'bob@gmail.com' }
+    let observedSeedJson: Record<string, unknown> | undefined
+
+    const driver: AgyAuthDriver = {
+      async startInteractiveLogin() {
+        throw new Error('not used')
+      },
+      async probeAccountStatus({ accountDir }) {
+        if (!accountDir) return { signedIn: false }
+        const seedFile = join(accountDir, ...CLI_TOKEN_SUBPATH)
+        if (existsSync(seedFile)) {
+          observedSeedJson = JSON.parse(readFileSync(seedFile, 'utf8')) as Record<string, unknown>
+        }
+        return nextProbe
+      },
     }
 
-    const manager = new AccountsManager({
-      baseDir,
-      homeDir: sysHome,
-      fetchImpl: fakeFetch,
-      randomId: () => 'acc_rt_1',
+    const mgr = new AccountsManager({ baseDir, homeDir: sysHome, authDriver: driver, randomId: () => 'acc_rt_1' })
+    const res = await mgr.importRefreshToken({
+      alias: 'RT账号',
+      refreshToken: JSON.stringify({ token: { refresh_token: '1//0g-valid-rt-token' } }),
     })
-    try {
-      const outcome = await manager.importRefreshToken({
-        mode: 'add',
-        alias: 'RT Work',
-        refreshToken: JSON.stringify({ token: { refresh_token: '1//0e-valid-rt-value' } }),
+    expect(res.snapshot.activeAccountId).toBe('acc_rt_1')
+    expect(res.snapshot.accounts.find((a) => a.id === 'acc_rt_1')?.email).toBe('bob@gmail.com')
+    expect(res.snapshot.accounts.find((a) => a.id === 'acc_rt_1')?.ready).toBe(true)
+    expect(observedSeedJson?.client_secret).toBeUndefined()
+    expect((observedSeedJson?.token as { refresh_token?: string })?.refresh_token).toBe('1//0g-valid-rt-token')
+
+    // 重登传入无效 RT 时必须报错且不能破坏已有可用账号
+    nextProbe = { signedIn: false }
+    await expect(
+      mgr.importRefreshToken({ mode: 'relogin', id: 'acc_rt_1', refreshToken: '1//0g-bad-rt-token' }),
+    ).rejects.toThrow(/无效|过期/)
+    expect(mgr.snapshot().accounts.find((a) => a.id === 'acc_rt_1')?.ready).toBe(true)
+
+    await mgr.dispose()
+  })
+
+  it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
+    'real agy 1.5+: interactive --login prints official URL, empty --gemini-dir is isolated, system probe reads email, and /usage aborts fast when unauthenticated',
+    async () => {
+      const emptyDir = mkdtempSync(join(tmpdir(), 'agy-real-empty-'))
+      const loginDir = mkdtempSync(join(tmpdir(), 'agy-real-login-'))
+      dirs.push(emptyDir, loginDir)
+
+      const { runtime, killAll } = createRealSubprocessRuntime()
+      const proxy = resolveHttpsProxy(undefined)
+      const driver = createAgyAuthDriver({
+        subprocess: runtime,
+        resolveCliPath: () => REAL_AGY_BIN,
+        readProxy: () => proxy,
       })
-      expect(outcome.snapshot.auth.phase).toBe('done')
-      expect(outcome.snapshot.activeAccountId).toBe('acc_rt_1')
-      const added = outcome.snapshot.accounts.find((a) => a.id === 'acc_rt_1')
-      expect(added).toMatchObject({ alias: 'RT Work', email: 'imported@example.com', ready: true, active: true })
+      const cliRun = createSubprocessCliRun(runtime, () => proxy)
 
-      const resolved = manager.resolve('acc_rt_1')
-      const cliTokenRaw = JSON.parse(readFileSync(join(resolved!.home, ...CLI_TOKEN_SUBPATH), 'utf8')) as { token?: { refresh_token?: string } }
-      expect(cliTokenRaw.token?.refresh_token).toBe('1//0e-valid-rt-value')
+      try {
+        // 1. 官方 agy acp --login 在隔离目录迅速吐出官方 Google OAuth URL 并干净取消
+        const loginSession = await driver.startInteractiveLogin({ accountDir: loginDir, timeoutMs: 30_000 })
+        expect(loginSession.authUrl).toMatch(/^https:\/\/accounts\.google\.com\/o\/oauth2\//)
+        loginSession.cancel()
+        await expect(loginSession.result).rejects.toThrow()
 
-      // 系统账号不可通过 RT 覆盖
-      await expect(manager.importRefreshToken({
-        mode: 'relogin',
-        id: SYSTEM_ACCOUNT_ID,
-        refreshToken: '1//0e-valid-rt-value',
-      })).rejects.toThrow('系统账号')
-    } finally {
-      await manager.dispose()
-    }
-  })
+        // 2. 空隔离目录必须严格未登录（证明 --gemini-dir + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 绝不穿透系统登录）
+        const emptyProbe = await driver.probeAccountStatus({ accountDir: emptyDir, timeoutMs: 15_000 })
+        expect(emptyProbe.signedIn).toBe(false)
 
-  it('decodes go-keyring payloads (plain, hex, base64, hex+base64) and falls back to keyring only for system account', async () => {
-    const rawJson = JSON.stringify({
-      token: {
-        access_token: 'ya29.test-access',
-        refresh_token: '1//test-refresh',
-        expiry: new Date(Date.now() + 600_000).toISOString(),
-      },
-    })
-    const b64Wrapped = `go-keyring-base64:${Buffer.from(rawJson, 'utf8').toString('base64')}`
-    const hexPlain = Buffer.from(`${rawJson}\n`, 'utf8').toString('hex')
-    const hexB64 = Buffer.from(b64Wrapped, 'utf8').toString('hex')
+        // 3. 系统账号通过官方 agy acp --log-file 探测已登录与邮箱（零打开凭据文件）
+        const sysProbe = await driver.probeAccountStatus({ timeoutMs: 20_000 })
+        expect(sysProbe.signedIn).toBe(true)
+        expect(sysProbe.email).toMatch(/@/)
 
-    expect(JSON.parse(decodeKeyringPayload(rawJson))).toMatchObject({ token: { access_token: 'ya29.test-access' } })
-    expect(JSON.parse(decodeKeyringPayload(b64Wrapped))).toMatchObject({ token: { refresh_token: '1//test-refresh' } })
-    expect(JSON.parse(decodeKeyringPayload(hexPlain))).toMatchObject({ token: { access_token: 'ya29.test-access' } })
-    expect(JSON.parse(decodeKeyringPayload(hexB64))).toMatchObject({ token: { refresh_token: '1//test-refresh' } })
-
-    const emptyHome = makeTemp('agy-nokeyfile-')
-    // 无 readKeyring（隔离账号）：找不到文件时直接空结果
-    const isolated = await readCliTokenDetail(emptyHome)
-    expect(isolated.state).toBeUndefined()
-
-    // 传入 readKeyring（系统账号）：文件不存在时回退系统钥匙串
-    const fromKeyring = await readCliTokenDetail(emptyHome, {
-      readKeyring: async () => ({ status: 'ok', payload: hexB64 }),
-    })
-    expect(fromKeyring.source).toBe('keyring')
-    expect(fromKeyring.state?.accessToken).toBe('ya29.test-access')
-    expect(fromKeyring.state?.refreshToken).toBe('1//test-refresh')
-
-    // 钥匙串被拒绝/锁定时返回可行动提示
-    const deniedQuota = await fetchQuotaSnapshot({
-      homedir: () => emptyHome,
-      readKeyring: async () => ({ status: 'denied', note: 'User interaction is not allowed' }),
-    })
-    expect(deniedQuota.status).toBe('error')
-    expect(deniedQuota.error?.code).toBe('token-missing')
-    expect(deniedQuota.error?.message).toContain('系统钥匙串')
-
-    // AccountsManager.refreshSystemReady 探测钥匙串并更新系统账号 ready（不污染隔离账号）
-    const baseDir = makeTemp('agy-acc-kr-')
-    const manager = new AccountsManager({
-      baseDir,
-      homeDir: emptyHome,
-      readKeyring: async () => ({ status: 'ok', payload: b64Wrapped }),
-    })
-    try {
-      expect(manager.snapshot().accounts[0]?.ready).toBe(false)
-      expect(await manager.refreshSystemReady()).toBe(true)
-      expect(manager.snapshot().accounts[0]?.ready).toBe(true)
-    } finally {
-      await manager.dispose()
-    }
-  })
-
-  it('reuses cached accessToken and projectId across quota refreshes via CodeAssistSessionCache', async () => {
-    const tokenHome = makeTemp('agy-ca-cache-')
-    const cliFile = join(tokenHome, ...CLI_TOKEN_SUBPATH)
-    mkdirSync(dirname(cliFile), { recursive: true })
-    writeFileSync(cliFile, JSON.stringify({
-      token: {
-        access_token: 'ya29.expired-token',
-        refresh_token: '1//rt-valid',
-        expiry: new Date(1_000).toISOString(),
-      },
-    }), 'utf8')
-
-    const calls: string[] = []
-    const fakeFetch: typeof fetch = async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-      if (url.includes('/token')) {
-        calls.push('token')
-        return new Response(JSON.stringify({ access_token: 'ya29.fresh-token', expires_in: 3600 }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        })
+        // 4. 未登录隔离目录跑 agy /usage 必须快速中止（< 15s，不得卡满 45s 超时）
+        mkdirSync(join(emptyDir, '.gemini', 'antigravity-cli'), { recursive: true })
+        const t0 = Date.now()
+        const unauthQuota = await fetchAgyUsage(cliRun, REAL_AGY_BIN!, emptyDir)
+        expect(Date.now() - t0).toBeLessThan(15_000)
+        expect(unauthQuota.status).toBe('error')
+        expect(unauthQuota.error?.code).toBe('token-missing')
+      } finally {
+        killAll()
       }
-      if (url.endsWith(':loadCodeAssist')) {
-        calls.push('loadCodeAssist')
-        return new Response(JSON.stringify({
-          cloudaicompanionProject: 'proj-123',
-          paidTier: { name: 'Google AI Pro' },
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      }
-      if (url.endsWith(':retrieveUserQuotaSummary')) {
-        calls.push('retrieveUserQuotaSummary')
-        return new Response(JSON.stringify({
-          groups: [{
-            displayName: 'Gemini Models',
-            buckets: [{ displayName: '5h', window: '5h', remainingFraction: 0.9 }],
-          }],
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      }
-      return new Response('not found', { status: 404 })
-    }
-
-    const sessionCache: Record<string, unknown> = {}
-    let now = 1_700_000_000_000
-    const first = await fetchQuotaSnapshot({
-      homedir: () => tokenHome,
-      fetchImpl: fakeFetch,
-      sessionCache,
-      now: () => now,
-    })
-    expect(first.status).toBe('ok')
-    expect(first.plan).toBe('Google AI Pro')
-    expect(calls).toEqual(['token', 'loadCodeAssist', 'retrieveUserQuotaSummary'])
-
-    // 第二次刷新（例如用户点手动刷新）：直接复用内存 accessToken 与 projectId，只发 1 次 retrieveUserQuotaSummary
-    calls.length = 0
-    now += 60_000
-    const second = await fetchQuotaSnapshot({
-      homedir: () => tokenHome,
-      fetchImpl: fakeFetch,
-      sessionCache,
-      now: () => now,
-    })
-    expect(second.status).toBe('ok')
-    expect(second.plan).toBe('Google AI Pro')
-    expect(calls).toEqual(['retrieveUserQuotaSummary'])
-  })
-})
-
-describe.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)('auth & accounts domain (real credentials)', () => {
-  it('token-store imports real CLI token read-only and exchanges a fresh access token with Google OAuth', async () => {
-    const sourceAccount = REAL_CLI_TOKEN_ACCOUNTS[0]!
-    const srcCliFile = join(sourceAccount.home, ...CLI_TOKEN_SUBPATH)
-    const tempHome = makeTemp('agy-real-home-')
-    const copiedCliFile = join(tempHome, ...CLI_TOKEN_SUBPATH)
-    mkdirSync(dirname(copiedCliFile), { recursive: true })
-    copyFileSync(srcCliFile, copiedCliFile)
-    const beforeCli = readFileSync(copiedCliFile, 'utf8')
-
-    const realFetch = createRealProxiedFetch()
-    try {
-      const res = await ensureAcpCredentials({ homeDir: tempHome, fetchImpl: realFetch })
-      expect(res.ready, `ensureAcpCredentials failed: ${res.note ?? ''}`).toBe(true)
-      expect(res.status).toBe('imported')
-      // CLI 原始文件严格只读、未被修改
-      expect(readFileSync(copiedCliFile, 'utf8')).toBe(beforeCli)
-      const acpToken = JSON.parse(readFileSync(res.tokenPath, 'utf8')) as { token?: string; refresh_token?: string }
-      expect(typeof acpToken.token).toBe('string')
-      expect(acpToken.token!.length).toBeGreaterThan(20)
-      expect(typeof acpToken.refresh_token).toBe('string')
-    } finally {
-      await realFetch.close()
-    }
-  }, 60_000)
-
-  it('code-assist fetches real quota summary from Cloud Code Assist for every logged-in account', async () => {
-    const realFetch = createRealProxiedFetch()
-    try {
-      for (const account of REAL_CLI_TOKEN_ACCOUNTS) {
-        const snap = await fetchQuotaSnapshot({
-          homedir: () => account.home,
-          fetchImpl: realFetch,
-        })
-        expect(snap.status, `账号 ${account.id} 取数失败: ${snap.error?.message ?? ''}`).toBe('ok')
-        expect(snap.groups.length).toBeGreaterThan(0)
-        const totalBuckets = snap.groups.reduce((sum, g) => sum + g.buckets.length, 0)
-        expect(totalBuckets).toBeGreaterThan(0)
-      }
-    } finally {
-      await realFetch.close()
-    }
-  }, 60_000)
+    },
+    60_000,
+  )
 })

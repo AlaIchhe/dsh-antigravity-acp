@@ -32,7 +32,7 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'accounts.addLogin': '新增账号登录',
   'accounts.importRt': '导入 RT',
   'accounts.importRtTitle': '通过 Refresh Token 导入账号',
-  'accounts.importRtHint': '粘贴纯 refresh_token 或包含 refresh_token 的 JSON（如 antigravity-oauth-token / acp_token.json），将自动换取登录态并获取邮箱。',
+  'accounts.importRtHint': '仅限迁移本人已登录的 Antigravity 账号，禁止跨人共享或池化。粘贴纯 refresh_token 或包含 refresh_token 的 JSON，将交由官方 agy CLI 刷新校验并获取邮箱。',
   'accounts.importRtPlaceholder': '粘贴 refresh_token 或完整 JSON…',
   'accounts.importRtSubmit': '确认导入',
   'accounts.importRtCancel': '取消',
@@ -47,7 +47,7 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'accounts.copied': '已复制',
   'accounts.copyFailed': '复制失败，请手动选中',
   'accounts.openAuthPage': '打开 Google 授权页面',
-  'accounts.callbackPlaceholder': '无头主机：粘贴浏览器跳转后的完整回调地址（http://localhost:51121/oauth-callback?...）',
+  'accounts.callbackPlaceholder': '粘贴浏览器跳转后的回调地址（https://antigravity.google/oauth-callback?...）或授权码',
   'accounts.submitCallback': '提交回调',
   'accounts.activeTag': '当前使用',
   'accounts.readyTag': '已登录',
@@ -84,8 +84,8 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'advanced.agentMode.desc': '仅作用于新建或恢复的 ACP 会话。',
   'advanced.agyCliPath.label': '官方 agy CLI 路径',
   'advanced.agyCliPath.placeholder': '留空依次查 AGY_CLI_BIN、PATH 和默认安装目录',
-  'advanced.cliQuotaEnabled.label': '启用 CLI 额度取数（cliQuotaEnabled）',
-  'advanced.cliQuotaEnabled.desc': '开启后改走 agy -p /usage 与 /credits（含 AI Credits）；未找到 CLI 时直接报错，不回落 HTTP。',
+  'advanced.cliCreditsEnabled.label': '同时查询 AI Credits（cliCreditsEnabled）',
+  'advanced.cliCreditsEnabled.desc': '套餐额度固定通过官方 agy /usage 读取；开启此项后额外运行 agy /credits 显示 AI Credits 余额（会多启动一次 CLI 进程）。',
   'advanced.resumeSessions.label': '跨进程恢复会话（resumeSessions）',
   'advanced.resumeSessions.desc': '重启或空闲回收后通过 session/resume 接回原 ACP 会话。',
   'advanced.idleRecycleMs.label': '空闲回收时长（毫秒）',
@@ -121,6 +121,7 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'quota.remainingSuffix': '剩余额度',
   'quota.noBuckets': '暂无窗口数据',
   'quota.fallbackHint': '共享额度组',
+  'quota.openVerification': '前往 Google 完成账号验证',
 }
 
 export const CLIENT_LOCALE_EN: Record<string, string> = {
@@ -141,7 +142,7 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'accounts.addLogin': 'Add account',
   'accounts.importRt': 'Import RT',
   'accounts.importRtTitle': 'Import account via Refresh Token',
-  'accounts.importRtHint': 'Paste a raw refresh_token or JSON containing refresh_token (e.g. antigravity-oauth-token / acp_token.json). It will be validated and used to fetch the account email.',
+  'accounts.importRtHint': 'For migrating your own Antigravity account only — do not share or pool credentials across users. Paste a raw refresh_token or JSON containing refresh_token; official agy CLI will refresh and verify it.',
   'accounts.importRtPlaceholder': 'Paste refresh_token or JSON…',
   'accounts.importRtSubmit': 'Import',
   'accounts.importRtCancel': 'Cancel',
@@ -156,7 +157,7 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'accounts.copied': 'Copied',
   'accounts.copyFailed': 'Copy failed; select manually',
   'accounts.openAuthPage': 'Open Google authorization page',
-  'accounts.callbackPlaceholder': 'Headless host: paste full callback URL (http://localhost:51121/oauth-callback?...)',
+  'accounts.callbackPlaceholder': 'Paste the callback URL (https://antigravity.google/oauth-callback?...) or authorization code',
   'accounts.submitCallback': 'Submit callback',
   'accounts.activeTag': 'Active',
   'accounts.readyTag': 'Signed in',
@@ -193,8 +194,8 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'advanced.agentMode.desc': 'Applies to newly created or resumed ACP sessions only.',
   'advanced.agyCliPath.label': 'Official agy CLI path',
   'advanced.agyCliPath.placeholder': 'Empty checks AGY_CLI_BIN, PATH, and default install directories',
-  'advanced.cliQuotaEnabled.label': 'Use agy CLI for quota (cliQuotaEnabled)',
-  'advanced.cliQuotaEnabled.desc': 'Runs agy -p /usage and /credits (for AI Credits); errors if CLI is missing without HTTP fallback.',
+  'advanced.cliCreditsEnabled.label': 'Also fetch AI Credits (cliCreditsEnabled)',
+  'advanced.cliCreditsEnabled.desc': 'Plan quota always runs official agy /usage; enable this to also run agy /credits (spawns an extra CLI process).',
   'advanced.resumeSessions.label': 'Resume sessions across restarts (resumeSessions)',
   'advanced.resumeSessions.desc': 'Reconnects prior ACP sessions via session/resume after restart or idle recycle.',
   'advanced.idleRecycleMs.label': 'Idle recycle timeout (ms)',
@@ -230,6 +231,7 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'quota.remainingSuffix': ' remaining',
   'quota.noBuckets': 'No quota windows',
   'quota.fallbackHint': 'Shared quota group',
+  'quota.openVerification': 'Verify account with Google',
 }
 
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string

@@ -161,7 +161,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
-    'drives real HTTP quota, strict cliQuotaEnabled, real agy CLI usage/models, and caching',
+    'drives official agy CLI quota (/usage), optional /credits, real agy models, and caching without HTTP fallback',
     async () => {
       const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-acc-'))
       const cacheDir = mkdtempSync(join(tmpdir(), 'agy-rem-cache-'))
@@ -169,11 +169,10 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
       const realAccount = REAL_CLI_TOKEN_ACCOUNTS[0]!
       const accounts = new AccountsManager({ baseDir, homeDir: realAccount.home })
-      const realFetch = createRealProxiedFetch()
       const { runtime, killAll } = createRealSubprocessRuntime()
       const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
 
-      let cliEnabled = true
+      let creditsEnabled = false
       let exposeCli = false
 
       const catalog = new CatalogStore({
@@ -184,8 +183,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
       const svc = new AntigravityRemoteService(new Context(), {
         accounts,
-        deps: { fetchImpl: realFetch },
-        cliQuotaEnabled: () => cliEnabled,
+        cliCreditsEnabled: () => creditsEnabled,
         resolveCli: () => (exposeCli && REAL_AGY_BIN ? { run: cliRun, cliPath: REAL_AGY_BIN } : undefined),
         listModels: async (force) => {
           await catalog.refreshCliModels(force)
@@ -196,15 +194,15 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       })
 
       try {
-        // 1. cliQuotaEnabled=true 且找不到 CLI → 必须显式报错，绝不回落 HTTP
+        // 1. 找不到 agy CLI → 必须显式报错（cli-missing），绝不回落直连 HTTP
         const failed = await svc.readQuota()
         expect(failed.status).toBe('error')
-        expect(failed.error?.message).toContain('cliQuotaEnabled')
+        expect(failed.error?.code).toBe('cli-missing')
 
-        // 2. 关闭 cliQuotaEnabled → 走真实 Cloud Code Assist HTTP 并缓存
-        cliEnabled = false
+        // 2. 开启真实 agy CLI（默认 cliCreditsEnabled=false）→ 仅运行 `agy --output-format json --print /usage` 并缓存
+        exposeCli = true
         const ok1 = await svc.readQuota({ model: 'gemini-4-neon' })
-        expect(ok1.status, `真实 HTTP 额度读取失败: ${ok1.error?.message ?? ''}`).toBe('ok')
+        expect(ok1.status, `真实 agy /usage 失败: ${ok1.error?.message ?? ''}`).toBe('ok')
         expect(ok1.requestedModel).toBe('gemini-4-neon')
         expect(ok1.groups.length).toBeGreaterThan(0)
         expect(ok1.credits?.error?.code).toBe('cli-disabled')
@@ -213,12 +211,12 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         expect(ok2.status).toBe('ok')
         expect(ok2.updatedAt).toBe(ok1.updatedAt) // 命中内存缓存
 
-        // 3. 开启 cliQuotaEnabled + 真实 agy CLI → 走真实 `agy -p /usage` 与 `/credits`
-        cliEnabled = true
-        exposeCli = true
-        const cliQuota = await svc.readQuota({ force: true })
-        expect(cliQuota.status, `真实 agy /usage 失败: ${cliQuota.error?.message ?? ''}`).toBe('ok')
-        expect(cliQuota.groups.length).toBeGreaterThan(0)
+        // 3. 开启 cliCreditsEnabled → 强制刷新同时获取 AI Credits
+        creditsEnabled = true
+        const withCredits = await svc.readQuota({ force: true })
+        expect(withCredits.status, `真实 agy /usage+/credits 失败: ${withCredits.error?.message ?? ''}`).toBe('ok')
+        expect(withCredits.groups.length).toBeGreaterThan(0)
+        expect(withCredits.credits?.error?.code).not.toBe('cli-disabled')
 
         // 4. listModels 走真实 `agy models`，且按模型暴露精确档位
         const modelsRes = await svc.listModels({ force: true })
@@ -239,7 +237,6 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       } finally {
         killAll()
         await accounts.dispose()
-        await realFetch.close()
       }
     },
     120_000,

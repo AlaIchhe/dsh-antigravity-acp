@@ -2,7 +2,7 @@
 
 [返回主页](../README.md) · [配置](configuration.md) · [更新记录](changelog.md) · [开发与验证](development.md)
 
-本文对应 `dsh-bundle-antigravity-acp` **1.1.0**。
+本文对应 `dsh-bundle-antigravity-acp` **1.3.0**。
 
 ## 核心架构（方案 A）
 
@@ -24,6 +24,6 @@
 ## 额度与多账号
 
 - **系统账号（`primary`）**：使用真实 HOME，只读导入本机官方 CLI 登录态，不可删除。
-- **隔离账号**：每个账号位于 `~/.antigravity-acp-accounts/<id>` 独立 HOME，通过设置页浏览器 OAuth（支持无头主机手动粘贴回调地址）登录，凭据以 `0600` 原子写入。
-- **额度取数**：默认走 Cloud Code Assist HTTP（`loadCodeAssist` → `retrieveUserQuotaSummary`，只读 CLI token 并在内存中刷新）；开启 `cliQuotaEnabled` 后仅走 `agy -p /usage` 与 `/credits`，未找到 CLI 时直接报错。
+- **隔离账号**：每个账号位于 `~/.antigravity-acp-accounts/<id>` 独立 HOME，经官方 `agy acp --login --gemini-dir <dir>/.gemini --app-data-dir antigravity-cli` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 登录：官方 `agy` 自身换发并写入凭据，插件只读取官方日志中的登录邮箱；登录/导入全程带 `.dsh-isolation-unverified` fail-closed 自证，未通过隔离验证的账号一律视为未登录。
+- **额度取数**：唯一路径是官方 `agy --output-format json --print /usage`（`cliCreditsEnabled` 开启时再查 `/credits`）；插件不对 Google 直连任何 HTTP。未安装 `agy` 时报 `AGY_CLI_MISSING` 级错误而不回落 HTTP；未登录时一见到 `Authentication required` 立即中止（约 1.5s）。Host 缓存 2 分钟 + 客户端 SWR，切换账号/切页首帧零闪烁。
 - **用量对账**：单步回合精确直出 `PromptResponse.usage`；多步工具回合中间步以 `usage_update.used` 锚定上下文水位、末步按差额对账并做防爆环钳制。
