@@ -31,7 +31,7 @@ import type {
   SubmitCallbackRequest,
 } from '../shared/rpc-contract.js'
 import { fetchQuotaSnapshot, QUOTA_CACHE_MS, QuotaError } from '../auth/code-assist.js'
-import type { CodeAssistDeps } from '../auth/code-assist.js'
+import type { CodeAssistDeps, CodeAssistSessionCache } from '../auth/code-assist.js'
 import { fetchAgyCredits, fetchAgyUsage } from '../runtime/agy-cli.js'
 import type { CliRun } from '../runtime/agy-cli.js'
 import { redactSensitiveText } from '../runtime/redact.js'
@@ -95,6 +95,7 @@ interface QuotaCacheEntry {
   quotaAt?: number
   credits?: CreditsSnapshot
   creditsAt?: number
+  codeAssistCache?: CodeAssistSessionCache
   inflight?: Promise<QuotaSnapshot>
   inflightForced?: boolean
 }
@@ -198,11 +199,6 @@ export class AntigravityRemoteService extends TypertRemoteService {
       await existing.catch(() => undefined)
     }
 
-    if (force) {
-      delete entry.quotaAt
-      delete entry.creditsAt
-    }
-
     const run = this.fetchQuotaForAccount(account, cliOn, entry, force)
     entry.inflight = run
     entry.inflightForced = force
@@ -280,10 +276,17 @@ export class AntigravityRemoteService extends TypertRemoteService {
         return { ...entry.quota!, credits: entry.credits }
       }
 
+      if (!sameRevision) {
+        entry.codeAssistCache = {}
+      } else {
+        entry.codeAssistCache ??= {}
+      }
+
       const httpDeps = {
         ...(this._options.deps ?? {}),
         homedir: () => account.home,
         readKeyring: account.system ? this._options.deps?.readKeyring : undefined,
+        sessionCache: entry.codeAssistCache,
       }
 
       const [freshQuota, freshCredits] = await Promise.all([
@@ -304,13 +307,21 @@ export class AntigravityRemoteService extends TypertRemoteService {
       ])
 
       entry.revision = account.revision
-      entry.quota = freshQuota
-      if (freshQuota.status === 'error') delete entry.quotaAt
-      else if (!quotaCached) entry.quotaAt = now
+      if (freshQuota.status === 'ok') {
+        entry.quota = freshQuota
+        if (!quotaCached) entry.quotaAt = now
+      } else if (!sameRevision || !entry.quota || entry.quota.status !== 'ok') {
+        entry.quota = freshQuota
+        delete entry.quotaAt
+      }
 
-      entry.credits = freshCredits
-      if (freshCredits.status === 'error') delete entry.creditsAt
-      else if (!creditsCached) entry.creditsAt = now
+      if (freshCredits.status !== 'error') {
+        entry.credits = freshCredits
+        if (!creditsCached) entry.creditsAt = now
+      } else if (!sameRevision || !entry.credits || entry.credits.status === 'error') {
+        entry.credits = freshCredits
+        delete entry.creditsAt
+      }
 
       return { ...freshQuota, credits: freshCredits }
     } catch (error) {

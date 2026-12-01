@@ -18,6 +18,8 @@ export function ModelsTab({
   disabled,
   refreshing,
   onToggle,
+  onSelectAll,
+  onSelectNone,
   onRefresh,
   t = DEFAULT_T,
 }: {
@@ -26,6 +28,8 @@ export function ModelsTab({
   disabled: boolean
   refreshing: boolean
   onToggle: (id: string) => void
+  onSelectAll?: (visibleIds: readonly string[]) => void
+  onSelectNone?: (visibleIds: readonly string[]) => void
   onRefresh: () => void
   t?: TranslateFn
 }) {
@@ -77,6 +81,10 @@ export function ModelsTab({
       refreshLabel={t('models.refresh')}
       refreshingLabel={t('models.refreshing')}
       onToggle={(id) => onToggle(id)}
+      onSelectAll={onSelectAll}
+      onSelectNone={onSelectNone}
+      selectAllLabel={t('models.selectAll')}
+      selectNoneLabel={t('models.selectNone')}
       warning={rows.length > 0 && hiddenCount === rows.length ? t('models.allHiddenWarn') : undefined}
     />
   )

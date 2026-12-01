@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.2.7 · 2026-12-01（优化额度请求流畅度与缓存共享，模型显示/隐藏开关改为点击即时生效）
+
+- **优化：Host 侧额度取数复用内存 `accessToken` 与 `projectId`**（[src/auth/code-assist.ts](../src/auth/code-assist.ts)、[src/remote/service.ts](../src/remote/service.ts)）：新增按账号进程内 `CodeAssistSessionCache`（`projectId/plan` 缓存 30 分钟，`accessToken` 在有效期内复用，401/403 或账号重登自动失效重刷），将热刷/手动刷新由 3 次串行外网请求降至 1 次；强制刷新偶发失败时保留原有有效缓存。
+- **优化：Client 侧额度缓存共享、并发去重与 SWR 无闪烁**（[src/client/remote.ts](../src/client/remote.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)）：药丸与设置页账号卡片共享客户端额度快照缓存并双向同步，首帧零闪烁渲染；切账号命中目标账号缓存时 0ms 切换且后台仅做非强制校验；刷新失败时通过 `mergeQuotaUpdate()` 保留旧额度百分比与进度条并温和提示错误。
+- **优化：模型显示/隐藏改为点击即时生效**（[src/client/settings/SettingsCard.tsx](../src/client/settings/SettingsCard.tsx)、[src/client/settings/ModelsTab.tsx](../src/client/settings/ModelsTab.tsx)、[src/client/i18n.ts](../src/client/i18n.ts)）：移除模型分页的 `DirtyBar` 保存栏，单个开关及批量「全部显示 / 全部隐藏」均改为 0ms 乐观更新 + 后台串行防竞态提交（含 revision 冲突自动刷新重试与失败回滚）；消除首次加载时的只读提示短暂闪烁。
+- **测试**：[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts) 与 [tests/client-bundle.test.ts](../tests/client-bundle.test.ts) 补齐 `CodeAssistSessionCache`、客户端额度共享/去重与真实打包产物模型即时切换回归测试。
+
 ## 1.2.6 · 2026-12-01（升级 dsh-provider-ui 至 ^0.2.0 并重建客户端产物）
 
 - **依赖升级**：将 `dsh-provider-ui` 由 `^0.1.0`（锁 `0.1.0`）升级至 `^0.2.0`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），客户端打包产物 `dist/client.js` 同步纳入 `0.2.0` 共享样式热升级（`PROVIDER_UI_STYLE_REVISION`）、`ComposerQuotaPill` 视口翻转与 `Escape` 焦点还原、`ConfirmButton` / `Tabs` 键盘无障碍与 `ModelList` 增强。

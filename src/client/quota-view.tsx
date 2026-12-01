@@ -98,6 +98,21 @@ export function CreditsDetails({
   )
 }
 
+/**
+ * SWR 合并额度更新：新快照成功时完整替换；刷新失败但已有上次成功数据时，保留原有额度分组与进度条，
+ * 仅附带错误提示，避免偶发抖动把界面清空成空白报错。
+ */
+export function mergeQuotaUpdate(prev: QuotaSnapshot | null, next: QuotaSnapshot): QuotaSnapshot {
+  if (next.status === 'ok') return next
+  if (prev && prev.status === 'ok' && prev.groups.length > 0) {
+    return {
+      ...prev,
+      ...(next.error ? { error: next.error } : {}),
+    }
+  }
+  return next
+}
+
 export function QuotaDetails({
   data,
   showCredits = true,
@@ -110,7 +125,7 @@ export function QuotaDetails({
   const groups = groupedQuotas(data, t)
   return (
     <div style={{ display: 'grid', gap: '10px' }}>
-      {data?.status === 'error' && data.error?.message ? (
+      {data?.error?.message ? (
         <Notice kind="error">{data.error.message}</Notice>
       ) : null}
       {groups.length > 0 ? (
@@ -170,7 +185,7 @@ export function AgYQuotaPill({
   const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const isAcp = snapshot?.current?.provider === PROVIDER_ID
   const model = snapshot?.current?.model
-  const [data, setData] = React.useState<QuotaSnapshot | null>(null)
+  const [data, setData] = React.useState<QuotaSnapshot | null>(() => api.getCachedCurrentQuota())
   const [refreshing, setRefreshing] = React.useState(false)
   const loadRef = React.useRef<((force: boolean) => Promise<void>) | undefined>(undefined)
 
@@ -178,19 +193,22 @@ export function AgYQuotaPill({
   React.useEffect(() => {
     if (!isAcp) return
     let alive = true
+    const cached = api.getCachedCurrentQuota()
+    if (cached) setData(cached)
     const load = async (force: boolean) => {
       if (alive && force) setRefreshing(true)
       try {
         const value = await api.readCurrentQuota({ force })
-        if (alive) setData(value)
+        if (alive) setData((prev) => mergeQuotaUpdate(prev, value))
       } catch (error) {
         if (alive) {
-          setData({
+          const failure: QuotaSnapshot = {
             status: 'error',
             updatedAt: new Date().toISOString(),
             groups: [],
             error: { code: 'request-failed', message: error instanceof Error ? error.message : String(error) },
-          })
+          }
+          setData((prev) => mergeQuotaUpdate(prev, failure))
         }
       } finally {
         if (alive && force) setRefreshing(false)
@@ -199,7 +217,11 @@ export function AgYQuotaPill({
     loadRef.current = load
     void load(false)
     const offQuota = api.subscribeCurrentQuota((next) => { if (alive) setData(next) })
-    const offAccount = api.subscribeAccountChanged(() => { void load(true) })
+    const offAccount = api.subscribeAccountChanged(() => {
+      const nextCached = api.getCachedCurrentQuota()
+      if (alive && nextCached) setData(nextCached)
+      void load(false)
+    })
     const timer = setInterval(() => { void load(false) }, POLL_INTERVAL_MS)
     return () => {
       alive = false

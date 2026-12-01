@@ -8,7 +8,7 @@ import type { AccountView, AccountsResult, QuotaSnapshot } from '../../shared/rp
 import { createStaticTranslator } from '../i18n.js'
 import type { TranslateFn } from '../i18n.js'
 import type { AntigravityClientApi } from '../remote.js'
-import { QuotaDetails } from '../quota-view.js'
+import { QuotaDetails, mergeQuotaUpdate } from '../quota-view.js'
 
 const DEFAULT_T = createStaticTranslator('zh')
 
@@ -23,36 +23,43 @@ function AccountQuotaBlock({
   active: boolean
   t: TranslateFn
 }) {
-  const [data, setData] = React.useState<QuotaSnapshot | null>(null)
+  const [data, setData] = React.useState<QuotaSnapshot | null>(() => api.getCachedAccountQuota(account.id))
   const [refreshing, setRefreshing] = React.useState(false)
   const versionRef = React.useRef(0)
 
   const load = React.useCallback(async (force: boolean) => {
     const version = ++versionRef.current
-    setRefreshing(true)
+    if (force) setRefreshing(true)
     try {
       const value = await api.readAccountQuota(account.id, force)
-      if (version === versionRef.current) setData(value)
+      if (version === versionRef.current) setData((prev) => mergeQuotaUpdate(prev, value))
     } catch (error) {
       if (version === versionRef.current) {
-        setData({
+        const failure: QuotaSnapshot = {
           status: 'error',
           updatedAt: new Date().toISOString(),
           groups: [],
           error: { code: 'request-failed', message: error instanceof Error ? error.message : String(error) },
-        })
+        }
+        setData((prev) => mergeQuotaUpdate(prev, failure))
       }
     } finally {
-      if (version === versionRef.current) setRefreshing(false)
+      if (version === versionRef.current && force) setRefreshing(false)
     }
   }, [api, account.id])
 
-  // 仅当账号标签可见且账号已登录时自动取数，避免隐藏标签或未登录账号触发无效报错请求。
+  // 订阅同账号额度更新（例如药丸刷新），并仅在账号标签可见且账号已登录时静默校验，避免切页闪烁。
   React.useEffect(() => {
-    if (!active || !account.ready) return
+    const cached = api.getCachedAccountQuota(account.id)
+    if (cached) setData(cached)
+    const off = api.subscribeAccountQuota(account.id, (next) => setData(next))
+    if (!active || !account.ready) return off
     void load(false)
-    return () => { versionRef.current += 1 }
-  }, [active, account.ready, load])
+    return () => {
+      off()
+      versionRef.current += 1
+    }
+  }, [active, account.id, account.ready, api, load])
 
   return (
     <div style={{ display: 'grid', gap: '6px', paddingTop: '6px', borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16))' }}>
@@ -130,7 +137,7 @@ export function AccountsTab({
         if (next.auth.phase === 'done') {
           setNotice({ kind: 'ok', text: next.auth.message ?? t('accounts.loginSuccess') })
           setCallbackUrl('')
-          api.notifyAccountChanged()
+          api.notifyAccountChanged({ invalidate: true })
         } else if (next.auth.phase === 'failed') {
           setNotice({ kind: 'error', text: next.auth.message ?? t('accounts.loginFailed') })
         }
@@ -139,7 +146,10 @@ export function AccountsTab({
     return () => clearInterval(timer)
   }, [api, authPhase, t])
 
-  const runAction = async (fn: () => Promise<AccountsResult>, notifyPill = false) => {
+  const runAction = async (
+    fn: () => Promise<AccountsResult>,
+    notifyOptions: false | true | { invalidate?: boolean } = false,
+  ) => {
     setBusy(true)
     try {
       const next = await fn()
@@ -147,7 +157,11 @@ export function AccountsTab({
       setState(next)
       if (next.auth.phase === 'done') setCallbackUrl('')
       if (next.message) setNotice({ kind: 'ok', text: next.message })
-      if (notifyPill || next.auth.phase === 'done') api.notifyAccountChanged()
+      if (notifyOptions !== false || next.auth.phase === 'done') {
+        const invalidate = next.auth.phase === 'done'
+          || (typeof notifyOptions === 'object' && notifyOptions.invalidate === true)
+        api.notifyAccountChanged({ invalidate })
+      }
     } catch (error) {
       if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
     } finally {
@@ -368,7 +382,7 @@ export function AccountsTab({
                       label={t('accounts.delete')}
                       confirmLabel={t('accounts.confirmDelete')}
                       disabled={busy}
-                      onConfirm={() => { void runAction(() => api.removeAccount(account.id), true) }}
+                      onConfirm={() => { void runAction(() => api.removeAccount(account.id), { invalidate: true }) }}
                     />
                   </>
                 ) : null}

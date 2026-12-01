@@ -80,12 +80,18 @@ interface RawRemoteFace {
 export interface AntigravityClientApi {
   /** 读取当前账号额度并广播给额度药丸。 */
   readCurrentQuota(req?: Omit<ReadQuotaRequest, 'accountId'>): Promise<QuotaSnapshot>
-  /** 读取指定账号额度（不广播给药丸，用于设置页逐账号卡片）。 */
+  /** 读取指定账号额度（同步写入客户端缓存；命中当前活跃账号时同步更新药丸）。 */
   readAccountQuota(accountId: string, force?: boolean): Promise<QuotaSnapshot>
+  /** 同步读取客户端已缓存的当前账号额度（用于首帧零闪烁渲染）。 */
+  getCachedCurrentQuota(): QuotaSnapshot | null
+  /** 同步读取客户端已缓存的指定账号额度（用于设置页切标签零闪烁渲染）。 */
+  getCachedAccountQuota(accountId: string): QuotaSnapshot | null
   /** 订阅当前账号最新额度（药丸用）。 */
   subscribeCurrentQuota(listener: (snapshot: QuotaSnapshot) => void): () => void
-  /** 账号切换/登录/删除后通知药丸重新取数。 */
-  notifyAccountChanged(): void
+  /** 订阅指定账号最新额度（账号卡片用）。 */
+  subscribeAccountQuota(accountId: string, listener: (snapshot: QuotaSnapshot) => void): () => void
+  /** 账号切换/登录/删除/取数方式变更后通知药丸与设置页同步；`invalidate: true` 时清空客户端额度缓存。 */
+  notifyAccountChanged(options?: { invalidate?: boolean }): void
   subscribeAccountChanged(listener: () => void): () => void
 
   listModels(force?: boolean): Promise<ModelsResult>
@@ -126,7 +132,38 @@ export function mountAntigravityRemote(ctx: ClientContextLike): () => void {
 
 export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityClientApi {
   const quotaListeners = new Set<(snapshot: QuotaSnapshot) => void>()
+  const accountQuotaListeners = new Map<string, Set<(snapshot: QuotaSnapshot) => void>>()
   const accountListeners = new Set<() => void>()
+  let currentQuotaCache: QuotaSnapshot | null = null
+  const accountQuotaCache = new Map<string, QuotaSnapshot>()
+  let activeAccountIdCache: string | null = null
+  const inflightCurrent = new Map<string, Promise<QuotaSnapshot>>()
+  const inflightAccount = new Map<string, Promise<QuotaSnapshot>>()
+
+  const emitCurrentQuota = (snapshot: QuotaSnapshot) => {
+    currentQuotaCache = snapshot
+    for (const listener of quotaListeners) listener(snapshot)
+  }
+
+  const emitAccountQuota = (accountId: string, snapshot: QuotaSnapshot) => {
+    accountQuotaCache.set(accountId, snapshot)
+    const set = accountQuotaListeners.get(accountId)
+    if (set) {
+      for (const listener of set) listener(snapshot)
+    }
+  }
+
+  const observeAccounts = (result: AccountsResult): AccountsResult => {
+    const prevActive = activeAccountIdCache
+    activeAccountIdCache = result.activeAccountId
+    if (result.activeAccountId !== prevActive) {
+      const cachedForNext = accountQuotaCache.get(result.activeAccountId)
+      if (cachedForNext && cachedForNext.status === 'ok') {
+        emitCurrentQuota(cachedForNext)
+      }
+    }
+    return result
+  }
 
   const call = async <T>(
     invoke: (face: RawRemoteFace) => Promise<unknown> | undefined,
@@ -140,20 +177,75 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
 
   return {
     async readCurrentQuota(req) {
-      const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.(req))
-      if (snapshot.status === 'ok') {
-        for (const listener of quotaListeners) listener(snapshot)
-      }
-      return snapshot
+      const force = req?.force === true
+      const inflightKey = `${force ? '1' : '0'}:${req?.model ?? ''}`
+      const existing = inflightCurrent.get(inflightKey)
+      if (existing) return existing
+      const activeAtStart = activeAccountIdCache
+      const task = (async () => {
+        const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.(req))
+        if (snapshot.status === 'ok') {
+          emitCurrentQuota(snapshot)
+          if (activeAtStart && activeAtStart === activeAccountIdCache) {
+            emitAccountQuota(activeAtStart, snapshot)
+          }
+        }
+        return snapshot
+      })().finally(() => {
+        if (inflightCurrent.get(inflightKey) === task) inflightCurrent.delete(inflightKey)
+      })
+      inflightCurrent.set(inflightKey, task)
+      return task
     },
     async readAccountQuota(accountId, force = false) {
-      return call<QuotaSnapshot>((face) => face.readQuota?.({ accountId, force }))
+      const inflightKey = `${accountId}:${force ? '1' : '0'}`
+      const existing = inflightAccount.get(inflightKey)
+      if (existing) return existing
+      const task = (async () => {
+        const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.({ accountId, force }))
+        if (snapshot.status === 'ok') {
+          emitAccountQuota(accountId, snapshot)
+          if (activeAccountIdCache === accountId) {
+            emitCurrentQuota(snapshot)
+          }
+        }
+        return snapshot
+      })().finally(() => {
+        if (inflightAccount.get(inflightKey) === task) inflightAccount.delete(inflightKey)
+      })
+      inflightAccount.set(inflightKey, task)
+      return task
+    },
+    getCachedCurrentQuota() {
+      return currentQuotaCache
+    },
+    getCachedAccountQuota(accountId) {
+      const direct = accountQuotaCache.get(accountId)
+      if (direct) return direct
+      if (activeAccountIdCache === accountId && currentQuotaCache) return currentQuotaCache
+      return null
     },
     subscribeCurrentQuota(listener) {
       quotaListeners.add(listener)
       return () => { quotaListeners.delete(listener) }
     },
-    notifyAccountChanged() {
+    subscribeAccountQuota(accountId, listener) {
+      let set = accountQuotaListeners.get(accountId)
+      if (!set) {
+        set = new Set()
+        accountQuotaListeners.set(accountId, set)
+      }
+      set.add(listener)
+      return () => {
+        set?.delete(listener)
+        if (set && set.size === 0) accountQuotaListeners.delete(accountId)
+      }
+    },
+    notifyAccountChanged(options) {
+      if (options?.invalidate) {
+        currentQuotaCache = null
+        accountQuotaCache.clear()
+      }
       for (const listener of accountListeners) listener()
     },
     subscribeAccountChanged(listener) {
@@ -161,13 +253,16 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       return () => { accountListeners.delete(listener) }
     },
     listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
-    listAccounts: () => call<AccountsResult>((face) => face.listAccounts?.()),
-    startAccountLogin: (req) => call<AccountsResult>((face) => face.startAccountLogin?.(req)),
-    importAccountRefreshToken: (req) => call<AccountsResult>((face) => face.importAccountRefreshToken?.(req)),
-    submitAccountCallback: (callbackUrl) => call<AccountsResult>((face) => face.submitAccountCallback?.({ callbackUrl })),
-    cancelAccountLogin: () => call<AccountsResult>((face) => face.cancelAccountLogin?.()),
-    activateAccount: (id) => call<AccountsResult>((face) => face.activateAccount?.({ id })),
-    removeAccount: (id) => call<AccountsResult>((face) => face.removeAccount?.({ id })),
+    listAccounts: () => call<AccountsResult>((face) => face.listAccounts?.()).then(observeAccounts),
+    startAccountLogin: (req) => call<AccountsResult>((face) => face.startAccountLogin?.(req)).then(observeAccounts),
+    importAccountRefreshToken: (req) => call<AccountsResult>((face) => face.importAccountRefreshToken?.(req)).then(observeAccounts),
+    submitAccountCallback: (callbackUrl) => call<AccountsResult>((face) => face.submitAccountCallback?.({ callbackUrl })).then(observeAccounts),
+    cancelAccountLogin: () => call<AccountsResult>((face) => face.cancelAccountLogin?.()).then(observeAccounts),
+    activateAccount: (id) => call<AccountsResult>((face) => face.activateAccount?.({ id })).then(observeAccounts),
+    removeAccount: (id) => call<AccountsResult>((face) => face.removeAccount?.({ id })).then((res) => {
+      accountQuotaCache.delete(id)
+      return observeAccounts(res)
+    }),
     installCli: () => call<InstallCliResult>((face) => face.installCli?.(), 180_000),
   }
 }

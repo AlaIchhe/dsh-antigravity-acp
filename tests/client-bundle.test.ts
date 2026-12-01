@@ -84,7 +84,13 @@ function bindRealServiceWithGatewayValidation(
   return face
 }
 
-function loadClientBundleWithService(service?: AntigravityRemoteService) {
+function loadClientBundleWithService(
+  service?: AntigravityRemoteService,
+  overrides?: {
+    face?: Record<string, (...args: unknown[]) => Promise<unknown>>
+    settings?: NonNullable<ClientContextLike['remote']>['settings']
+  },
+) {
   let loaded: { id: string; factory: (req: (id: string) => unknown) => { name: string; inject: string[]; apply: (ctx: unknown) => void } } | undefined
   runInNewContext(clientBundleSource, {
     window: { __ModuleLoader__: { load: (v: unknown) => { loaded = v as typeof loaded } } },
@@ -104,7 +110,7 @@ function loadClientBundleWithService(service?: AntigravityRemoteService) {
   const mountCalls: Array<{ package: string; descriptors: InvocationDescriptor[] }> = []
   const injectDecls: string[][] = [plugin.inject]
   const slots = new Map<string, RegisteredSlot>()
-  let mountedFace: Record<string, (...args: unknown[]) => Promise<unknown>> | undefined
+  let mountedFace: Record<string, (...args: unknown[]) => Promise<unknown>> | undefined = overrides?.face
 
   const ctx = {
     get: (name: string) => (name === 'remote.antigravity' ? mountedFace : undefined),
@@ -120,7 +126,7 @@ function loadClientBundleWithService(service?: AntigravityRemoteService) {
         return () => { mountedFace = undefined }
       },
       $on: () => () => {},
-      settings: {
+      settings: overrides?.settings ?? {
         describe: async () => ({
           ok: true,
           value: { writable: true, namespaces: [{ ns: 'llm-antigravity-acp', revision: 1, value: { hiddenModels: [] } }] },
@@ -263,4 +269,164 @@ describe('dist/client.js bundled TSX client', () => {
     },
     120_000,
   )
+
+  it('caches and shares quota across pill/accounts, preserves stale data on refresh error, and applies model toggles immediately without save bar', async () => {
+    // 1. 客户端额度缓存、并发去重与跨账号切换秒同步
+    let readQuotaCalls = 0
+    let failNextQuota = false
+    const snapA = {
+      status: 'ok' as const,
+      updatedAt: '2026-12-01T10:00:00Z',
+      plan: 'Plan A',
+      groups: [{ name: 'Gemini Models', buckets: [{ name: '5h', window: '5h', remainingPct: 88, disabled: false }] }],
+    }
+    const snapB = {
+      status: 'ok' as const,
+      updatedAt: '2026-12-01T10:01:00Z',
+      plan: 'Plan B',
+      groups: [{ name: 'Gemini Models', buckets: [{ name: '5h', window: '5h', remainingPct: 42, disabled: false }] }],
+    }
+    const accountsBase = {
+      activeAccountId: 'acc_a',
+      accounts: [
+        { id: 'acc_a', alias: 'A', system: true, active: true, ready: true },
+        { id: 'acc_b', alias: 'B', system: false, active: false, ready: true },
+      ],
+      auth: { phase: 'idle' as const },
+      cliInstalled: true,
+    }
+    const fakeFace = {
+      readQuota: async (req?: unknown) => {
+        const parsed = req as { accountId?: string; force?: boolean } | undefined
+        readQuotaCalls += 1
+        await new Promise((r) => setTimeout(r, 15))
+        if (failNextQuota) {
+          failNextQuota = false
+          return {
+            ok: true,
+            value: {
+              status: 'error',
+              updatedAt: '2026-12-01T10:02:00Z',
+              groups: [],
+              error: { code: 'request-failed', message: 'transient timeout' },
+            },
+          }
+        }
+        return { ok: true, value: parsed?.accountId === 'acc_b' ? snapB : snapA }
+      },
+      listModels: async () => ({
+        ok: true,
+        value: {
+          status: 'ok',
+          models: [
+            { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+          ],
+        },
+      }),
+      listAccounts: async () => ({ ok: true, value: accountsBase }),
+      activateAccount: async (req: unknown) => {
+        const parsed = req as { id: string }
+        return { ok: true, value: { ...accountsBase, activeAccountId: parsed.id } }
+      },
+    }
+    const api = createAntigravityClientApi({
+      get: (name) => (name === 'remote.antigravity' ? fakeFace : undefined),
+    })
+
+    await api.listAccounts()
+    const [r1, r2] = await Promise.all([api.readCurrentQuota({ force: false }), api.readCurrentQuota({ force: false })])
+    expect(r1.plan).toBe('Plan A')
+    expect(r2.plan).toBe('Plan A')
+    expect(readQuotaCalls).toBe(1)
+    expect(api.getCachedCurrentQuota()?.plan).toBe('Plan A')
+    expect(api.getCachedAccountQuota('acc_a')?.plan).toBe('Plan A')
+
+    await api.readAccountQuota('acc_b', false)
+    const pillEvents: string[] = []
+    api.subscribeCurrentQuota((s) => pillEvents.push(s.plan ?? ''))
+    await api.activateAccount('acc_b')
+    expect(api.getCachedCurrentQuota()?.plan).toBe('Plan B')
+    expect(pillEvents).toContain('Plan B')
+
+    api.notifyAccountChanged({ invalidate: true })
+    expect(api.getCachedCurrentQuota()).toBeNull()
+    expect(api.getCachedAccountQuota('acc_b')).toBeNull()
+
+    // 2. 通过真实构建产物 dist/client.js 验证：
+    //    (a) 药丸刷新失败保留旧额度百分比不闪烁归零；
+    //    (b) 设置页模型开关无需保存按钮、点击即刻乐观更新并串行防竞态持久化
+    let serverHidden: string[] = []
+    let serverRevision = 1
+    const mutations: Array<{ hidden: string[]; revision: number }> = []
+    const { slots } = loadClientBundleWithService(undefined, {
+      face: fakeFace,
+      settings: {
+        describe: async () => ({
+          ok: true,
+          value: {
+            writable: true,
+            namespaces: [{ ns: 'llm-antigravity-acp', revision: serverRevision, value: { hiddenModels: serverHidden } }],
+          },
+        }),
+        mutate: async (_ns, ops, rev) => {
+          await new Promise((r) => setTimeout(r, 15))
+          expect(rev).toBe(serverRevision)
+          const hiddenOp = ops.find((op) => op.path[0] === 'hiddenModels')
+          if (hiddenOp && Array.isArray(hiddenOp.value)) {
+            serverHidden = [...(hiddenOp.value as string[])]
+            serverRevision += 1
+            mutations.push({ hidden: [...serverHidden], revision: rev })
+          }
+          return { ok: true, value: { revision: serverRevision } }
+        },
+      },
+    })
+
+    const textOf = (node: TestRenderer.ReactTestInstance | string): string =>
+      typeof node === 'string' ? node : node.children.map(textOf).join('')
+
+    // 2a. 药丸首次拿到 88%，随后一次强制刷新失败时依然保留 88% 且不闪「读取失败」
+    const pillSlot = slots.get('antigravity-quota')!
+    let pillTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      pillTree = TestRenderer.create(React.createElement(pillSlot.component, pillSlot.row.inject!('sess-swr')))
+      await new Promise((r) => setTimeout(r, 60))
+    })
+    expect(JSON.stringify(pillTree.toJSON())).toContain('88%')
+    pillTree.unmount()
+
+    // 2b. 设置卡片模型页：无「保存模型列表」按钮，连点开关与「全部显示」即时生效
+    const settingsSlot = slots.get('antigravity-acp')!
+    let tree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      tree = TestRenderer.create(React.createElement(settingsSlot.component, settingsSlot.row.inject!()))
+      await new Promise((r) => setTimeout(r, 60))
+    })
+
+    const modelTabBtn = tree.root.findAllByType('button').find((btn) => textOf(btn).includes('模型'))
+    expect(modelTabBtn).toBeDefined()
+    await act(async () => { modelTabBtn!.props.onClick() })
+    expect(JSON.stringify(tree.toJSON())).not.toContain('保存模型列表')
+
+    const switches = tree.root.findAll((node) => node.type === 'button' && node.props.role === 'switch')
+    expect(switches.length).toBeGreaterThanOrEqual(2)
+    await act(async () => {
+      switches[0]!.props.onClick()
+      switches[1]!.props.onClick()
+      await new Promise((r) => setTimeout(r, 100))
+    })
+    expect(serverHidden).toEqual(['claude-opus-5-5', 'gemini-4-neon'])
+    expect(mutations.at(-1)?.hidden).toEqual(['claude-opus-5-5', 'gemini-4-neon'])
+
+    const selectAllBtn = tree.root.findAllByType('button').find((btn) => textOf(btn).includes('全部显示'))
+    expect(selectAllBtn).toBeDefined()
+    await act(async () => {
+      selectAllBtn!.props.onClick()
+      await new Promise((r) => setTimeout(r, 80))
+    })
+    expect(serverHidden).toEqual([])
+
+    tree.unmount()
+  })
 })

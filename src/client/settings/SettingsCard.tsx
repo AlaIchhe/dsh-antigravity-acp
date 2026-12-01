@@ -56,16 +56,21 @@ export function AntigravitySettingsCard({
   const [matchedNs, setMatchedNs] = React.useState<string | null>(null)
   const [revision, setRevision] = React.useState<number | null>(null)
   const [writable, setWritable] = React.useState(false)
-  const [baseline, setBaseline] = React.useState<string[]>([])
+  const [settingsLoaded, setSettingsLoaded] = React.useState(false)
   const [draft, setDraft] = React.useState<string[]>([])
   const [advBaseline, setAdvBaseline] = React.useState<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
   const [advDraft, setAdvDraft] = React.useState<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
   const [saving, setSaving] = React.useState(false)
+  const [modelsError, setModelsError] = React.useState<string | null>(null)
   const [status, setStatus] = React.useState<{ kind: 'ok' | 'error' | 'busy'; text: string } | null>(null)
   const alive = React.useRef(true)
   const baselineRef = React.useRef<string[]>([])
+  const desiredHiddenRef = React.useRef<string[]>([])
+  const hiddenFlushingRef = React.useRef(false)
   const advBaselineRef = React.useRef<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
   const matchedNsRef = React.useRef<string | null>(null)
+  const revisionRef = React.useRef<number | null>(null)
+  const writableRef = React.useRef(false)
 
   React.useEffect(() => {
     alive.current = true
@@ -74,7 +79,9 @@ export function AntigravitySettingsCard({
 
   const loadSettings = React.useCallback(async () => {
     if (!remote?.settings?.describe) {
-      setStatus({ kind: 'error', text: t('settings.noDescribe') })
+      const msg = t('settings.noDescribe')
+      setStatus({ kind: 'error', text: msg })
+      setModelsError(msg)
       return
     }
     try {
@@ -82,16 +89,23 @@ export function AntigravitySettingsCard({
       if (!alive.current) return
       const ns = matchSettingsNamespace(doc.namespaces)
       const nsId = typeof ns?.ns === 'string' ? ns.ns : null
+      const nextWritable = doc.writable === true && nsId !== null
+      const nextRevision = typeof ns?.revision === 'number' ? ns.revision : null
       matchedNsRef.current = nsId
+      writableRef.current = nextWritable
+      revisionRef.current = nextRevision
       setMatchedNs(nsId)
-      setWritable(doc.writable === true && nsId !== null)
-      setRevision(typeof ns?.revision === 'number' ? ns.revision : null)
+      setWritable(nextWritable)
+      setRevision(nextRevision)
+      setSettingsLoaded(true)
 
       const hidden = canonicalHiddenModels(ns?.value?.hiddenModels)
       const prevBaseline = baselineRef.current
       baselineRef.current = hidden
-      setBaseline(hidden)
-      setDraft((prev) => (sameHiddenModels(prev, prevBaseline) ? hidden : prev))
+      if (!hiddenFlushingRef.current && sameHiddenModels(desiredHiddenRef.current, prevBaseline)) {
+        desiredHiddenRef.current = hidden
+        setDraft(hidden)
+      }
 
       const nextAdv = extractAdvancedSettings(ns?.value)
       const prevAdvBaseline = advBaselineRef.current
@@ -110,10 +124,12 @@ export function AntigravitySettingsCard({
       if (!alive.current) return
       setModels(result.models)
       if (result.status === 'error' && result.message) {
-        setStatus({ kind: 'error', text: result.message })
+        setModelsError(result.message)
+      } else {
+        setModelsError(null)
       }
     } catch (error) {
-      if (alive.current) setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      if (alive.current) setModelsError(error instanceof Error ? error.message : String(error))
     } finally {
       if (alive.current) setRefreshingModels(false)
     }
@@ -134,31 +150,118 @@ export function AntigravitySettingsCard({
     }
   }, [api, loadSettings, loadModels, remote])
 
-  const modelsDirty = !sameHiddenModels(draft, baseline)
   const advDirty = !sameAdvancedSettings(advDraft, advBaseline)
   const idleParsed = parseBoundedInt(advDraft.idleRecycleMs, 0, 3_600_000)
   const graceParsed = parseBoundedInt(advDraft.cancelGraceMs, 0, 60_000)
   const advValid = idleParsed !== undefined && graceParsed !== undefined
 
+  const mutateWithRevision = React.useCallback(async (
+    ns: string,
+    ops: Array<{ op: 'set'; path: string[]; value: unknown }>,
+    rev: number,
+  ) => {
+    const mutated = unwrapEnvelope(await remote!.settings!.mutate(ns, ops, rev)) as { revision?: unknown } | undefined
+    if (mutated && typeof mutated === 'object' && typeof mutated.revision === 'number') {
+      revisionRef.current = mutated.revision
+      if (alive.current) setRevision(mutated.revision)
+      return true
+    }
+    return false
+  }, [remote])
+
+  const flushHiddenModels = React.useCallback(async () => {
+    if (hiddenFlushingRef.current) return
+    hiddenFlushingRef.current = true
+    try {
+      while (alive.current) {
+        const target = desiredHiddenRef.current
+        if (sameHiddenModels(target, baselineRef.current)) break
+        const ns = matchedNsRef.current
+        const rev = revisionRef.current
+        if (!writableRef.current || !ns || rev === null || !remote?.settings?.mutate) break
+        try {
+          const gotRevision = await mutateWithRevision(ns, [{ op: 'set', path: ['hiddenModels'], value: target }], rev)
+          if (!alive.current) return
+          baselineRef.current = target
+          setModelsError(null)
+          if (!gotRevision) await loadSettings()
+        } catch (firstError) {
+          // 可能与外部设置更新或高级分页并发保存发生 revision 冲突：先拉最新 revision 重试一次。
+          await loadSettings()
+          if (!alive.current) return
+          const retryNs = matchedNsRef.current
+          const retryRev = revisionRef.current
+          if (retryNs && retryRev !== null && retryRev !== rev && typeof remote?.settings?.mutate === 'function') {
+            try {
+              const latestTarget = desiredHiddenRef.current
+              const gotRevision = await mutateWithRevision(retryNs, [{ op: 'set', path: ['hiddenModels'], value: latestTarget }], retryRev)
+              if (!alive.current) return
+              baselineRef.current = latestTarget
+              setModelsError(null)
+              if (!gotRevision) await loadSettings()
+              continue
+            } catch (retryError) {
+              if (alive.current) {
+                desiredHiddenRef.current = baselineRef.current
+                setDraft(baselineRef.current)
+                setModelsError(retryError instanceof Error ? retryError.message : String(retryError))
+              }
+              break
+            }
+          }
+          if (alive.current) {
+            desiredHiddenRef.current = baselineRef.current
+            setDraft(baselineRef.current)
+            setModelsError(firstError instanceof Error ? firstError.message : String(firstError))
+          }
+          break
+        }
+      }
+    } finally {
+      hiddenFlushingRef.current = false
+    }
+  }, [loadSettings, mutateWithRevision, remote])
+
+  const applyHiddenModelsImmediate = React.useCallback((nextHidden: string[]) => {
+    if (!writableRef.current) return
+    const canonical = canonicalHiddenModels(nextHidden)
+    if (sameHiddenModels(canonical, desiredHiddenRef.current)) return
+    desiredHiddenRef.current = canonical
+    setDraft(canonical)
+    setModelsError(null)
+    void flushHiddenModels()
+  }, [flushHiddenModels])
+
   const toggleModel = (id: string) => {
-    if (saving) return
-    setDraft((prev) => {
-      const set = new Set(prev)
-      if (set.has(id)) set.delete(id)
-      else set.add(id)
-      return canonicalHiddenModels([...set])
-    })
+    const set = new Set(desiredHiddenRef.current)
+    if (set.has(id)) set.delete(id)
+    else set.add(id)
+    applyHiddenModelsImmediate([...set])
+  }
+
+  const selectAllModels = (visibleIds: readonly string[]) => {
+    const set = new Set(desiredHiddenRef.current)
+    for (const id of visibleIds) set.delete(id)
+    applyHiddenModelsImmediate([...set])
+  }
+
+  const selectNoneModels = (visibleIds: readonly string[]) => {
+    const set = new Set(desiredHiddenRef.current)
+    for (const id of visibleIds) set.add(id)
+    applyHiddenModelsImmediate([...set])
   }
 
   const commitOps = async (
     ops: Array<{ op: 'set'; path: string[]; value: unknown }>,
     onSuccess: () => void,
   ) => {
-    if (!writable || !matchedNs || revision === null || !remote?.settings?.mutate || saving) return
+    const ns = matchedNs ?? matchedNsRef.current
+    const rev = revisionRef.current ?? revision
+    if (!writable || !ns || rev === null || !remote?.settings?.mutate || saving) return
     setSaving(true)
     setStatus({ kind: 'busy', text: t('settings.saving') })
     try {
-      unwrapEnvelope(await remote.settings.mutate(matchedNs, ops, revision))
+      await mutateWithRevision(ns, ops, rev)
       if (!alive.current) return
       onSuccess()
       setStatus({ kind: 'ok', text: t('settings.saved') })
@@ -171,14 +274,6 @@ export function AntigravitySettingsCard({
     } finally {
       if (alive.current) setSaving(false)
     }
-  }
-
-  const saveModels = () => {
-    if (!modelsDirty) return
-    void commitOps([{ op: 'set', path: ['hiddenModels'], value: draft }], () => {
-      baselineRef.current = draft
-      setBaseline(draft)
-    })
   }
 
   const saveAdvanced = () => {
@@ -220,7 +315,7 @@ export function AntigravitySettingsCard({
       setAdvBaseline(normalized)
       setAdvDraft(normalized)
       if (normalized.cliQuotaEnabled !== advBaseline.cliQuotaEnabled) {
-        api.notifyAccountChanged()
+        api.notifyAccountChanged({ invalidate: true })
       }
     })
   }
@@ -244,24 +339,18 @@ export function AntigravitySettingsCard({
           keepMounted: true,
           content: (
             <>
-              {status ? <Notice kind={status.kind}>{status.text}</Notice> : null}
+              {modelsError ? <Notice kind="error">{modelsError}</Notice> : null}
+              {settingsLoaded && !writable ? <Notice kind="busy">{t('settings.readonly')}</Notice> : null}
               <ModelsTab
                 models={models}
                 hiddenModels={draft}
-                disabled={!writable || saving}
+                disabled={!writable}
                 refreshing={refreshingModels}
                 onToggle={toggleModel}
+                onSelectAll={selectAllModels}
+                onSelectNone={selectNoneModels}
                 onRefresh={() => { void loadModels(true) }}
                 t={t}
-              />
-              <DirtyBar
-                dirty={modelsDirty}
-                saving={saving}
-                saveLabel={t('settings.saveModels')}
-                savingLabel={t('settings.saving')}
-                discardLabel={t('settings.discard')}
-                onSave={saveModels}
-                onDiscard={() => setDraft(baseline)}
               />
             </>
           ),
@@ -273,7 +362,7 @@ export function AntigravitySettingsCard({
           content: (
             <>
               {status ? <Notice kind={status.kind}>{status.text}</Notice> : null}
-              {!writable ? <Notice kind="busy">{t('settings.readonly')}</Notice> : null}
+              {settingsLoaded && !writable ? <Notice kind="busy">{t('settings.readonly')}</Notice> : null}
               <AdvancedTab
                 draft={advDraft}
                 disabled={!writable || saving}

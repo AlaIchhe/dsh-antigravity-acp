@@ -4,7 +4,7 @@
  * - 凭据导入与 Cloud Code Assist 额度取数使用本机真实凭据直连 Google 端点（严格只读用户真实文件）；
  * - AccountsManager 使用临时目录 + 真实 loopback 回调服务器验证完整生命周期。
  */
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -239,6 +239,73 @@ describe('auth & accounts domain (pure invariants)', () => {
     } finally {
       await manager.dispose()
     }
+  })
+
+  it('reuses cached accessToken and projectId across quota refreshes via CodeAssistSessionCache', async () => {
+    const tokenHome = makeTemp('agy-ca-cache-')
+    const cliFile = join(tokenHome, ...CLI_TOKEN_SUBPATH)
+    mkdirSync(dirname(cliFile), { recursive: true })
+    writeFileSync(cliFile, JSON.stringify({
+      token: {
+        access_token: 'ya29.expired-token',
+        refresh_token: '1//rt-valid',
+        expiry: new Date(1_000).toISOString(),
+      },
+    }), 'utf8')
+
+    const calls: string[] = []
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/token')) {
+        calls.push('token')
+        return new Response(JSON.stringify({ access_token: 'ya29.fresh-token', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url.endsWith(':loadCodeAssist')) {
+        calls.push('loadCodeAssist')
+        return new Response(JSON.stringify({
+          cloudaicompanionProject: 'proj-123',
+          paidTier: { name: 'Google AI Pro' },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.endsWith(':retrieveUserQuotaSummary')) {
+        calls.push('retrieveUserQuotaSummary')
+        return new Response(JSON.stringify({
+          groups: [{
+            displayName: 'Gemini Models',
+            buckets: [{ displayName: '5h', window: '5h', remainingFraction: 0.9 }],
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const sessionCache: Record<string, unknown> = {}
+    let now = 1_700_000_000_000
+    const first = await fetchQuotaSnapshot({
+      homedir: () => tokenHome,
+      fetchImpl: fakeFetch,
+      sessionCache,
+      now: () => now,
+    })
+    expect(first.status).toBe('ok')
+    expect(first.plan).toBe('Google AI Pro')
+    expect(calls).toEqual(['token', 'loadCodeAssist', 'retrieveUserQuotaSummary'])
+
+    // 第二次刷新（例如用户点手动刷新）：直接复用内存 accessToken 与 projectId，只发 1 次 retrieveUserQuotaSummary
+    calls.length = 0
+    now += 60_000
+    const second = await fetchQuotaSnapshot({
+      homedir: () => tokenHome,
+      fetchImpl: fakeFetch,
+      sessionCache,
+      now: () => now,
+    })
+    expect(second.status).toBe('ok')
+    expect(second.plan).toBe('Google AI Pro')
+    expect(calls).toEqual(['retrieveUserQuotaSummary'])
   })
 })
 
