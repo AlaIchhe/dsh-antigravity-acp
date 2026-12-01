@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
 import type { BridgeParkedCall } from '../src/bridge/mcp-bridge.js'
@@ -157,5 +158,78 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     expect(Object.keys(props ?? {})).toEqual(['description', 'command', 'sandbox_permissions'])
     expect(props?.sandbox_permissions?.enum).toEqual(['workspace-write', 'danger-full-access'])
     expect((listedBash!.inputSchema as { required?: string[] }).required).toEqual(['description', 'command'])
+  })
+
+  it('compacts deferLoading tools before touching core tool descriptions', () => {
+    const coreTool: ToolSchema = {
+      name: 'bash',
+      description: 'Core shell execution tool with full instructions that must stay readable.',
+      parameters: {
+        type: 'object',
+        properties: { command: { type: 'string', description: 'Exact shell command to execute' } },
+        required: ['command'],
+      },
+    }
+    const deferredTools: ToolSchema[] = Array.from({ length: 40 }, (_, idx) => ({
+      deferLoading: true as const,
+      name: `deferred_plugin_${idx}`,
+      description: `Verbose deferred tool ${idx}: ${'long plugin documentation text '.repeat(15)}`,
+      parameters: {
+        type: 'object',
+        properties: { arg: { type: 'string', description: `Detailed deferred param ${idx}: ${'details '.repeat(15)}` } },
+      },
+    }))
+    const all = [coreTool, ...deferredTools]
+    const rawBytes = Buffer.byteLength(JSON.stringify(all), 'utf8')
+    const coreBytes = Buffer.byteLength(JSON.stringify([coreTool]), 'utf8')
+    // 选一个足够容纳完整 coreTool + 压缩后的 deferredTools、但小于 rawBytes 的预算
+    const targetBudget = Math.max(25_000, Math.floor((rawBytes + coreBytes) / 2))
+    const compacted = compactToolSchemas(all, { maxBytes: targetBudget, perToolOverheadBytes: 0 })
+    const compactedCore = compacted.find((t) => t.name === 'bash')
+    const compactedDeferred = compacted.find((t) => t.name === 'deferred_plugin_0')
+    expect(compactedCore).toEqual(coreTool)
+    expect(compactedDeferred!.description.length).toBeLessThan(deferredTools[0]!.description.length)
+  })
+
+  it('emits inline notifications/tools/list_changed on active tools/call stream when tools change mid-turn', async () => {
+    const bridge = new McpToolBridge()
+    bridges.push(bridge)
+    await bridge.start()
+
+    const owner = 'conv-dynamic::chat'
+    bridge.beginRound([READ_TOOL], owner)
+    const parked: BridgeParkedCall[] = []
+    bridge.onParked(owner, (call) => parked.push(call))
+
+    const client = await connectClient(bridge.url!, bridge.tokenFor(owner))
+    let listChangedCount = 0
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      listChangedCount += 1
+    })
+
+    const initial = await client.listTools()
+    expect(initial.tools.map((t) => t.name)).toEqual(['read_note'])
+
+    const inFlight = client.callTool({ name: 'read_note', arguments: { file_path: 'doc.md' } })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(parked).toHaveLength(1)
+
+    // 工具未变更时不推送 list_changed
+    bridge.publishTools([READ_TOOL], owner)
+    // 模拟加载 skill 后动态新增工具
+    const dynamicTool: ToolSchema = {
+      name: 'office_render',
+      description: 'Render office document',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    }
+    bridge.publishTools([READ_TOOL, dynamicTool], owner)
+
+    await bridge.deliverResults([{ callId: parked[0]!.callId, text: 'loaded', isError: false }])
+    const callRes = await inFlight
+    expect(callRes.isError).not.toBe(true)
+    expect(listChangedCount).toBe(1)
+
+    const updated = await client.listTools()
+    expect(updated.tools.map((t) => t.name)).toEqual(['read_note', 'office_render'])
   })
 })

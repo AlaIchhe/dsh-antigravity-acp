@@ -25,7 +25,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { AnyRequest, McpServer as AcpMcpServer, RequestPermissionRequest, SessionConfigOption, SessionNotification } from '@agentclientprotocol/sdk'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
-import { BRIDGE_MCP_SERVER_NAME, McpToolBridge } from '../bridge/mcp-bridge.js'
+import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
@@ -47,6 +47,7 @@ import type { SessionStore } from './session-store.js'
 import {
   buildDeltaPrompt,
   buildFullPrompt,
+  buildSystemPromptAppend,
   buildToolResultContent,
   hasPriorConversation,
   hasPriorProviderConversation,
@@ -203,12 +204,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       const session = await link.newSession({
         cwd: this.#cwd,
         mcpServers: [],
-        _meta: { antigravity: { enabledTools: [], eagerMcpServers: [] } },
+        _meta: { disableBuiltInTools: true },
       }, { signal })
       try {
         // 探针会话只为读模型清单：它的 currentValue 是 agent 自己的默认档位，
         // 不是用户的思考强度选择，绝不能写进 defaultEffort。
         this.#catalog.observeConfigOptions(session.configOptions, { authoritative: false })
+        this.#catalog.observeAvailableModels(session)
         return await this.#catalog.listVisibleModels(AGY_PROVIDER_ID)
       } finally {
         void link.closeSession(session.sessionId).catch(() => undefined)
@@ -400,6 +402,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let link: AgentLink
     let sessionId: string
     let systemViaMeta = false
+    let leadingSystemViaMeta = 0
 
     if (live) {
       link = live.link
@@ -410,6 +413,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       link = prepared.link
       sessionId = prepared.sessionId
       systemViaMeta = prepared.systemViaMeta
+      leadingSystemViaMeta = prepared.leadingSystemViaMeta
       if (chatKey !== undefined) {
         live = this.#coordinator.registerNew({
           key: chatKey,
@@ -508,6 +512,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
           ...imageOpts,
+          headerViaMeta: systemViaMeta,
+          skipLeadingSystemCount: leadingSystemViaMeta,
           onBudget: (report) => {
             this.#options.log?.warn(
               `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
@@ -709,7 +715,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     bridgeOwner: string,
     options: GenerateOptions,
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
-  ): Promise<{ link: AgentLink; sessionId: string; systemViaMeta: boolean; configOptions?: readonly SessionConfigOption[] }> {
+  ): Promise<{
+    link: AgentLink
+    sessionId: string
+    systemViaMeta: boolean
+    leadingSystemViaMeta: number
+    configOptions?: readonly SessionConfigOption[]
+  }> {
     const link = await this.#options.getLink(this.#handlers, options.signal)
     this.#observeLink(link)
     throwIfAborted(options.signal)
@@ -727,16 +739,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         mcpServers = this.#bridge.acpRegistration(bridgeOwner)
       }
 
-      const systemViaMeta = Boolean(options.system) && link.supportsSystemPromptAppend()
+      const systemPayload = link.supportsSystemPromptAppend()
+        ? buildSystemPromptAppend(options.system, options.messages, tools)
+        : undefined
+      const systemViaMeta = systemPayload !== undefined
+      const leadingSystemViaMeta = systemPayload?.leadingSystemCount ?? 0
       const session = await link.newSession({
         cwd: this.#cwd,
         mcpServers,
         _meta: {
-          antigravity: {
-            enabledTools: [],
-            eagerMcpServers: tools.length > 0 ? [BRIDGE_MCP_SERVER_NAME] : [],
-            ...(systemViaMeta ? { systemPrompt: { append: options.system } } : {}),
-          },
+          disableBuiltInTools: true,
+          ...(systemPayload ? { antigravity: { systemPrompt: { append: systemPayload.append } } } : {}),
         },
       }, { signal: options.signal })
       sessionId = session.sessionId
@@ -746,6 +759,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 后续 `applySessionSelection` 的返回带的是本会话的用户覆写值，只能更新选项表（authoritative: false），
       // 防止任意一个会话手动选 low/high/xhigh 后污染全局 defaultEffort、牵连其它对话。
       this.#catalog.observeConfigOptions(session.configOptions, { authoritative: options.purpose === undefined })
+      this.#catalog.observeAvailableModels(session)
       const updated = await applySessionSelection({
         link,
         sessionId: session.sessionId,
@@ -769,6 +783,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         link,
         sessionId: session.sessionId,
         systemViaMeta,
+        leadingSystemViaMeta,
         configOptions: updated ?? session.configOptions ?? undefined,
       }
     } catch (error) {
@@ -808,11 +823,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         sessionId: entry.sessionId,
         cwd: this.#cwd,
         mcpServers,
-        _meta: { antigravity: { enabledTools: [], eagerMcpServers: tools.length > 0 ? [BRIDGE_MCP_SERVER_NAME] : [] } },
+        _meta: { disableBuiltInTools: true },
       }, { signal: options.signal, timeoutMs })
 
       // 恢复旧会话或其后施加单会话档位切换均只学习选项表，不改写全局默认档位。
       this.#catalog.observeConfigOptions(response.configOptions, { authoritative: false })
+      this.#catalog.observeAvailableModels(response)
       const updated = await applySessionSelection({
         link,
         sessionId: entry.sessionId,

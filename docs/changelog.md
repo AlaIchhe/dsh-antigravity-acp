@@ -4,6 +4,14 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.2.5 · 2026-12-01（深化 agy acp 1.5+ 协议能力利用：systemPrompt.append、MCP listChanged、availableModels 直采与 disableBuiltInTools）
+
+- **优化：常规对话与一次性请求统一走 `_meta.antigravity.systemPrompt.append`**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：新增 `buildSystemPromptAppend()`，将显式 `options.system`、DSH 主循环的前导 `role === 'system'` 消息以及 `<dsh-tool-policy>`、`<dsh-tool-signatures>` 一并提升至 ACP system 槽，保持系统级指令优先级且不再挤占 `USER_INPUT` 的 150 KB 冷重放预算（真机 `agy 1.5.21` 实测跨进程 `session/resume` 后保持生效）。
+- **清理：移除 `agy 1.5.21` 已失效的 `enabledTools` / `eagerMcpServers`，统一发送 `_meta.disableBuiltInTools: true`**（[src/session/adapter.ts](../src/session/adapter.ts)、[docs/claims.md](claims.md)）：同步更正上游断言台账 #11–#13。
+- **增强：MCP 桥支持 `tools.listChanged` 动态工具刷新与 `deferLoading` 优先压缩**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/session/tool-args.ts](../src/session/tool-args.ts)）：声明 `capabilities.tools.listChanged: true`，在工具目录变化后通过活跃 `tools/call` 的 Streamable HTTP 响应 SSE 流内联推送 `notifications/tools/list_changed`（真机 `agy 1.5.21` 实测可立即触发回合中重拉 `tools/list`，台账 #31 升级为 ✅）；超预算压缩工具描述时优先压缩 `deferLoading: true` 工具，尽量完整保留核心工具描述。
+- **优化：直采 `session/new` / `session/resume` 的 `models.availableModels`**（[src/session/catalog-store.ts](../src/session/catalog-store.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：新增 `observeAvailableModels()`，直接折叠 ACP 会话响应的完整模型档位清单并缓存为 `acpFamilyTiers`，无需依赖外部 `agy models` CLI 子进程即可获知各家族精确思考档位（台账新增 #38）。
+- **测试与验证**：[tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts) 补齐回归用例；`npm run check`（13/13 文件 115 用例，含 `real-session-core.test.ts`）与 `AGY_REAL_ACP=1` 真机集成/用量对账（2/2 文件 9 用例）全部通过。
+
 ## 1.2.4 · 2026-12-01（修复跨 Provider 切回 Gemini 缺映射无法续聊、长历史冷重放截断丢失中间回复）
 
 - **修复（[#6](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/6)）：Gemini → 其它 provider → Gemini 切回时缺少会话映射不再报 `AGY_SESSION_UNRECOVERABLE`**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：新增 `lastAssistantFromOtherProvider()`，仅当最近一条助手回复的 `source.provider` 明确为其它 provider 时，映射缺失改走 `reset-fresh`（历史保留）；同 provider、来源不明、关闭 `resumeSessions` 的不可恢复保护保持不变。

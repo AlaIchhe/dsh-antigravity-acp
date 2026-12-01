@@ -82,12 +82,14 @@ export function safeKeyNames(keys: readonly string[], limit = 8): string[] {
 }
 
 /**
- * `agy 1.5+` 对单次 `eagerMcpServers` 暴露给模型的 MCP 工具清单有总字节预算（实测 ~64 KiB，
+ * `agy 1.5+` 对单次暴露给模型的 MCP 工具清单存在总字节预算（实测 ~64 KiB，
  * 超限时按体积从大到小静默丢弃工具，最先被裁掉的是 `bash` / `edit` / `subagent` 等描述较长的核心工具）。
  *
  * 为避免核心工具被静默淘汰：
  * - 总预算充足时原样透传，不做任何裁剪；
- * - 超出安全预算时按档位渐进压缩 `description` 文本，绝不改动工具名、参数名、`type` / `enum` / `required` / `items` 等结构字段。
+ * - 超出安全预算时，若存在 `deferLoading: true` 工具，先渐进压缩这些延迟加载工具的 `description`，
+ *   尽量完整保留核心工具描述；仍超预算时再对剩余工具按档位渐进压缩 `description`；
+ * - 绝不改动工具名、参数名、`type` / `enum` / `required` / `items` 等结构字段。
  */
 export const MCP_TOOLS_SAFE_BUDGET_BYTES = 52_000
 export const MCP_TOOL_OVERHEAD_BYTES = 120
@@ -122,6 +124,15 @@ function compactSchemaNode(node: unknown, maxPropDesc: number): unknown {
   return out
 }
 
+function compactSingleTool(tool: ToolSchema, tier: { toolDesc: number; propDesc: number }): ToolSchema {
+  return {
+    ...(tool.deferLoading ? { deferLoading: true as const } : {}),
+    name: tool.name,
+    description: tier.toolDesc > 0 ? truncateText(tool.description, tier.toolDesc) : '',
+    parameters: compactSchemaNode(tool.parameters, tier.propDesc) as ToolSchema['parameters'],
+  }
+}
+
 function serializedToolsBytes(tools: readonly ToolSchema[]): number {
   return Buffer.byteLength(JSON.stringify(tools), 'utf8')
 }
@@ -137,12 +148,17 @@ export function compactToolSchemas(
   if (serializedToolsBytes(tools) <= budget) return tools
 
   let current: readonly ToolSchema[] = tools
+  const hasDeferred = tools.some((tool) => tool.deferLoading === true)
+  if (hasDeferred) {
+    for (const tier of COMPACT_TIERS) {
+      current = tools.map((tool) => (tool.deferLoading === true ? compactSingleTool(tool, tier) : tool))
+      if (serializedToolsBytes(current) <= budget) return current
+    }
+  }
+
+  const base = current
   for (const tier of COMPACT_TIERS) {
-    current = tools.map((tool) => ({
-      name: tool.name,
-      description: tier.toolDesc > 0 ? truncateText(tool.description, tier.toolDesc) : '',
-      parameters: compactSchemaNode(tool.parameters, tier.propDesc) as ToolSchema['parameters'],
-    }))
+    current = base.map((tool) => (tool.deferLoading === true ? tool : compactSingleTool(tool, tier)))
     if (serializedToolsBytes(current) <= budget) return current
   }
   return current

@@ -154,6 +154,67 @@ function buildHeaderBlocks(system: string | undefined, tools: readonly ToolSchem
   return blocks
 }
 
+export interface SystemPromptAppendResult {
+  /** 注入 `_meta.antigravity.systemPrompt.append` 的系统指令（含工具策略与参数签名）。 */
+  append: string
+  /** 已被提升至 system 槽的前导 `role === 'system'` 消息条数（冷重放正文不再重复发送）。 */
+  leadingSystemCount: number
+}
+
+function renderSystemMessageText(message: RequestMessage): string | undefined {
+  if (message.role !== 'system') return undefined
+  const parts: string[] = []
+  for (const block of message.content) {
+    if (block.type !== 'text') return undefined
+    if (block.text.length > 0) parts.push(block.text)
+  }
+  return parts.join('\n')
+}
+
+/**
+ * 构造经 `_meta.antigravity.systemPrompt.append` 注入的系统提示内容。
+ *
+ * DSH 常规对话由 `dsh-agent-loop` 将系统提示放在前导 `role === 'system'` 消息中（`options.system`
+ * 为 `undefined`），仅 one-shot 调用才设置 `options.system`。两者连同 `<dsh-tool-policy>` 与
+ * `<dsh-tool-signatures>` 一并提升到 ACP system 槽，既保持系统级指令优先级，又避免挤占
+ * `USER_INPUT` 的 150 KB 字节预算。
+ */
+export function buildSystemPromptAppend(
+  system: string | undefined,
+  messages: readonly RequestMessage[],
+  tools: readonly ToolSchema[],
+): SystemPromptAppendResult {
+  const sections: string[] = []
+  if (system !== undefined && system !== '') {
+    sections.push(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`)
+  }
+
+  let leadingSystemCount = 0
+  const hasNonSystem = messages.some((message) => message.role !== 'system')
+  if (hasNonSystem) {
+    const leadingTexts: string[] = []
+    for (const message of messages) {
+      if (message.role !== 'system') break
+      const text = renderSystemMessageText(message)
+      if (text === undefined) break
+      if (text.length > 0) leadingTexts.push(text)
+      leadingSystemCount += 1
+    }
+    if (leadingTexts.length > 0) {
+      sections.push(`${SYSTEM_OPEN}${leadingTexts.join('\n\n')}${SYSTEM_CLOSE}`)
+    }
+  }
+
+  sections.push(`${POLICY_OPEN}${TOOL_POLICY_TEXT}${POLICY_CLOSE}`)
+  const signatures = renderToolSignatures(tools)
+  if (signatures) sections.push(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`)
+
+  return {
+    append: sections.join('\n\n'),
+    leadingSystemCount,
+  }
+}
+
 async function imageContent(block: ImageBlock, options: ImageContentOptions): Promise<ContentBlock> {
   if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
   if (block.offloaded) return textBlock('[此图像已由 DSH 卸载，本次没有发送图像像素。]')
@@ -212,6 +273,10 @@ export interface FullPromptOptions extends ImageContentOptions {
   /** 覆盖默认字节预算（测试用）；`Infinity` 关闭裁剪。 */
   byteBudget?: number
   onBudget?: (report: FullPromptBudgetReport) => void
+  /** 是否已通过 `_meta.antigravity.systemPrompt.append` 注入系统提示、工具策略与签名。 */
+  headerViaMeta?: boolean
+  /** 已提升到 `systemPrompt.append` 的前导 `role === 'system'` 消息条数（正文跳过，避免重复发送）。 */
+  skipLeadingSystemCount?: number
 }
 
 function utf8Bytes(text: string): number {
@@ -315,14 +380,16 @@ export async function buildFullPrompt(
   tools: readonly ToolSchema[],
   options: FullPromptOptions,
 ): Promise<ContentBlock[]> {
-  const content = buildHeaderBlocks(system, tools)
-  if (hasPriorConversation(messages)) {
+  const content = options.headerViaMeta ? [] : buildHeaderBlocks(system, tools)
+  const skip = options.skipLeadingSystemCount ?? 0
+  const bodyMessages = skip > 0 ? messages.slice(skip) : messages
+  if (hasPriorConversation(bodyMessages)) {
     content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
   }
-  const current = currentRequestBlock(messages)
+  const current = currentRequestBlock(bodyMessages)
   const fixedBytes = [...content, ...(current ? [current] : [])]
     .reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
-  const fitted = fitMessagesToBudget(messages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
+  const fitted = fitMessagesToBudget(bodyMessages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
   if (fitted.report.elidedToolResults > 0 || fitted.report.droppedMessages > 0) options.onBudget?.(fitted.report)
   await appendMessageContent(content, fitted.messages, options)
   if (current) content.push(current)

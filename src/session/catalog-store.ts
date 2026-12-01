@@ -19,6 +19,7 @@ import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { writeAtomicJson } from '../storage/atomic-json.js'
 import { findModelSelector, findThoughtLevelSelector } from './model-router.js'
 import type { ThoughtLevelSelector } from './model-router.js'
+import { foldCliModelFamilies } from '../runtime/agy-cli.js'
 import type { CliModelEntry } from '../runtime/agy-cli.js'
 
 const CATALOG_CACHE_FORMAT = 3
@@ -43,6 +44,20 @@ interface CatalogCacheFile {
   models: CatalogModelEntry[]
   thoughtLevel?: CachedThoughtLevel
   modelThoughtLevels?: Record<string, CachedThoughtLevel>
+  acpFamilyTiers?: Record<string, string[]>
+}
+
+export interface SessionAvailableModel {
+  readonly modelId: string
+  readonly name?: string
+  readonly description?: string
+}
+
+export interface SessionModelsContainer {
+  readonly models?: {
+    readonly availableModels?: readonly SessionAvailableModel[] | null
+  } | null
+  readonly availableModels?: readonly SessionAvailableModel[] | null
 }
 
 export interface CatalogStoreOptions {
@@ -109,6 +124,7 @@ function serializeThoughtLevel(selector: ThoughtLevelSelector): CachedThoughtLev
 
 export class CatalogStore {
   #acpModels = new Map<string, CatalogModelEntry>()
+  #acpFamilyTiers = new Map<string, readonly string[]>()
   #cliModels = new Map<string, CatalogModelEntry>()
   #cliFamilyTiers = new Map<string, readonly string[]>()
   #contextWindows = new Map<string, number>()
@@ -235,6 +251,57 @@ export class CatalogStore {
     return changed
   }
 
+  /**
+   * 吸收 ACP `session/new` 或 `session/resume` 响应里附带的 `models.availableModels`
+   *（含带 `-low/-medium/-high/-xhigh` 后缀的完整模型组合），直接折叠得到各家族精确的
+   * `thought_level` 档位清单，无需额外部署或调用 `agy models` CLI 子进程。
+   */
+  observeAvailableModels(source: SessionModelsContainer | unknown): boolean {
+    if (!source || typeof source !== 'object') return false
+    const container = source as SessionModelsContainer
+    const rawList = Array.isArray(container.availableModels)
+      ? container.availableModels
+      : Array.isArray(container.models?.availableModels)
+        ? container.models.availableModels
+        : undefined
+    if (!rawList || rawList.length === 0) return false
+
+    const entries: CliModelEntry[] = []
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue
+      const modelId = typeof item.modelId === 'string' ? item.modelId.trim() : ''
+      if (!modelId) continue
+      const name = typeof item.name === 'string' && item.name.trim().length > 0 ? item.name.trim() : modelId
+      entries.push({ id: modelId, name })
+    }
+    if (entries.length === 0) return false
+
+    const folded = foldCliModelFamilies(entries)
+    const nextTiers = new Map<string, readonly string[]>()
+    let modelsChanged = false
+    for (const row of folded) {
+      if (row.tiers !== undefined) nextTiers.set(row.id, [...row.tiers])
+      if (!this.#acpModels.has(row.id)) {
+        const prevWindow = this.#contextWindows.get(row.id)
+        this.#acpModels.set(row.id, {
+          id: row.id,
+          name: row.name,
+          ...(prevWindow === undefined ? {} : { contextWindow: prevWindow }),
+        })
+        modelsChanged = true
+      }
+    }
+
+    const tiersChanged = !sameTiersMap(this.#acpFamilyTiers, nextTiers)
+    if (tiersChanged) this.#acpFamilyTiers = nextTiers
+    if (modelsChanged || tiersChanged) {
+      this.#enqueueSave()
+      this.#options.onCatalogChanged?.()
+      return true
+    }
+    return false
+  }
+
   /** 等待所有排队的目录缓存落盘完成。 */
   async flush(): Promise<void> {
     await this.#writes
@@ -293,7 +360,8 @@ export class CatalogStore {
 
   async resolveModel(provider: string, modelId: string): Promise<LlmResolvedModelInfo> {
     await this.#ensureCacheLoaded()
-    if (this.#cliModels.size === 0 && this.#cliFamilyTiers.size === 0 && this.#options.loadCliModels) {
+    const knownFromAcp = this.#acpFamilyTiers.has(modelId)
+    if (!knownFromAcp && this.#cliModels.size === 0 && this.#cliFamilyTiers.size === 0 && this.#options.loadCliModels) {
       await this.refreshCliModels(false)
     }
     const known = this.#acpModels.get(modelId) ?? this.#cliModels.get(modelId)
@@ -319,13 +387,21 @@ export class CatalogStore {
     return this.#imageSupported ? ['text', 'image'] : ['text']
   }
 
+  #declaredTiersFor(modelId: string): readonly string[] | undefined {
+    const acpTiers = this.#acpFamilyTiers.get(modelId)
+    const cliTiers = this.#cliFamilyTiers.get(modelId)
+    if (acpTiers === undefined && cliTiers === undefined) return undefined
+    const merged = new Set<string>([...(acpTiers ?? []), ...(cliTiers ?? [])])
+    return [...merged].sort((a, b) => effortRank(a) - effortRank(b))
+  }
+
   #buildReasoningInfo(modelId: string): LlmModelReasoningInfo | undefined {
     const exact = this.#modelThoughtLevels.get(modelId)
-    const cliTiers = this.#cliFamilyTiers.get(modelId)
+    const declaredTiers = this.#declaredTiersFor(modelId)
 
-    // CLI 明确表明该家族没有任何档位（如 gemini-pro-orchestrator）且 ACP 也未为其单独观测过档位：
-    // 绝不借用其它模型的全局 thoughtLevel。
-    if (!exact && cliTiers !== undefined && cliTiers.length === 0) return undefined
+    // ACP `models.availableModels` 或 CLI 明确表明该家族没有任何档位（如 gemini-pro-orchestrator）
+    // 且 ACP 也未为其单独观测过档位：绝不借用其它模型的全局 thoughtLevel。
+    if (!exact && declaredTiers !== undefined && declaredTiers.length === 0) return undefined
 
     const optionByValue = new Map<string, { value: string; name: string; description?: string }>()
     const labelLookup = new Map<string, { name: string; description?: string }>()
@@ -340,17 +416,17 @@ export class CatalogStore {
       for (const opt of exact.options) {
         optionByValue.set(opt.value, { value: opt.value, name: opt.name, ...(opt.description ? { description: opt.description } : {}) })
       }
-      // 并上官方 CLI 目录里该家族真实存在的档位（如 Hydrogen / Neon 的 xhigh）。
-      for (const tier of cliTiers ?? []) {
+      // 并上 ACP availableModels / CLI 目录里该家族真实存在的档位（如 Hydrogen / Neon 的 xhigh）。
+      for (const tier of declaredTiers ?? []) {
         if (!optionByValue.has(tier)) {
           const meta = labelLookup.get(tier)
           optionByValue.set(tier, { value: tier, name: meta?.name ?? TIER_LABELS[tier] ?? tier, ...(meta?.description ? { description: meta.description } : {}) })
         }
       }
-    } else if (cliTiers !== undefined && cliTiers.length > 0) {
-      // 未直接跑过该模型，但 CLI 已给出该家族的精确档位表：严格只暴露它自己的档位，
+    } else if (declaredTiers !== undefined && declaredTiers.length > 0) {
+      // 未直接跑过该模型，但 ACP availableModels 或 CLI 已给出该家族的精确档位表：严格只暴露它自己的档位，
       // 防止 Hydrogen/Neon 的 xhigh 串台到 Carbon/Argon/Claude/Flash。
-      for (const tier of cliTiers) {
+      for (const tier of declaredTiers) {
         const meta = labelLookup.get(tier)
         optionByValue.set(tier, { value: tier, name: meta?.name ?? TIER_LABELS[tier] ?? tier, ...(meta?.description ? { description: meta.description } : {}) })
       }
@@ -433,6 +509,13 @@ export class CatalogStore {
             })
           }
         }
+        if (parsed.acpFamilyTiers && typeof parsed.acpFamilyTiers === 'object' && !Array.isArray(parsed.acpFamilyTiers)) {
+          for (const [modelId, tiers] of Object.entries(parsed.acpFamilyTiers)) {
+            if (!modelId || this.#acpFamilyTiers.has(modelId) || !Array.isArray(tiers)) continue
+            const cleaned = tiers.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            this.#acpFamilyTiers.set(modelId, cleaned)
+          }
+        }
       } catch {
         // 缓存缺失或损坏静默忽略。
       } finally {
@@ -458,6 +541,10 @@ export class CatalogStore {
     for (const [modelId, selector] of this.#modelThoughtLevels) {
       modelThoughtLevels[modelId] = serializeThoughtLevel(selector)
     }
+    const acpFamilyTiers: Record<string, string[]> = {}
+    for (const [modelId, tiers] of this.#acpFamilyTiers) {
+      acpFamilyTiers[modelId] = [...tiers]
+    }
     const payload: CatalogCacheFile = {
       format: CATALOG_CACHE_FORMAT,
       acpVersion: this.#options.acpVersion,
@@ -467,6 +554,7 @@ export class CatalogStore {
       }),
       ...(this.#thoughtLevel ? { thoughtLevel: serializeThoughtLevel(this.#thoughtLevel) } : {}),
       ...(Object.keys(modelThoughtLevels).length > 0 ? { modelThoughtLevels } : {}),
+      ...(Object.keys(acpFamilyTiers).length > 0 ? { acpFamilyTiers } : {}),
     }
     try {
       await writeAtomicJson(join(this.#options.cacheDir, CATALOG_FILE), payload, 0o600)

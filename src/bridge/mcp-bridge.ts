@@ -7,7 +7,7 @@
  * - 彻底移除全局单一 `#activeOwner` 瓶颈：同一共享 ACP 进程上的多个并发对话
  *   可同时运行回合、同时 park 工具调用、独立回喂与独立取消，互不干扰。
  */
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -58,13 +58,17 @@ export interface BridgeToolResult {
   isError: boolean
 }
 
+type ToolListNotifier = (notification: { method: 'notifications/tools/list_changed' }) => Promise<void>
+
 interface PendingEntry {
   owner: string
   call: BridgeParkedCall
   settle: (result: CallToolResult) => void
+  sendNotification?: ToolListNotifier
 }
 
 interface BridgeChannel {
+  owner: string
   server: McpServer
   transport: Transport
 }
@@ -79,9 +83,18 @@ interface BridgeScope {
   generation: number
   valid: boolean
   tools: readonly ToolSchema[]
+  toolsFingerprint: string
+  toolsVersion: number
+  lastListedVersion: number | undefined
+  lastNotifiedVersion: number | undefined
   readonly sessions: Map<string, HttpChannel>
   readonly pending: Map<string, PendingEntry>
   readonly listeners: Set<(call: BridgeParkedCall) => void>
+}
+
+function fingerprintTools(tools: readonly ToolSchema[]): string {
+  if (tools.length === 0) return ''
+  return createHash('sha256').update(JSON.stringify(tools)).digest('hex')
 }
 
 export interface McpToolBridgeOptions {
@@ -126,7 +139,7 @@ export class McpToolBridge {
 
   publishTools(tools: readonly ToolSchema[], owner = DEFAULT_SCOPE_OWNER): void {
     const scope = this.#getOrCreateScope(owner)
-    scope.tools = [...tools]
+    this.#updateScopeTools(scope, tools, true)
   }
 
   toolSchemas(owner = DEFAULT_SCOPE_OWNER): readonly ToolSchema[] {
@@ -149,12 +162,14 @@ export class McpToolBridge {
       existing.generation += 1
       existing.token = randomBytes(32).toString('hex')
       existing.valid = true
-      existing.tools = [...tools]
+      existing.lastListedVersion = undefined
+      existing.lastNotifiedVersion = undefined
+      this.#updateScopeTools(existing, tools, false)
       this.#closeScopeChannels(existing)
       this.#touchScope(existing)
     } else {
       const created = this.#getOrCreateScope(owner)
-      created.tools = [...tools]
+      this.#updateScopeTools(created, tools, false)
     }
   }
 
@@ -163,7 +178,7 @@ export class McpToolBridge {
     const scope = this.#scopes.get(owner)
     if (!scope || !scope.valid) return false
     this.resetPending('已切换 ACP 回合', owner)
-    scope.tools = [...tools]
+    this.#updateScopeTools(scope, tools, true)
     this.#touchScope(scope)
     return true
   }
@@ -176,6 +191,9 @@ export class McpToolBridge {
     scope.token = randomBytes(32).toString('hex')
     scope.valid = false
     scope.tools = []
+    scope.toolsFingerprint = ''
+    scope.lastListedVersion = undefined
+    scope.lastNotifiedVersion = undefined
     this.resetPending(reason, owner)
     this.#closeScopeChannels(scope)
   }
@@ -189,6 +207,9 @@ export class McpToolBridge {
     scope.generation += 1
     scope.valid = false
     scope.tools = []
+    scope.toolsFingerprint = ''
+    scope.lastListedVersion = undefined
+    scope.lastNotifiedVersion = undefined
     scope.listeners.clear()
     this.#closeScopeChannels(scope)
     this.#scopes.delete(owner)
@@ -227,6 +248,17 @@ export class McpToolBridge {
       }
       scope.pending.delete(result.callId)
       this.#callOwners.delete(result.callId)
+      // 真机 1.5.21 实测：`agy` 不维持独立 GET SSE，但在 `tools/call` 响应 SSE 流内推送
+      // `notifications/tools/list_changed` 会立刻触发重拉 `tools/list`。
+      if (
+        entry.sendNotification
+        && scope.lastListedVersion !== undefined
+        && scope.toolsVersion > scope.lastListedVersion
+        && scope.lastNotifiedVersion !== scope.toolsVersion
+      ) {
+        scope.lastNotifiedVersion = scope.toolsVersion
+        await entry.sendNotification({ method: 'notifications/tools/list_changed' }).catch(() => undefined)
+      }
       entry.settle({
         content: result.content ?? [{ type: 'text', text: result.text }],
         isError: result.isError,
@@ -253,7 +285,7 @@ export class McpToolBridge {
     }
     const scope = this.#getOrCreateScope(owner)
     const server = this.#createServer(scope)
-    const channel: BridgeChannel = { server, transport }
+    const channel: BridgeChannel = { owner: scope.owner, server, transport }
     this.#attached = channel
     transport.onclose = () => {
       if (this.#attached === channel) this.#attached = undefined
@@ -354,6 +386,10 @@ export class McpToolBridge {
       generation: 0,
       valid: true,
       tools: [],
+      toolsFingerprint: '',
+      toolsVersion: 0,
+      lastListedVersion: undefined,
+      lastNotifiedVersion: undefined,
       sessions: new Map(),
       pending: new Map(),
       listeners: new Set(),
@@ -451,7 +487,7 @@ export class McpToolBridge {
         if (channel) scope.sessions.set(sessionId, channel)
       },
     })
-    channel = { server, transport }
+    channel = { owner: scope.owner, server, transport }
     transport.onclose = () => {
       const closedId = transport.sessionId
       if (closedId && scope.sessions.get(closedId) === channel) scope.sessions.delete(closedId)
@@ -461,14 +497,50 @@ export class McpToolBridge {
     return channel
   }
 
+  #updateScopeTools(scope: BridgeScope, tools: readonly ToolSchema[], notifyStandalone: boolean): void {
+    const nextFp = fingerprintTools(tools)
+    scope.tools = [...tools]
+    if (nextFp === scope.toolsFingerprint) return
+    scope.toolsFingerprint = nextFp
+    scope.toolsVersion += 1
+    if (
+      notifyStandalone
+      && scope.lastListedVersion !== undefined
+      && scope.toolsVersion > scope.lastListedVersion
+      && scope.pending.size === 0
+    ) {
+      this.#notifyStandaloneChannels(scope)
+    }
+  }
+
+  #notifyStandaloneChannels(scope: BridgeScope): void {
+    if (this.#attached?.owner === scope.owner) {
+      scope.lastNotifiedVersion = scope.toolsVersion
+      void this.#attached.server.server.sendToolListChanged().catch(() => undefined)
+    }
+    for (const channel of scope.sessions.values()) {
+      void channel.server.server.sendToolListChanged().catch(() => undefined)
+    }
+  }
+
   #createServer(scope: BridgeScope): McpServer {
     const generation = scope.generation
-    const server = new McpServer({ name: BRIDGE_MCP_SERVER_NAME, version: '1.0.0' }, { capabilities: { tools: {} } })
-    server.server.setRequestHandler(ListToolsRequestSchema, () => ({
-      tools: scope.valid && generation === scope.generation ? this.#mcpTools(scope) : [],
-    }))
-    server.server.setRequestHandler(CallToolRequestSchema, (request) =>
-      this.#parkCall(scope, request.params.name, request.params.arguments, generation),
+    const server = new McpServer({ name: BRIDGE_MCP_SERVER_NAME, version: '1.0.0' }, { capabilities: { tools: { listChanged: true } } })
+    server.server.setRequestHandler(ListToolsRequestSchema, () => {
+      if (!scope.valid || generation !== scope.generation) return { tools: [] }
+      scope.lastListedVersion = scope.toolsVersion
+      return { tools: this.#mcpTools(scope) }
+    })
+    server.server.setRequestHandler(CallToolRequestSchema, (request, extra) =>
+      this.#parkCall(
+        scope,
+        request.params.name,
+        request.params.arguments,
+        generation,
+        extra?.sendNotification
+          ? (notification) => extra.sendNotification(notification)
+          : undefined,
+      ),
     )
     return server
   }
@@ -486,6 +558,7 @@ export class McpToolBridge {
     name: string,
     args: Record<string, unknown> | undefined,
     generation: number,
+    sendNotification?: ToolListNotifier,
   ): Promise<CallToolResult> {
     if (
       this.#closed
@@ -512,7 +585,12 @@ export class McpToolBridge {
     const callId = `${BRIDGE_MCP_SERVER_NAME}-${++this.#callSeq}`
     const call: BridgeParkedCall = { callId, name, arguments: JSON.stringify(args ?? {}) }
     return new Promise<CallToolResult>((resolve) => {
-      scope.pending.set(callId, { owner: scope.owner, call, settle: resolve })
+      scope.pending.set(callId, {
+        owner: scope.owner,
+        call,
+        settle: resolve,
+        ...(sendNotification ? { sendNotification } : {}),
+      })
       this.#callOwners.set(callId, scope.owner)
       for (const listener of scope.listeners) listener(call)
     })

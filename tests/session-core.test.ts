@@ -37,6 +37,7 @@ import {
 import { createFileSessionStore, pruneSessionMap, readSessionMap, writeSessionMap } from '../src/session/session-store.js'
 import {
   buildFullPrompt,
+  buildSystemPromptAppend,
   hasPriorConversation,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
@@ -987,6 +988,150 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       reasoningEffort: ReasoningEffortId('xhigh'),
       system: undefined,
     }))
+
+    await adapter.dispose()
+    await store.close()
+  })
+
+  it('hoists leading system messages, tool policy, and signatures into _meta.antigravity.systemPrompt.append and sends disableBuiltInTools', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-sysmeta-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, acpVersion: '1.5.21' })
+
+    // 1. 纯函数校验：普通对话（options.system=undefined，前导 role='system'）
+    const sys1 = createSystemMessage('DSH harness system instructions.')
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'hello world' }], source: { kind: 'user' } })
+    const sampleTool: ToolSchema = {
+      name: 'read',
+      description: 'Read a file',
+      parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
+    }
+    const hoisted = buildSystemPromptAppend(undefined, [sys1, u1], [sampleTool])
+    expect(hoisted.leadingSystemCount).toBe(1)
+    expect(hoisted.append).toContain('<dsh-system>DSH harness system instructions.</dsh-system>')
+    expect(hoisted.append).toContain('<dsh-tool-policy>')
+    expect(hoisted.append).toContain('<dsh-tool-signatures>')
+    expect(hoisted.append).toContain('read(file_path: string)')
+
+    // 边界：messages 全是 system 时不得剥离，避免 prompt 正文为空
+    expect(buildSystemPromptAppend(undefined, [sys1], []).leadingSystemCount).toBe(0)
+
+    const bodyBlocks = await buildFullPrompt(undefined, [sys1, u1], [sampleTool], {
+      supported: false,
+      headerViaMeta: true,
+      skipLeadingSystemCount: hoisted.leadingSystemCount,
+    })
+    const bodyText = bodyBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    expect(bodyText).not.toContain('<dsh-system>')
+    expect(bodyText).not.toContain('<dsh-tool-policy>')
+    expect(bodyText).not.toContain('<dsh-tool-signatures>')
+    expect(bodyText).not.toContain('DSH harness system instructions.')
+    expect(bodyText).toContain('hello world')
+
+    // 2. Adapter 端到端校验：确认 session/new _meta 与 prompt 内容
+    const capturedNewMeta: unknown[] = []
+    const capturedPrompts: string[] = []
+    let handlersRef: { onSessionUpdate: (n: unknown) => void } | undefined
+
+    const mockLink = {
+      closed: false,
+      initializeResponse: {
+        agentCapabilities: {
+          promptCapabilities: { image: false },
+          sessionCapabilities: { resume: {} },
+          _meta: { antigravity: { systemPrompt: { append: true } } },
+        },
+      },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      newSession: async (params: { _meta?: unknown }) => {
+        capturedNewMeta.push(params._meta)
+        return {
+          sessionId: 'acp-sys-1',
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+          models: {
+            currentModelId: 'gemini-4-neon-high',
+            availableModels: [
+              { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+              { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+              { modelId: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
+              { modelId: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+              { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+            ],
+          },
+        }
+      },
+      setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'high') }),
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined,
+      prompt: async (params: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        capturedPrompts.push(params.prompt.map((b) => b.text ?? '').join('\n'))
+        handlersRef?.onSessionUpdate({
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    }
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (handlers) => {
+        handlersRef = handlers as { onSessionUpdate: (n: unknown) => void }
+        return mockLink as never
+      },
+      recycleLink: async () => undefined,
+      resolveAccount: () => ({ id: 'primary', revision: 1 }),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    for await (const _chunk of adapter.stream({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      sessionId: 'dsh-sys-1' as GenerateOptions['sessionId'],
+      messages: [sys1, u1],
+    })) {
+      // drain
+    }
+
+    const meta = capturedNewMeta[0] as Record<string, unknown>
+    expect(meta?.disableBuiltInTools).toBe(true)
+    const agyMeta = meta?.antigravity as Record<string, unknown>
+    expect(agyMeta?.enabledTools).toBeUndefined()
+    expect(agyMeta?.eagerMcpServers).toBeUndefined()
+    const appendText = (agyMeta?.systemPrompt as { append?: string } | undefined)?.append ?? ''
+    expect(appendText).toContain('DSH harness system instructions.')
+    expect(appendText).toContain('<dsh-tool-policy>')
+    expect(capturedPrompts[0]).not.toContain('DSH harness system instructions.')
+    expect(capturedPrompts[0]).not.toContain('<dsh-tool-policy>')
+    expect(capturedPrompts[0]).toContain('hello world')
+
+    // 同时验证 session/new 的 models.availableModels 已被 CatalogStore 直接吸收（无需 CLI）
+    const neon = await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')
+    const claude = await catalog.resolveModel('antigravity-acp', 'claude-opus-5-5')
+    const orch = await catalog.resolveModel('antigravity-acp', 'gemini-pro-orchestrator')
+    expect(neon.reasoning?.efforts.map((e) => e.id.toString())).toContain('xhigh')
+    expect(claude.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
+    expect(orch.reasoning).toBeUndefined()
+
+    await catalog.flush()
+    // 重建 CatalogStore 从 catalog.json 恢复 acpFamilyTiers，且不触发 loadCliModels
+    let cliCalls = 0
+    const reloaded = new CatalogStore({
+      cacheDir: dir,
+      acpVersion: '1.5.21',
+      loadCliModels: async () => {
+        cliCalls += 1
+        return []
+      },
+    })
+    const claudeReloaded = await reloaded.resolveModel('antigravity-acp', 'claude-opus-5-5')
+    expect(claudeReloaded.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
+    expect(cliCalls).toBe(0)
 
     await adapter.dispose()
     await store.close()
