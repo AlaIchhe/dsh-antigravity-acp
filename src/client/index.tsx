@@ -3,7 +3,7 @@
  *
  * 硬契约：
  * - 不得导入任何 Node 原生模块（`tsconfig.client.json` 编译期锁定）；
- * - `remote.settings` / `remote.llm` 逐个声明在 `inject` 中；
+ * - `remote.settings` 显式声明在 `inject` 中；
  * - `remote.antigravity` 绝不写进 `inject`（贡献型 remote 须在 `$mount` 后按需查询）。
  */
 import {
@@ -38,7 +38,7 @@ function isAlreadyRegisteredError(error: unknown): boolean {
 
 const clientPlugin = {
   name: PACKAGE_NAME,
-  inject: ['slots', 'remote', 'remote.settings', 'remote.llm'],
+  inject: ['slots', 'remote', 'remote.settings'],
   __setOptionalRequire: setPortalRequire,
   apply(ctx: ClientCordisContext): void {
     const getLocale = (): ClientLocaleServiceLike | undefined =>

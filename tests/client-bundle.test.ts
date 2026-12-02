@@ -133,7 +133,6 @@ function loadClientBundleWithService(
         }),
         mutate: async () => ({ ok: true, value: {} }),
       },
-      llm: { listProviders: async () => ({ ok: true, value: [{ id: 'antigravity-acp' }] }) },
     },
     slots: {
       inject: (_name: string, fn: () => () => void) => fn(),
@@ -170,7 +169,8 @@ describe('dist/client.js bundled TSX client', () => {
       ANTIGRAVITY_REMOTE_INVOCATIONS.map((d) => d.id),
     )
 
-    expect(injectDecls[0]).toEqual(expect.arrayContaining(['slots', 'remote', 'remote.settings', 'remote.llm']))
+    expect(injectDecls[0]).toEqual(expect.arrayContaining(['slots', 'remote', 'remote.settings']))
+    expect(injectDecls[0]).not.toContain('remote.llm')
     expect(injectDecls.some((deps) => deps.includes('remote.antigravity'))).toBe(false)
     expect(slots.has('antigravity-acp')).toBe(true)
     expect(slots.has('antigravity-quota')).toBe(true)
@@ -199,7 +199,6 @@ describe('dist/client.js bundled TSX client', () => {
       })
       const catalog = new CatalogStore({
         cacheDir,
-        acpVersion: '1.4.0',
         loadCliModels: () => fetchAgyModels(cliRun, REAL_AGY_BIN!, realAccount.dir),
       })
 

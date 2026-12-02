@@ -74,16 +74,14 @@ async function createRealStack(initialAccount: ResolvedAccount, cancelGraceMs = 
 
   const catalog = new CatalogStore({
     cacheDir,
-    acpVersion: '1.4.0',
     loadCliModels: () => fetchAgyModels(cliRun, REAL_AGY_BIN!, currentAccount.dir),
   })
   const sessionStore = createFileSessionStore(cacheDir)
   const runtime = new AcpRuntimeManager({
     subprocess,
-    readConfig: () => ({ binaryPath: REAL_AGY_BIN!, acpVersion: '1.4.0', cancelGraceMs, idleRecycleMs: 0 }),
+    readConfig: () => ({ agyCliPath: REAL_AGY_BIN!, cancelGraceMs, idleRecycleMs: 0 }),
     resolveAccount: () => currentAccount,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
-    fetchImpl: realFetch,
     log,
   })
   const adapter = new AntigravityAcpAdapter({

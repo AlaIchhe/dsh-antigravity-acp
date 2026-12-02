@@ -5,7 +5,7 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock as DshContentBlock, ImageBlock, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
-import type { ContentBlock, TextContent } from '@agentclientprotocol/sdk'
+import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
 import { renderToolSignatures } from './tool-args.js'
@@ -49,13 +49,6 @@ export interface ImageContentOptions {
   readImage?: ImageReader
   supported: boolean
   signal?: AbortSignal
-}
-
-export interface TranscriptEntry {
-  role: string
-  content: unknown[]
-  toolCallId?: string
-  isError?: boolean
 }
 
 function textBlock(text: string): ContentBlock {
@@ -371,50 +364,4 @@ export async function buildToolResultContent(
     }
   }
   return content
-}
-
-/** 逆解析（供测试验证 prompt 重建结果）。 */
-export function parsePromptTranscript(blocks: readonly ContentBlock[]): { system?: string; entries: TranscriptEntry[] } {
-  const texts = blocks
-    .filter((block): block is TextContent & { type: 'text' } => block.type === 'text')
-    .map((block) => block.text)
-  let system: string | undefined
-  const entries: TranscriptEntry[] = []
-  for (const text of texts) {
-    if (text.startsWith(SYSTEM_OPEN) && text.endsWith(SYSTEM_CLOSE)) {
-      system = text.slice(SYSTEM_OPEN.length, text.length - SYSTEM_CLOSE.length)
-      continue
-    }
-    if (text.startsWith(HISTORY_OPEN) || text.startsWith(CURRENT_REQUEST_OPEN)) continue
-    let cursor = 0
-    for (;;) {
-      const open = text.indexOf(MESSAGE_OPEN_PREFIX, cursor)
-      if (open < 0) break
-      const roleStart = open + MESSAGE_OPEN_PREFIX.length
-      const roleEnd = text.indexOf(MESSAGE_OPEN_SUFFIX, roleStart)
-      if (roleEnd < 0) break
-      const bodyStart = roleEnd + MESSAGE_OPEN_SUFFIX.length
-      const bodyEnd = text.indexOf(MESSAGE_CLOSE, bodyStart)
-      if (bodyEnd < 0) break
-      const role = text.slice(roleStart, roleEnd)
-      const body = text.slice(bodyStart, bodyEnd)
-      if (role === 'system' && body.startsWith('\n') && body.endsWith('\n')) {
-        entries.push({ role, content: [{ type: 'text', text: body.slice(1, -1) }] })
-      } else {
-        try {
-          const content = JSON.parse(body) as unknown
-          if (Array.isArray(content)) {
-            entries.push({ role, content })
-          } else if (role === 'tool' && content !== null && typeof content === 'object') {
-            const payload = content as Record<string, unknown>
-            if (Array.isArray(payload.content) && typeof payload.toolCallId === 'string' && typeof payload.isError === 'boolean') {
-              entries.push({ role, content: payload.content, toolCallId: payload.toolCallId, isError: payload.isError })
-            }
-          }
-        } catch { /* 非本模块信封跳过 */ }
-      }
-      cursor = bodyEnd + MESSAGE_CLOSE.length
-    }
-  }
-  return system === undefined ? { entries } : { system, entries }
 }

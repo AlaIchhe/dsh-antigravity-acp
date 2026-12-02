@@ -6,7 +6,7 @@
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AnyMessage } from '@agentclientprotocol/sdk'
-import { AgentLink, AGY_LINK_ERROR, AgentLinkError, OAUTH_PERSONAL_AUTH_METHOD, agentStreamFromSubprocess, boundedFrameStream, launchAcpAgent, officialAgentEnv } from '../src/protocol/agent-link.js'
+import { AgentLink, AGY_LINK_ERROR, AgentLinkError, agentStreamFromSubprocess, boundedFrameStream, launchAcpAgent, officialAgentEnv } from '../src/protocol/agent-link.js'
 import type { Stream } from '@agentclientprotocol/sdk'
 
 /** client 侧 Stream 与 fake agent 侧读写端的交叉连接。 */
@@ -97,25 +97,6 @@ describe('AgentLink 握手', () => {
     await link.close()
   })
 
-  it('authenticate 默认携带 oauth-personal 方法 id', async () => {
-    const pair = fakePair()
-    let seenAuthParams: unknown
-    pumpAgent(pair, async (message, reply) => {
-      if (message.method === 'initialize') {
-        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
-      } else if (message.method === 'authenticate') {
-        seenAuthParams = message.params
-        await reply({ jsonrpc: '2.0', id: message.id!, result: {} })
-      }
-    })
-    const link = new AgentLink({ stream: pair.stream })
-    link.start()
-    await link.initialize()
-    await link.authenticate()
-    expect(seenAuthParams).toEqual({ methodId: OAUTH_PERSONAL_AUTH_METHOD })
-    await link.close()
-  })
-
   it('未 initialize 时调用会话方法抛 AGY_NOT_INITIALIZED', async () => {
     const pair = fakePair()
     const link = new AgentLink({ stream: pair.stream })
@@ -173,50 +154,6 @@ describe('AgentLink 超时与取消', () => {
     link.start()
     await link.initialize()
     await expect(link.request('session/list', {})).rejects.toMatchObject({ code: AGY_LINK_ERROR.REQUEST_TIMEOUT })
-    await link.close()
-  })
-
-  it('authenticate 走独立的 authTimeoutMs，不被普通请求超时掐断', async () => {
-    const pair = fakePair()
-    pumpAgent(pair, async (message, reply) => {
-      if (message.method === 'initialize') {
-        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
-      }
-      // authenticate 故意装聋：只有 authTimeoutMs 该到点。
-    })
-    const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 10, authTimeoutMs: 40 })
-    link.start()
-    await link.initialize()
-    // 认证超时用独立错误码：它与普通请求超时的可重放性完全不同（重放等于重新
-    // spawn 并重新弹登录），必须能在上层被区分。
-    await expect(link.authenticate()).rejects.toMatchObject({
-      code: AGY_LINK_ERROR.AUTH_TIMEOUT,
-      message: expect.stringContaining('40ms'),
-    })
-    await link.close()
-  })
-
-  it('未设置 authTimeoutMs 时 authenticate 用默认的分钟级上限，不受普通请求短超时限制', async () => {
-    const pair = fakePair()
-    let authSeen = false
-    pumpAgent(pair, async (message, reply) => {
-      if (message.method === 'initialize') {
-        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
-      } else if (message.method === 'authenticate') {
-        authSeen = true // 装聋：不回认证响应。
-      }
-    })
-    const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 30 })
-    link.start()
-    await link.initialize()
-    const pending = link.authenticate()
-    const settled = await Promise.race([
-      pending.then(() => 'settled', () => 'settled'),
-      new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 200)),
-    ])
-    expect(authSeen).toBe(true)
-    // 普通请求超时（30ms）早已过去，认证仍在等待 → 用的是独立的分钟级上限。
-    expect(settled).toBe('pending')
     await link.close()
   })
 

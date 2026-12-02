@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { describeAuthWait, redactSensitiveText } from '../src/runtime/redact.js'
+import { redactSensitiveText } from '../src/runtime/redact.js'
 
 describe('redactSensitiveText', () => {
   it('空值安全', () => {
@@ -66,18 +66,5 @@ describe('redactSensitiveText', () => {
     expect(redacted).not.toContain('YNR7UsA2SsdJmKSLcfTF6oRZrfZIkL')
     expect(redacted).not.toContain('XRXkT6wFekKwDpzepX6Ep4njpkHgEpyvEGsH4S88lpE')
     expect(redacted).toContain('Launching browser login flow')
-  })
-})
-
-describe('describeAuthWait', () => {
-  it('识别官方登录等待提示并给出可行动文案', () => {
-    expect(describeAuthWait('Credentials missing or invalid. Launching browser login flow...'))
-      .toContain('请在浏览器里完成授权')
-  })
-
-  it('非登录场景返回 undefined', () => {
-    expect(describeAuthWait('Starting AGY ACP Server...')).toBeUndefined()
-    expect(describeAuthWait('')).toBeUndefined()
-    expect(describeAuthWait(undefined)).toBeUndefined()
   })
 })

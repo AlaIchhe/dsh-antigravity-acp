@@ -22,14 +22,14 @@ import { AntigravityRemoteService, registerAntigravityRemote } from './remote/se
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
 import { installAgyCli } from './runtime/agy-cli-install.js'
 import { agyCliCandidates, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
-import { DEFAULT_ACP_SERVER_VERSION, resolveCacheDir } from './runtime/binary.js'
+import { resolveCacheDir } from './runtime/binary.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
 import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
 import { createFileSessionStore } from './session/session-store.js'
 import { liveHostConfig } from './settings.js'
-import type { AntigravityHostConfig, AntigravityPluginConfig } from './settings.js'
+import type { AntigravityPluginConfig } from './settings.js'
 
 export { AGY_PROVIDER_ID } from './session/adapter.js'
 export { Config } from './settings.js'
@@ -69,7 +69,6 @@ function openExternalUrl(subprocess: Context['subprocess'], url: string): Promis
 export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): void {
   const config = liveHostConfig(rawConfig)
   const cacheDir = resolveCacheDir()
-  const acpVersion = config.acpVersion ?? DEFAULT_ACP_SERVER_VERSION
 
   const log = {
     info: (message: string) => ctx.logger?.info?.(message),
@@ -126,7 +125,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const catalog = new CatalogStore({
     cacheDir,
-    acpVersion,
     readHiddenModels: () => config.hiddenModels,
     canReadImages: () => attachmentStore !== undefined,
     loadCliModels: async () => {
@@ -148,7 +146,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     readConfig: () => config,
     resolveAccount: () => accounts.active(),
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
-    fetchImpl: pluginFetch,
     log,
   })
   runtimeRef = runtime
@@ -241,10 +238,9 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         const models = await catalog.listAllModels(AGY_PROVIDER_ID)
         return {
           status: 'ok',
-          models: models.map(({ id, name: modelName, inputModalities }) => ({
+          models: models.map(({ id, name: modelName }) => ({
             id,
             name: modelName,
-            ...(inputModalities ? { inputModalities } : {}),
           })),
         }
       } catch (error) {

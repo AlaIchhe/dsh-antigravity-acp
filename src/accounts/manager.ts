@@ -236,7 +236,6 @@ export class AccountsManager {
       active: activeId === row.id,
       ready: row.dir ? hasVerifiedIsolatedSignIn(row.dir) : false,
       createdAt: row.createdAt,
-      ...(row.lastUsedAt === undefined ? {} : { lastUsedAt: row.lastUsedAt }),
     }))
     return {
       accounts: [system, ...isolated],
@@ -465,7 +464,6 @@ export class AccountsManager {
     if (id !== SYSTEM_ACCOUNT_ID) {
       const record = this.file.accounts.find((row) => row.id === id)
       if (!record) throw new Error('账号不存在或已删除')
-      record.lastUsedAt = this.now()
     }
     this.file.activeAccountId = id
     this.persist()
@@ -626,7 +624,6 @@ export class AccountsManager {
       : hasVerifiedIsolatedSignIn(this.file.accounts.find((row) => row.id === activeId)?.dir ?? '')
     if (!activeReady) {
       this.file.activeAccountId = record.id
-      record.lastUsedAt = this.now()
     }
     this.persist()
     return !activeReady

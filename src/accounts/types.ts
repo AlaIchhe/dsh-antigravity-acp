@@ -11,9 +11,7 @@ export interface AccountRecord {
   alias: string
   email?: string
   dir?: string
-  system?: boolean
   createdAt: number
-  lastUsedAt?: number
 }
 
 export interface ResolvedAccount {

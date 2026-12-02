@@ -25,7 +25,6 @@ import { withAbort } from './abort.js'
 import {
   AGY_BINARY_ERROR,
   createRuntimeDirectory,
-  DEFAULT_ACP_SERVER_VERSION,
   ensureAgentBinary,
   releaseRuntimeDirectory,
   resolveAgentArgs,
@@ -41,7 +40,6 @@ export { AGY_CLIENT_CAPABILITIES }
 
 export interface AcpRuntimeLog {
   info(message: string): void
-  warn(message: string, error?: unknown): void
 }
 
 export interface AcpRuntimeManagerOptions {
@@ -50,7 +48,6 @@ export interface AcpRuntimeManagerOptions {
   resolveAccount: () => ResolvedAccount
   /** 判断指定链路是否仍有在途对话；切换账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
-  fetchImpl?: typeof fetch
   log?: AcpRuntimeLog
   /** 仅测试覆写：检查 Windows Low 完整性。 */
   checkLowIntegrity?: (executable: string) => Promise<boolean>
@@ -83,10 +80,6 @@ export class AcpRuntimeManager {
 
   constructor(options: AcpRuntimeManagerOptions) {
     this.#options = options
-  }
-
-  get currentLink(): AgentLink | undefined {
-    return this.#current && !this.#current.link.closed ? this.#current.link : undefined
   }
 
   get retiredCount(): number {
@@ -298,9 +291,7 @@ export class AcpRuntimeManager {
     try {
       const proxy = this.#resolveProxyOrThrow(config)
       const binary = await ensureAgentBinary({
-        binaryPath: config.binaryPath,
         cliPath: config.agyCliPath,
-        version: config.acpVersion ?? DEFAULT_ACP_SERVER_VERSION,
       })
 
       const lowIntegrity = this.#options.checkLowIntegrity
@@ -319,8 +310,7 @@ export class AcpRuntimeManager {
 
       launchSignal.throwIfAborted()
       directory = await createRuntimeDirectory()
-      const baseArgs = resolveAgentArgs(binary.executablePath, config.extraArgs)
-      const extraArgs = [...baseArgs, ...isolationArgsForAccount(binary.executablePath, account.dir)]
+      const extraArgs = [...resolveAgentArgs(config.extraArgs), ...isolationArgsForAccount(account.dir)]
       handle = launchAcpAgent(this.#options.subprocess, {
         executable: binary.executablePath,
         extraArgs,
@@ -335,7 +325,6 @@ export class AcpRuntimeManager {
         clientInfo: AGY_CLIENT_INFO,
         requestTimeoutMs: config.requestTimeoutMs ?? 30_000,
         handshakeTimeoutMs: config.handshakeTimeoutMs ?? 120_000,
-        authTimeoutMs: config.authTimeoutMs ?? 300_000,
         handlers,
       })
       link.start()

@@ -5,7 +5,15 @@ import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/typ
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
 import type { BridgeParkedCall } from '../src/bridge/mcp-bridge.js'
-import { compactToolSchemas, MCP_TOOLS_SAFE_BUDGET_BYTES } from '../src/session/tool-args.js'
+import {
+  BRIDGE_ROUTER_TOOL_NAME,
+  MCP_TOOL_OVERHEAD_BYTES,
+  MCP_TOOLS_HARD_BUDGET_BYTES,
+  MCP_TOOLS_SAFE_BUDGET_BYTES,
+  planExposedTools,
+  renderToolSignatures,
+} from '../src/session/tool-args.js'
+import { parsePermissionHandoff } from '../src/session/permission.js'
 
 const READ_TOOL: ToolSchema = {
   name: 'read_note',
@@ -123,13 +131,13 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
       },
     }
     // 小规模工具集不应被裁剪
-    expect(compactToolSchemas([READ_TOOL, bashLike])).toEqual([READ_TOOL, bashLike])
+    expect(planExposedTools([READ_TOOL, bashLike], { allowOverflowRouter: false }).exposed).toEqual([READ_TOOL, bashLike])
 
-    // 超出预算的大规模工具集（模拟 110 个工具，总字节 > 100 KB）应被压缩到安全预算内
-    const oversized: ToolSchema[] = [
+    // 1. 55 工具（Issue #8 规模）：全部一等直出、不触发路由，总估算字节（含 agy 每工具 340 B 注入开销）严格 <= 40 KB
+    const medium55: ToolSchema[] = [
       bashLike,
-      ...Array.from({ length: 109 }, (_, idx) => ({
-        name: `extra_tool_${idx}`,
+      ...Array.from({ length: 54 }, (_, idx) => ({
+        name: `tool_${idx}`,
         description: `Tool ${idx}: ${'verbose description text '.repeat(18)}`,
         parameters: {
           type: 'object',
@@ -140,24 +148,95 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
         },
       })),
     ]
-    expect(Buffer.byteLength(JSON.stringify(oversized), 'utf8')).toBeGreaterThan(MCP_TOOLS_SAFE_BUDGET_BYTES)
+    const plan55 = planExposedTools(medium55)
+    expect(plan55.routedNames).toEqual([])
+    expect(plan55.exposed).toHaveLength(55)
+    expect(plan55.estimatedAgyBytes).toBeLessThanOrEqual(MCP_TOOLS_SAFE_BUDGET_BYTES)
+
+    // 2. 150 工具（远超 agy 64 KiB 物理上限）：自动激活溢出路由 dsh_call_tool，
+    //    核心工具 bash 保持一等直出且结构字段完整，长尾工具经 dsh_call_tool 透明解包路由到真实 DSH 工具名
+    const oversized: ToolSchema[] = [
+      bashLike,
+      ...Array.from({ length: 149 }, (_, idx) => ({
+        name: idx < 60 ? `mcp__jadx__tool_${idx}` : `extra_tool_${idx}`,
+        description: `Tool ${idx}: ${'verbose description text '.repeat(18)}`,
+        parameters: {
+          type: 'object',
+          properties: {
+            target: { type: 'string', description: `Target parameter ${idx}: ${'details '.repeat(20)}` },
+          },
+          required: ['target'],
+        },
+      })),
+    ]
+    expect(Buffer.byteLength(JSON.stringify(oversized), 'utf8')).toBeGreaterThan(MCP_TOOLS_HARD_BUDGET_BYTES)
 
     const bridge = new McpToolBridge()
     bridges.push(bridge)
     await bridge.start()
     bridge.beginRound(oversized, 'conv-E::chat')
+    const parked: BridgeParkedCall[] = []
+    bridge.onParked('conv-E::chat', (call) => parked.push(call))
 
     const client = await connectClient(bridge.url!, bridge.tokenFor('conv-E::chat'))
     const listed = await client.listTools()
-    expect(listed.tools).toHaveLength(110)
-    expect(Buffer.byteLength(JSON.stringify(listed.tools), 'utf8')).toBeLessThanOrEqual(MCP_TOOLS_SAFE_BUDGET_BYTES)
+    const plan = bridge.exposedToolsPlan('conv-E::chat')
+    expect(plan.routedNames.length).toBeGreaterThan(0)
+    expect(plan.estimatedAgyBytes).toBeLessThanOrEqual(MCP_TOOLS_SAFE_BUDGET_BYTES + MCP_TOOL_OVERHEAD_BYTES)
+    expect(listed.tools.some((t) => t.name === BRIDGE_ROUTER_TOOL_NAME)).toBe(true)
 
     const listedBash = listed.tools.find((t) => t.name === 'bash')
     expect(listedBash).toBeDefined()
+    expect((listedBash as { _meta?: Record<string, unknown> })._meta).toEqual({ 'antigravity/alwaysLoad': true })
     const props = (listedBash!.inputSchema as { properties?: Record<string, Record<string, unknown>>; required?: string[] }).properties
     expect(Object.keys(props ?? {})).toEqual(['description', 'command', 'sandbox_permissions'])
     expect(props?.sandbox_permissions?.enum).toEqual(['workspace-write', 'danger-full-access'])
     expect((listedBash!.inputSchema as { required?: string[] }).required).toEqual(['description', 'command'])
+
+    // 签名块必须明确标注哪些工具走 dsh_call_tool
+    const signatures = renderToolSignatures(oversized)!
+    const firstRouted = plan.routedNames[0]!
+    expect(signatures).toContain(`[via ${BRIDGE_ROUTER_TOOL_NAME}]`)
+    expect(signatures).toContain(`- ${firstRouted}(target: string) [via ${BRIDGE_ROUTER_TOOL_NAME}]`)
+    expect(signatures).not.toContain(`- bash(description: string, command: string, sandbox_permissions?: "workspace-write"|"danger-full-access") [via ${BRIDGE_ROUTER_TOOL_NAME}]`)
+
+    // 权限识别层必须放行 mcp_dsh-tools_dsh_call_tool
+    const handoff = parsePermissionHandoff({
+      sessionId: 'sess-router',
+      options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
+      toolCall: {
+        toolCallId: 'tc-1',
+        name: `mcp_dsh-tools_${BRIDGE_ROUTER_TOOL_NAME}`,
+        title: `Run mcp_dsh-tools_${BRIDGE_ROUTER_TOOL_NAME}`,
+        rawInput: { name: firstRouted, arguments: { target: 'hello' } },
+      },
+    }, {
+      sessionId: 'sess-router',
+      serverName: 'dsh-tools',
+      tools: bridge.exposedToolSchemas('conv-E::chat'),
+    })
+    expect(handoff?.name).toBe(BRIDGE_ROUTER_TOOL_NAME)
+
+    // 通过 dsh_call_tool 调用溢出工具：支持剥离误带前缀、缺参拦截、以及透明解包还原真实工具名
+    const missingArgRes = await client.callTool({
+      name: BRIDGE_ROUTER_TOOL_NAME,
+      arguments: { name: firstRouted, arguments: {} },
+    })
+    expect(missingArgRes.isError).toBe(true)
+    expect(JSON.stringify(missingArgRes.content)).toContain('缺少必填参数 target')
+
+    const routedCall = client.callTool({
+      name: BRIDGE_ROUTER_TOOL_NAME,
+      arguments: { name: `mcp_dsh-tools_${firstRouted}`, arguments: { target: 'ok-val' } },
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(parked).toHaveLength(1)
+    expect(parked[0]!.name).toBe(firstRouted)
+    expect(JSON.parse(parked[0]!.arguments)).toEqual({ target: 'ok-val' })
+    await bridge.deliverResults([{ callId: parked[0]!.callId, text: 'routed-ok', isError: false }])
+    const routedRes = await routedCall
+    expect(routedRes.isError).not.toBe(true)
+    expect(JSON.stringify(routedRes.content)).toContain('routed-ok')
   })
 
   it('compacts deferLoading tools before touching core tool descriptions', () => {
@@ -184,7 +263,7 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const coreBytes = Buffer.byteLength(JSON.stringify([coreTool]), 'utf8')
     // 选一个足够容纳完整 coreTool + 压缩后的 deferredTools、但小于 rawBytes 的预算
     const targetBudget = Math.max(25_000, Math.floor((rawBytes + coreBytes) / 2))
-    const compacted = compactToolSchemas(all, { maxBytes: targetBudget, perToolOverheadBytes: 0 })
+    const compacted = planExposedTools(all, { maxBytes: targetBudget, perToolOverheadBytes: 0, allowOverflowRouter: false }).exposed
     const compactedCore = compacted.find((t) => t.name === 'bash')
     const compactedDeferred = compacted.find((t) => t.name === 'deferred_plugin_0')
     expect(compactedCore).toEqual(coreTool)

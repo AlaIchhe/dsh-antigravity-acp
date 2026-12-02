@@ -146,23 +146,6 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
   }
 }
 
-export async function writeSessionMap(
-  cacheDir: string,
-  entries: Record<string, SessionMapEntry>,
-  deletedKeys?: ReadonlySet<string>,
-  options?: SessionMapPruneOptions,
-): Promise<boolean> {
-  const onDisk = await readSessionMap(cacheDir).catch(() => ({} as Record<string, SessionMapEntry>))
-  const ordered = mergeAndPruneSessionMap(onDisk, entries, deletedKeys, options)
-  try {
-    await mkdir(cacheDir, { recursive: true })
-    await writeAtomicJson(join(cacheDir, FILE_NAME), { format: SESSION_MAP_FORMAT, entries: ordered }, 0o600)
-    return true
-  } catch {
-    return false
-  }
-}
-
 export interface SessionStoreBackend {
   load(): Promise<Record<string, SessionMapEntry>>
   save(entries: Record<string, SessionMapEntry>, deletedKeys?: ReadonlySet<string>): Promise<void> | void

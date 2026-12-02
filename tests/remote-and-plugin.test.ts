@@ -13,13 +13,12 @@ import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.j
 import { resolveHttpsProxy } from '../src/runtime/proxy.js'
 import { CatalogStore } from '../src/session/catalog-store.js'
 import { ROUTE_FINGERPRINT_VERSION, outputHash, prefixHash, routeBaseFingerprint, routeFingerprint } from '../src/session/session-reuse.js'
-import { readSessionMap, writeSessionMap } from '../src/session/session-store.js'
+import { createFileSessionStore, readSessionMap } from '../src/session/session-store.js'
 import { apply } from '../src/index.js'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Config } from '../src/settings.js'
 import { ANTIGRAVITY_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from '../src/shared/rpc-contract.js'
 import {
-  createRealProxiedFetch,
   createRealSubprocessRuntime,
   REAL_AGY_BIN,
   REAL_CLI_TOKEN_ACCOUNTS,
@@ -180,7 +179,9 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       routeVersion: ROUTE_FINGERPRINT_VERSION,
       updatedAt: Date.now(),
     }
-    expect(await writeSessionMap(cacheDir, { 'session-34d91994::chat': entry })).toBe(true)
+    const seedStore = createFileSessionStore(cacheDir)
+    seedStore.set('session-34d91994::chat', entry)
+    await seedStore.close()
 
     const prevDshHome = process.env.DSH_HOME
     process.env.DSH_HOME = dshHome
@@ -252,7 +253,6 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
       const catalog = new CatalogStore({
         cacheDir,
-        acpVersion: '1.4.0',
         loadCliModels: () => fetchAgyModels(cliRun, REAL_AGY_BIN!, realAccount.dir),
       })
 

@@ -14,11 +14,18 @@ import type { AddressInfo } from 'node:net'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { McpServer as AcpMcpServer } from '@agentclientprotocol/sdk'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
-import { compactToolSchemas, inspectToolArguments, renderToolSignature, safeKeyNames } from '../session/tool-args.js'
+import {
+  BRIDGE_ROUTER_TOOL_NAME,
+  MCP_TOOL_ALWAYS_LOAD_META,
+  inspectToolArguments,
+  planExposedTools,
+  renderToolSignature,
+  safeKeyNames,
+} from '../session/tool-args.js'
+import type { ExposedToolsPlan } from '../session/tool-args.js'
 
 export const AGY_BRIDGE_ERROR = {
   NOT_LISTENING: 'AGY_BRIDGE_NOT_LISTENING',
@@ -26,7 +33,6 @@ export const AGY_BRIDGE_ERROR = {
   UNKNOWN_TOOL: 'AGY_BRIDGE_UNKNOWN_TOOL',
   CLOSED: 'AGY_BRIDGE_CLOSED',
   UNKNOWN_SESSION: 'AGY_BRIDGE_UNKNOWN_SESSION',
-  ALREADY_ATTACHED: 'AGY_BRIDGE_ALREADY_ATTACHED',
   INVALID_ARGUMENTS: 'AGY_BRIDGE_INVALID_ARGUMENTS',
 } as const
 
@@ -67,13 +73,9 @@ interface PendingEntry {
   sendNotification?: ToolListNotifier
 }
 
-interface BridgeChannel {
+interface HttpChannel {
   owner: string
   server: McpServer
-  transport: Transport
-}
-
-interface HttpChannel extends BridgeChannel {
   transport: StreamableHTTPServerTransport
 }
 
@@ -83,6 +85,7 @@ interface BridgeScope {
   generation: number
   valid: boolean
   tools: readonly ToolSchema[]
+  exposedPlan: ExposedToolsPlan
   toolsFingerprint: string
   toolsVersion: number
   lastListedVersion: number | undefined
@@ -92,6 +95,30 @@ interface BridgeScope {
   readonly listeners: Set<(call: BridgeParkedCall) => void>
 }
 
+export interface ToolsListedDiagnostic {
+  readonly owner: string
+  readonly totalTools: number
+  readonly exposedTools: number
+  readonly routedTools: number
+  readonly rawBytes: number
+  readonly exposedBytes: number
+  readonly estimatedAgyBytes: number
+  readonly estimatedAgyTokens: number
+  readonly compacted: boolean
+}
+
+const EMPTY_PLAN: ExposedToolsPlan = {
+  exposed: [],
+  routedNames: [],
+  rawBytes: 0,
+  exposedBytes: 0,
+  estimatedAgyBytes: 0,
+  estimatedAgyTokens: 0,
+  compacted: false,
+}
+
+const ROUTER_PREFIX_RE = new RegExp(`^mcp_${BRIDGE_MCP_SERVER_NAME}_(?:[0-9a-f]{8}_)?`, 'i')
+
 function fingerprintTools(tools: readonly ToolSchema[]): string {
   if (tools.length === 0) return ''
   return createHash('sha256').update(JSON.stringify(tools)).digest('hex')
@@ -100,29 +127,29 @@ function fingerprintTools(tools: readonly ToolSchema[]): string {
 export interface McpToolBridgeOptions {
   port?: number
   token?: string
+  onToolsListed?: (diag: ToolsListedDiagnostic) => void
 }
 
 export class McpToolBridge {
   readonly #requestedPort: number
+  readonly #onToolsListed: ((diag: ToolsListedDiagnostic) => void) | undefined
   readonly #scopes = new Map<string, BridgeScope>()
   readonly #callOwners = new Map<string, string>()
-  #attached: BridgeChannel | undefined
   #http: Server | undefined
   #starting: Promise<void> | undefined
   #bound = false
   #closed = false
   #address: string | undefined
   #callSeq = 0
-  #httpError: Error | undefined
 
   constructor(options: McpToolBridgeOptions = {}) {
     this.#requestedPort = options.port ?? 0
+    this.#onToolsListed = options.onToolsListed
     this.#getOrCreateScope(DEFAULT_SCOPE_OWNER, options.token)
   }
 
   get url(): string | undefined { return this.#address }
   get listening(): boolean { return this.#bound }
-  get lastHttpError(): Error | undefined { return this.#httpError }
 
   tokenFor(owner = DEFAULT_SCOPE_OWNER): string {
     return this.#getOrCreateScope(owner).token
@@ -142,12 +169,17 @@ export class McpToolBridge {
     this.#updateScopeTools(scope, tools, true)
   }
 
-  toolSchemas(owner = DEFAULT_SCOPE_OWNER): readonly ToolSchema[] {
-    return this.#scopes.get(owner)?.tools ?? []
+  /** 暴露给 `agy` 的实际 MCP 工具清单（溢出时含合成路由工具 `dsh_call_tool`），供权限识别放行使用。 */
+  exposedToolSchemas(owner = DEFAULT_SCOPE_OWNER): readonly ToolSchema[] {
+    return this.#scopes.get(owner)?.exposedPlan.exposed ?? []
   }
 
-  toolNames(owner = DEFAULT_SCOPE_OWNER): string[] {
-    return this.toolSchemas(owner).map((tool) => tool.name)
+  exposedToolNames(owner = DEFAULT_SCOPE_OWNER): string[] {
+    return this.exposedToolSchemas(owner).map((tool) => tool.name)
+  }
+
+  exposedToolsPlan(owner = DEFAULT_SCOPE_OWNER): ExposedToolsPlan {
+    return this.#scopes.get(owner)?.exposedPlan ?? EMPTY_PLAN
   }
 
   hasScope(owner: string): boolean {
@@ -191,6 +223,7 @@ export class McpToolBridge {
     scope.token = randomBytes(32).toString('hex')
     scope.valid = false
     scope.tools = []
+    scope.exposedPlan = EMPTY_PLAN
     scope.toolsFingerprint = ''
     scope.lastListedVersion = undefined
     scope.lastNotifiedVersion = undefined
@@ -207,6 +240,7 @@ export class McpToolBridge {
     scope.generation += 1
     scope.valid = false
     scope.tools = []
+    scope.exposedPlan = EMPTY_PLAN
     scope.toolsFingerprint = ''
     scope.lastListedVersion = undefined
     scope.lastNotifiedVersion = undefined
@@ -226,11 +260,6 @@ export class McpToolBridge {
       url: this.#address,
       headers: [{ name: BRIDGE_AUTH_HEADER, value: `Bearer ${scope.token}` }],
     }]
-  }
-
-  pendingCallIds(owner?: string): string[] {
-    if (owner !== undefined) return [...(this.#scopes.get(owner)?.pending.keys() ?? [])]
-    return [...this.#callOwners.keys()]
   }
 
   hasPending(callId: string): boolean {
@@ -279,22 +308,6 @@ export class McpToolBridge {
     }
   }
 
-  async attach(transport: Transport, owner = DEFAULT_SCOPE_OWNER): Promise<void> {
-    if (this.#attached) {
-      throw new Error(`${AGY_BRIDGE_ERROR.ALREADY_ATTACHED}: 桥已绑定一条 MCP transport，请先 close() 再重新 attach`)
-    }
-    const scope = this.#getOrCreateScope(owner)
-    const server = this.#createServer(scope)
-    const channel: BridgeChannel = { owner: scope.owner, server, transport }
-    this.#attached = channel
-    transport.onclose = () => {
-      if (this.#attached === channel) this.#attached = undefined
-      void server.close().catch(() => undefined)
-    }
-    await server.connect(transport)
-    this.#bound = true
-  }
-
   async start(): Promise<void> {
     if (this.#closed) throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP 桥已关闭`)
     if (this.#bound) return
@@ -306,7 +319,7 @@ export class McpToolBridge {
           if (!res.writableEnded) res.end()
         })
       })
-      http.on('error', (error: Error) => { this.#httpError = error })
+      http.on('error', () => undefined)
       try {
         await new Promise<void>((resolve, reject) => {
           http.once('error', reject)
@@ -354,17 +367,14 @@ export class McpToolBridge {
         http.closeAllConnections?.()
       })
     }
-    const channels: BridgeChannel[] = []
+    const channels: HttpChannel[] = []
     for (const scope of this.#scopes.values()) {
       channels.push(...scope.sessions.values())
       scope.sessions.clear()
       scope.listeners.clear()
       scope.valid = false
       scope.tools = []
-    }
-    if (this.#attached) {
-      channels.push(this.#attached)
-      this.#attached = undefined
+      scope.exposedPlan = EMPTY_PLAN
     }
     await Promise.all(channels.map((channel) => channel.transport.close().catch(() => undefined)))
     await Promise.all(channels.map((channel) => channel.server.close().catch(() => undefined)))
@@ -386,6 +396,7 @@ export class McpToolBridge {
       generation: 0,
       valid: true,
       tools: [],
+      exposedPlan: EMPTY_PLAN,
       toolsFingerprint: '',
       toolsVersion: 0,
       lastListedVersion: undefined,
@@ -417,6 +428,7 @@ export class McpToolBridge {
       victim.generation += 1
       victim.valid = false
       victim.tools = []
+      victim.exposedPlan = EMPTY_PLAN
       this.#closeScopeChannels(victim)
       this.#scopes.delete(victim.owner)
     }
@@ -500,6 +512,8 @@ export class McpToolBridge {
   #updateScopeTools(scope: BridgeScope, tools: readonly ToolSchema[], notifyStandalone: boolean): void {
     const nextFp = fingerprintTools(tools)
     scope.tools = [...tools]
+    if (nextFp === scope.toolsFingerprint && (tools.length === 0 || scope.exposedPlan.exposed.length > 0)) return
+    scope.exposedPlan = planExposedTools(scope.tools)
     if (nextFp === scope.toolsFingerprint) return
     scope.toolsFingerprint = nextFp
     scope.toolsVersion += 1
@@ -514,10 +528,6 @@ export class McpToolBridge {
   }
 
   #notifyStandaloneChannels(scope: BridgeScope): void {
-    if (this.#attached?.owner === scope.owner) {
-      scope.lastNotifiedVersion = scope.toolsVersion
-      void this.#attached.server.server.sendToolListChanged().catch(() => undefined)
-    }
     for (const channel of scope.sessions.values()) {
       void channel.server.server.sendToolListChanged().catch(() => undefined)
     }
@@ -546,11 +556,71 @@ export class McpToolBridge {
   }
 
   #mcpTools(scope: BridgeScope): Tool[] {
-    return compactToolSchemas(scope.tools).map((tool) => ({
+    const plan = scope.exposedPlan
+    this.#onToolsListed?.({
+      owner: scope.owner,
+      totalTools: scope.tools.length,
+      exposedTools: plan.exposed.length,
+      routedTools: plan.routedNames.length,
+      rawBytes: plan.rawBytes,
+      exposedBytes: plan.exposedBytes,
+      estimatedAgyBytes: plan.estimatedAgyBytes,
+      estimatedAgyTokens: plan.estimatedAgyTokens,
+      compacted: plan.compacted,
+    })
+    return plan.exposed.map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: tool.parameters as Tool['inputSchema'],
+      _meta: { ...MCP_TOOL_ALWAYS_LOAD_META },
     }))
+  }
+
+  #unwrapRouterCall(
+    scope: BridgeScope,
+    rawArgs: Record<string, unknown> | undefined,
+  ): { ok: true; name: string; args: Record<string, unknown> } | { ok: false; message: string } {
+    const rawName = typeof rawArgs?.name === 'string' ? rawArgs.name.trim() : ''
+    if (!rawName) {
+      return {
+        ok: false,
+        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME} 缺少必填参数 name（目标 DSH 工具短名）。`,
+      }
+    }
+    const targetName = rawName.replace(ROUTER_PREFIX_RE, '')
+    if (!scope.tools.some((tool) => tool.name === targetName)) {
+      return {
+        ok: false,
+        message: `${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${targetName}（请对照 <dsh-tool-signatures> 中的准确工具短名）`,
+      }
+    }
+    const supplied = rawArgs?.arguments
+    if (supplied === undefined || supplied === null) {
+      return { ok: true, name: targetName, args: {} }
+    }
+    if (typeof supplied === 'string') {
+      const trimmed = supplied.trim()
+      if (!trimmed) return { ok: true, name: targetName, args: {} }
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ok: true, name: targetName, args: parsed as Record<string, unknown> }
+        }
+      } catch {
+        // 下方统一报 INVALID_ARGUMENTS
+      }
+      return {
+        ok: false,
+        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME}.arguments 必须是合法 JSON 对象。`,
+      }
+    }
+    if (typeof supplied === 'object' && !Array.isArray(supplied)) {
+      return { ok: true, name: targetName, args: supplied as Record<string, unknown> }
+    }
+    return {
+      ok: false,
+      message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME}.arguments 必须是 JSON 对象。`,
+    }
   }
 
   #parkCall(
@@ -560,30 +630,48 @@ export class McpToolBridge {
     generation: number,
     sendNotification?: ToolListNotifier,
   ): Promise<CallToolResult> {
-    if (
-      this.#closed
-      || !scope.valid
-      || generation !== scope.generation
-      || !scope.tools.some((tool) => tool.name === name)
-    ) {
+    if (this.#closed || !scope.valid || generation !== scope.generation) {
       return Promise.resolve({
         content: [{ type: 'text', text: `${this.#closed ? AGY_BRIDGE_ERROR.CLOSED : AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${name}` }],
         isError: true,
       })
     }
-    const tool = scope.tools.find((item) => item.name === name)
-    const { missing } = tool ? inspectToolArguments(tool, args ?? {}) : { missing: [] }
-    if (tool && missing.length > 0) {
+
+    let resolvedName = name
+    let resolvedArgs: Record<string, unknown> = args ?? {}
+    const isSyntheticRouter = name === BRIDGE_ROUTER_TOOL_NAME
+      && !scope.tools.some((tool) => tool.name === BRIDGE_ROUTER_TOOL_NAME)
+    if (isSyntheticRouter) {
+      const unwrapped = this.#unwrapRouterCall(scope, args)
+      if (!unwrapped.ok) {
+        return Promise.resolve({
+          content: [{ type: 'text', text: unwrapped.message }],
+          isError: true,
+        })
+      }
+      resolvedName = unwrapped.name
+      resolvedArgs = unwrapped.args
+    }
+
+    const tool = scope.tools.find((item) => item.name === resolvedName)
+    if (!tool) {
+      return Promise.resolve({
+        content: [{ type: 'text', text: `${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${resolvedName}` }],
+        isError: true,
+      })
+    }
+    const { missing } = inspectToolArguments(tool, resolvedArgs)
+    if (missing.length > 0) {
       return Promise.resolve({
         content: [{
           type: 'text',
-          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${name} 缺少必填参数 ${safeKeyNames(missing).join(', ')}。正确签名：${renderToolSignature(tool)}。请补齐后重新调用。`,
+          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${resolvedName} 缺少必填参数 ${safeKeyNames(missing).join(', ')}。正确签名：${renderToolSignature(tool)}。请补齐后重新调用。`,
         }],
         isError: true,
       })
     }
     const callId = `${BRIDGE_MCP_SERVER_NAME}-${++this.#callSeq}`
-    const call: BridgeParkedCall = { callId, name, arguments: JSON.stringify(args ?? {}) }
+    const call: BridgeParkedCall = { callId, name: resolvedName, arguments: JSON.stringify(resolvedArgs) }
     return new Promise<CallToolResult>((resolve) => {
       scope.pending.set(callId, {
         owner: scope.owner,

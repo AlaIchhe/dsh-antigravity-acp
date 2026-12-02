@@ -13,7 +13,7 @@ import { AntigravityAcpAdapter } from '../../src/session/adapter.js'
 import { CatalogStore } from '../../src/session/catalog-store.js'
 import { createFileSessionStore } from '../../src/session/session-store.js'
 
-export const REAL_ADAPTER_BIN = process.env.AGY_ACP_BIN ?? '/root/.local/bin/agy'
+export const REAL_ADAPTER_BIN = process.env.AGY_CLI_BIN ?? '/root/.local/bin/agy'
 
 function handleFor(child: ChildProcess): SubprocessHandle {
   return {
@@ -50,7 +50,7 @@ export async function createRealAdapter(
   const links: AgentLinkType[] = []
   const cacheDir = options.cacheDir ?? await fs.mkdtemp(join(tmpdir(), 'agy-real-'))
   const store = createFileSessionStore(cacheDir, () => undefined)
-  const catalog = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+  const catalog = new CatalogStore({ cacheDir })
   const children: ChildProcess[] = []
   const runtimeDir = await fs.mkdtemp(join(tmpdir(), 'agy-run-'))
 
@@ -76,15 +76,11 @@ export async function createRealAdapter(
       clientInfo: AGY_CLIENT_INFO,
       requestTimeoutMs: 120_000,
       handshakeTimeoutMs: 120_000,
-      authTimeoutMs: 300_000,
       handlers,
     })
     links.push(link)
     link.start()
     await link.initialize({ clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } })
-    const tokenPath = join(process.env.HOME ?? '', '.gemini', 'antigravity-acp', 'acp_token.json')
-    const ready = await fs.access(tokenPath).then(() => true, () => false)
-    if (!ready) await link.authenticate()
     activeLink = link
     return link
   }

@@ -72,15 +72,3 @@ export function redactSensitiveText(text: string | undefined | null): string {
     .replace(BARE_SENSITIVE_PAIR, `$1$2${MASK}`)
     .replace(BEARER_TOKEN, `$1${MASK}`)
 }
-
-/**
- * 把「等了很久还没拿到登录结果」翻译成人能行动的提示。
- *
- * 官方 stderr 在等待授权时的关键行是 `Launching browser login flow...`；其余部分
- * 对用户无意义且含凭据片段，因此只回传这一行加固定指引。
- */
-export function describeAuthWait(text: string | undefined | null): string | undefined {
-  const body = text ?? ''
-  if (!/launching browser login flow/i.test(body)) return undefined
-  return '官方进程已打开 Google 登录页，请在浏览器里完成授权；完成后本轮会自动继续。'
-}

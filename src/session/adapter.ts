@@ -112,7 +112,7 @@ interface PendingCancel {
 }
 
 export class AntigravityAcpAdapter extends LlmAdapter {
-  readonly #bridge = new McpToolBridge()
+  readonly #bridge: McpToolBridge
   readonly #catalog: CatalogStore
   readonly #coordinator: SessionCoordinator
   readonly #options: AntigravityAdapterOptions
@@ -138,6 +138,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#options = options
     this.#catalog = options.catalog
     this.#cwd = options.cwd ?? process.cwd()
+    this.#bridge = new McpToolBridge({
+      onToolsListed: (diag) => {
+        if (diag.compacted || diag.routedTools > 0) {
+          this.#options.log?.info(
+            `antigravity-acp: MCP tools/list total=${diag.totalTools} exposed=${diag.exposedTools}`
+            + ` routed=${diag.routedTools} bytes=${diag.rawBytes}→${diag.exposedBytes}B`
+            + ` estAgy=${diag.estimatedAgyBytes}B (~${diag.estimatedAgyTokens} tok)`,
+          )
+        }
+      },
+    })
     this.#coordinator = new SessionCoordinator(this.#cwd, options.sessionStore)
     this.#handlers = {
       onSessionUpdate: (notification) => this.#dispatchUpdate(notification),
@@ -146,7 +157,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
-  get bridge(): McpToolBridge { return this.#bridge }
   get busy(): boolean { return this.#activeStreams > 0 || this.#turnsBySession.size > 0 || this.#pendingCancels.size > 0 }
 
   /** 指定 `AgentLink` 上是否仍有活跃流、挂起工具续轮或未确认取消。 */

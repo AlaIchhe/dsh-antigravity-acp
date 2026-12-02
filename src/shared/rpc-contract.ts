@@ -37,10 +37,7 @@ export function matchSettingsNamespace<T extends SettingsNamespaceLike>(
 export type QuotaErrorCode =
   | 'cli-missing'
   | 'token-missing'
-  | 'token-expired'
   | 'verification-required'
-  | 'refresh-unavailable'
-  | 'refresh-failed'
   | 'request-failed'
   | 'bad-response'
 
@@ -64,7 +61,6 @@ export interface QuotaGroup {
 
 export type CreditsErrorCode =
   | 'cli-disabled'
-  | 'cli-unavailable'
   | 'no-credit-info'
   | 'unsupported'
   | 'request-failed'
@@ -96,7 +92,6 @@ export interface AccountView {
   active: boolean
   ready: boolean
   createdAt: number
-  lastUsedAt?: number
 }
 
 export type AccountAuthPhase = 'idle' | 'preparing' | 'waiting' | 'exchanging' | 'done' | 'failed' | 'cancelled'
@@ -120,7 +115,6 @@ export interface AccountsResult {
 export interface ModelRowView {
   id: string
   name: string
-  inputModalities?: readonly string[]
 }
 
 export interface ModelsResult {

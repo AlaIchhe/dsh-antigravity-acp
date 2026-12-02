@@ -40,7 +40,6 @@ export interface CachedThoughtLevel {
 
 interface CatalogCacheFile {
   format: number
-  acpVersion: string
   models: CatalogModelEntry[]
   thoughtLevel?: CachedThoughtLevel
   modelThoughtLevels?: Record<string, CachedThoughtLevel>
@@ -62,7 +61,6 @@ export interface SessionModelsContainer {
 
 export interface CatalogStoreOptions {
   cacheDir?: string
-  acpVersion: string
   readHiddenModels?: () => readonly string[] | undefined
   canReadImages?: () => boolean
   loadCliModels?: (force?: boolean) => Promise<readonly CliModelEntry[]>
@@ -136,16 +134,8 @@ export class CatalogStore {
   #writes: Promise<void> = Promise.resolve()
   readonly #options: CatalogStoreOptions
 
-  constructor(options: CatalogStoreOptions) {
+  constructor(options: CatalogStoreOptions = {}) {
     this.#options = options
-  }
-
-  get thoughtLevel(): ThoughtLevelSelector | undefined {
-    return this.#thoughtLevel
-  }
-
-  thoughtLevelFor(modelId: string): ThoughtLevelSelector | undefined {
-    return this.#modelThoughtLevels.get(modelId)
   }
 
   get imageSupported(): boolean | undefined {
@@ -465,7 +455,7 @@ export class CatalogStore {
       try {
         const raw = await readFile(join(this.#options.cacheDir!, CATALOG_FILE), 'utf8')
         const parsed = JSON.parse(raw) as Partial<CatalogCacheFile>
-        if (parsed.format !== CATALOG_CACHE_FORMAT || parsed.acpVersion !== this.#options.acpVersion) return
+        if (parsed.format !== CATALOG_CACHE_FORMAT) return
         if (Array.isArray(parsed.models)) {
           for (const row of parsed.models) {
             if (!row || typeof row.id !== 'string' || !row.id || typeof row.name !== 'string') continue
@@ -547,7 +537,6 @@ export class CatalogStore {
     }
     const payload: CatalogCacheFile = {
       format: CATALOG_CACHE_FORMAT,
-      acpVersion: this.#options.acpVersion,
       models: [...this.#acpModels.values()].map((entry) => {
         const win = this.#contextWindows.get(entry.id) ?? entry.contextWindow
         return win === undefined ? entry : { ...entry, contextWindow: win }

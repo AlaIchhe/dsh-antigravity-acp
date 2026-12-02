@@ -15,7 +15,6 @@ export interface ClientLocaleServiceLike {
 }
 
 export const CLIENT_LOCALE_ZH: Record<string, string> = {
-  'settings.label': 'Antigravity ACP',
   'settings.tablist': 'Antigravity 设置分页',
   'settings.tab.account': '账号',
   'settings.tab.models': '模型',
@@ -23,7 +22,6 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'settings.noDescribe': '宿主未提供 settings.describe，无法编辑插件设置',
   'settings.saving': '保存中…',
   'settings.saved': '已保存；进行中的会话不受影响。',
-  'settings.saveModels': '保存模型列表',
   'settings.saveAdvanced': '保存高级配置',
   'settings.discard': '放弃修改',
   'settings.readonly': '当前配置只读或未找到插件配置条目，无法在线保存。',
@@ -73,7 +71,6 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'models.otherFamily': '其它',
   'models.notInCatalog': '不在当前目录',
   'models.allHiddenWarn': '全部隐藏后，Antigravity 将从模型选择器中消失。',
-  'models.familyAriaSuffix': ' 模型',
 
   'advanced.hint': '以下配置支持热更新，保存后立即生效（无需重启 DSH）。',
   'advanced.proxyUrl.label': '出网代理地址',
@@ -125,7 +122,6 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
 }
 
 export const CLIENT_LOCALE_EN: Record<string, string> = {
-  'settings.label': 'Antigravity ACP',
   'settings.tablist': 'Antigravity settings tabs',
   'settings.tab.account': 'Accounts',
   'settings.tab.models': 'Models',
@@ -133,7 +129,6 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'settings.noDescribe': 'Host did not expose settings.describe; unable to edit plugin settings.',
   'settings.saving': 'Saving…',
   'settings.saved': 'Saved; active conversations are not affected.',
-  'settings.saveModels': 'Save model list',
   'settings.saveAdvanced': 'Save advanced settings',
   'settings.discard': 'Discard changes',
   'settings.readonly': 'Settings are read-only or the plugin config entry was not found.',
@@ -183,7 +178,6 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'models.otherFamily': 'Other',
   'models.notInCatalog': 'Not in current catalog',
   'models.allHiddenWarn': 'Hiding all models removes Antigravity from the model selector.',
-  'models.familyAriaSuffix': ' models',
 
   'advanced.hint': 'These settings hot-reload immediately on save without restarting DSH.',
   'advanced.proxyUrl.label': 'Outbound proxy URL',

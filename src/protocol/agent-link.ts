@@ -20,8 +20,6 @@ import type {
   AnyNotification,
   AnyRequest,
   AnyResponse,
-  AuthMethodId,
-  AuthenticateResponse,
   CancelNotification,
   ClientCapabilities,
   Implementation,
@@ -55,8 +53,6 @@ export const AGY_LINK_ERROR = {
   HANDSHAKE_TIMEOUT: 'AGY_HANDSHAKE_TIMEOUT',
   /** 普通请求等待响应超时。 */
   REQUEST_TIMEOUT: 'AGY_REQUEST_TIMEOUT',
-  /** authenticate 等待人工授权超时（与普通请求超时区分，便于诊断与重试策略）。 */
-  AUTH_TIMEOUT: 'AGY_AUTH_TIMEOUT',
   /** 链接已关闭后再发起请求，或链接对端断开。 */
   LINK_CLOSED: 'AGY_LINK_CLOSED',
   /**
@@ -123,11 +119,6 @@ export interface AgentLinkOptions {
   requestTimeoutMs?: number
   /** initialize 握手专用超时（毫秒）。 */
   handshakeTimeoutMs?: number
-  /**
-   * authenticate 专用超时（毫秒）。官方 personal OAuth 认证需要人工在浏览器里
-   * 完成授权，普通请求超时（默认 30s）会把正常登录直接判死，因此单列一档。
-   */
-  authTimeoutMs?: number
   handlers?: AgentLinkHandlers
   /** 关闭仅等待有界时间；进程回收仍由宿主负责。 */
   closeTimeoutMs?: number
@@ -158,13 +149,8 @@ interface PendingEntry {
   paused: boolean
 }
 
-/** 官方 personal OAuth 认证方法 id（ACP v1 规范约定的固定值）。 */
-export const OAUTH_PERSONAL_AUTH_METHOD: AuthMethodId = 'oauth-personal'
-
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
-/** 认证默认上限：人工点浏览器授权的时间尺度，与普通请求超时分开。 */
-const DEFAULT_AUTH_TIMEOUT_MS = 5 * 60_000
 
 /**
  * 畸形帧的诊断预览：只用于定位，不进入模型上下文。
@@ -202,14 +188,13 @@ function readPackageVersion(): string {
 
 /**
  * ACP v1 客户端链接。生命周期：new AgentLink({ stream }) → start() →
- * initialize() → authenticate() → 会话方法 … → close()。
+ * initialize() → 会话方法 … → close()。
  */
 export class AgentLink {
   #stream: Stream
   #clientInfo?: Implementation
   #requestTimeoutMs: number
   #handshakeTimeoutMs: number
-  #authTimeoutMs: number
   #handlers: AgentLinkHandlers
   #closeTimeoutMs: number
   /** 无法路由的畸形帧只留痕并丢弃，不据此关闭链路（见 #route）。 */
@@ -233,7 +218,6 @@ export class AgentLink {
     this.#clientInfo = options.clientInfo
     this.#requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
-    this.#authTimeoutMs = options.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS
     this.#handlers = options.handlers ?? {}
     this.#closeTimeoutMs = options.closeTimeoutMs ?? 250
     this.#onProtocolViolation = options.handlers?.onProtocolViolation
@@ -569,32 +553,6 @@ export class AgentLink {
     }
   }
 
-  /**
-   * 认证；默认官方 personal OAuth 方法。
-   *
-   * 走**独立的** `authTimeoutMs`（默认 5 分钟）：该流程要人工在浏览器里完成
-   * 授权，用普通请求的 30s 超时会在用户还没点完就判死。
-   *
-   * 超时被改写成 `AGY_AUTH_TIMEOUT` 而不是通用的 `AGY_REQUEST_TIMEOUT`：认证超时
-   * 之后重放请求等于重新 spawn 一次官方进程并重新弹一次登录，**不可重试**，必须
-   * 与普通请求超时在错误码上分开。
-   */
-  async authenticate(methodId: AuthMethodId = OAUTH_PERSONAL_AUTH_METHOD): Promise<AuthenticateResponse> {
-    this.#requireInitialized('authenticate')
-    try {
-      return await this.request<AuthenticateResponse>('authenticate', { methodId }, { timeoutMs: this.#authTimeoutMs })
-    } catch (error) {
-      if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.REQUEST_TIMEOUT) {
-        throw new AgentLinkError(
-          AGY_LINK_ERROR.AUTH_TIMEOUT,
-          `ACP authenticate 超时（${this.#authTimeoutMs}ms）：等待人工完成授权未果`,
-          { cause: error },
-        )
-      }
-      throw error
-    }
-  }
-
   /** 创建会话并保存会话 id。 */
   async newSession(request: NewSessionRequest, options?: AgentLinkRequestOptions): Promise<NewSessionResponse> {
     this.#requireInitialized('session/new')
@@ -686,12 +644,6 @@ export class AgentLink {
         `ACP 服务端未声明 ${content.type} 输入支持`)
     }
     return this.request<PromptResponse>('session/prompt', params, options)
-  }
-
-  /** 请求-响应版的权限询问（客户端代用户作答时使用）。 */
-  async requestPermission(params: RequestPermissionRequest, options?: AgentLinkRequestOptions): Promise<RequestPermissionResponse> {
-    this.#requireInitialized('session/request_permission')
-    return this.request<RequestPermissionResponse>('session/request_permission', params, options)
   }
 
   /** 取消会话当前回合（通知，无响应）。 */

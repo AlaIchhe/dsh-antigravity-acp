@@ -165,8 +165,6 @@ export interface AgyCliInstallResult {
   installed: boolean
   path: string
   version: string
-  /** 安装前的版本（已存在时才有）。 */
-  existingVersion?: string
 }
 
 export interface AgyCliInstallOptions {

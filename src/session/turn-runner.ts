@@ -24,7 +24,6 @@ import { inspectToolArguments, safeKeyNames } from './tool-args.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
 
 export const AGY_TURN_ERROR = {
-  PERMISSION_DENIED: 'AGY_PERMISSION_DENIED',
   NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
   ABORTED: 'AGY_ABORTED',
   REFUSED: 'AGY_AGENT_REFUSED',
@@ -149,7 +148,7 @@ export class PromptTurn {
     const handoff = parsePermissionHandoff(request, {
       sessionId: this.sessionId,
       serverName: BRIDGE_MCP_SERVER_NAME,
-      tools: this.#bridge.toolSchemas(this.bridgeOwner),
+      tools: this.#bridge.exposedToolSchemas(this.bridgeOwner),
     })
     const allowance = request.options.find((option) => option.kind === 'allow_once')
     if (handoff && allowance) {
@@ -305,13 +304,13 @@ export class PromptTurn {
     this.#callbacks.onPermissionDiagnostic?.(describePermissionRequest(request, {
       sessionId: this.sessionId,
       serverName: BRIDGE_MCP_SERVER_NAME,
-      toolNames: this.#bridge.toolNames(this.bridgeOwner),
+      toolNames: this.#bridge.exposedToolNames(this.bridgeOwner),
     }))
   }
 
   #reportArgumentIssues(handoff: { name: string; arguments: string }): void {
     if (!this.#callbacks.onArgumentIssues) return
-    const tool = this.#bridge.toolSchemas(this.bridgeOwner).find((item) => item.name === handoff.name)
+    const tool = this.#bridge.exposedToolSchemas(this.bridgeOwner).find((item) => item.name === handoff.name)
     if (!tool) return
     let args: unknown
     try { args = JSON.parse(handoff.arguments) } catch { return }
@@ -503,6 +502,9 @@ export class PromptTurn {
 
 export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
   if (toolCallSeen) return undefined
+  if (/^\s*⚠\s*Verification Required\s*$/i.test(text)) {
+    return '上游返回了「⚠ Verification Required」，当前 Google 账号需要完成验证后才能继续对话；请在设置页点击刷新额度获取验证链接，或直接在浏览器完成账号验证后重试'
+  }
   const match = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
   if (match === null) return undefined
   const status = match[1] ?? ''

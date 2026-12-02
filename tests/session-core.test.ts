@@ -34,15 +34,16 @@ import {
   routeFingerprint,
   routeSystemFingerprint,
 } from '../src/session/session-reuse.js'
-import { createFileSessionStore, pruneSessionMap, readSessionMap, writeSessionMap } from '../src/session/session-store.js'
+import { createFileSessionStore, pruneSessionMap, readSessionMap } from '../src/session/session-store.js'
+import type { SessionMapEntry } from '../src/session/session-store.js'
 import {
   buildFullPrompt,
   encodeMessage,
   hasPriorConversation,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
-  parsePromptTranscript,
 } from '../src/session/transcript.js'
+import { parsePromptTranscript } from './helpers/transcript-parser.js'
 import { describeUpstreamErrorNotice } from '../src/session/turn-runner.js'
 import { TurnUsageAccounting } from '../src/session/usage-accounting.js'
 
@@ -50,6 +51,12 @@ const dirs: string[] = []
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
+
+async function seedSessionMap(dir: string, entries: Record<string, SessionMapEntry>): Promise<void> {
+  const store = createFileSessionStore(dir)
+  for (const [key, value] of Object.entries(entries)) store.set(key, value)
+  await store.close()
+}
 
 function configOptionsFor(
   modelId: string,
@@ -102,15 +109,15 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       accountId: 'acc_work_1',
       updatedAt: Date.now(),
     }
-    expect(await writeSessionMap(dir, { 'dsh-1::chat': entry })).toBe(true)
+    await seedSessionMap(dir, { 'dsh-1::chat': entry })
     const reloaded = await readSessionMap(dir)
     expect(reloaded['dsh-1::chat']?.routeVersion).toBe(ROUTE_FINGERPRINT_VERSION)
     expect(reloaded['dsh-1::chat']?.routeBase).toBe(entry.routeBase)
     expect(reloaded['dsh-1::chat']?.accountId).toBe('acc_work_1')
 
     // 非法 routeBase 或空白 accountId 必须被拒收（不静默接受脏数据）
-    await writeSessionMap(dir, { 'dsh-bad-rb::chat': { ...entry, routeBase: 'not-a-hash' } })
-    await writeSessionMap(dir, { 'dsh-bad-acc::chat': { ...entry, accountId: '   ' } })
+    await seedSessionMap(dir, { 'dsh-bad-rb::chat': { ...entry, routeBase: 'not-a-hash' } })
+    await seedSessionMap(dir, { 'dsh-bad-acc::chat': { ...entry, accountId: '   ' } })
     const checked = await readSessionMap(dir)
     expect(checked['dsh-bad-rb::chat']).toBeUndefined()
     expect(checked['dsh-bad-acc::chat']).toBeUndefined()
@@ -321,7 +328,6 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     const store = new CatalogStore({
       cacheDir,
-      acpVersion: '1.4.0',
       loadCliModels: async () => [
         { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
         { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['low', 'medium', 'high', 'xhigh'] },
@@ -370,7 +376,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     // 从磁盘重新加载缓存后，分模型 thought_level 同样恢复
     await new Promise((r) => setTimeout(r, 30))
-    const reloaded = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+    const reloaded = new CatalogStore({ cacheDir })
     expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-hydrogen')).reasoning?.defaultEffort?.toString()).toBe('xhigh')
   })
 
@@ -382,7 +388,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(defaultContextWindowFor('claude-sonnet-5-5')).toBe(200_000)
     expect(defaultContextWindowFor('gpt-oss-120b-medium')).toBe(128_000)
 
-    const store = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+    const store = new CatalogStore({ cacheDir })
     store.observeConfigOptions(configOptionsFor('gemini-4-neon', 'high'), { authoritative: true })
 
     // 未跑过真实回合前，resolveModel 仍提供家族保守兜底，避免已有会话切模型被 DSH 压缩检查阻断
@@ -401,7 +407,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     store.noteContextWindow('claude-sonnet-5-5', 1_000_000)
     expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(1_000_000)
     await store.flush()
-    const reloaded = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+    const reloaded = new CatalogStore({ cacheDir })
     expect((await reloaded.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(1_000_000)
   })
 
@@ -448,10 +454,10 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       routeVersion: ROUTE_FINGERPRINT_VERSION,
       updatedAt: Date.now(),
     }
-    expect(await writeSessionMap(dir, { 'dsh-keep::chat': entry })).toBe(true)
+    await seedSessionMap(dir, { 'dsh-keep::chat': entry })
 
     const sessionStore = createFileSessionStore(dir)
-    const catalog = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    const catalog = new CatalogStore({ cacheDir: dir })
     const adapter = new AntigravityAcpAdapter({
       cwd: '/work',
       catalog,
@@ -554,7 +560,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     }
     const dirPreDelete = mkdtempSync(join(tmpdir(), 'agy-predelete-'))
     dirs.push(dirPreDelete)
-    await writeSessionMap(dirPreDelete, { 'stale::chat': entryKeep, 'alive::chat': entryKeep })
+    await seedSessionMap(dirPreDelete, { 'stale::chat': entryKeep, 'alive::chat': entryKeep })
     const freshStore = createFileSessionStore(dirPreDelete)
     // 在首次 get() / #ensureLoaded() 之前就 delete('stale::chat')
     freshStore.delete('stale::chat')
@@ -571,7 +577,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       closed: false,
       initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
     } as never
-    const catalog = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    const catalog = new CatalogStore({ cacheDir: dir })
     const idleAdapter = new AntigravityAcpAdapter({
       cwd: '/work',
       catalog,
@@ -680,16 +686,16 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(Object.keys(pruned)).toEqual(['newest', 'mid'])
 
     // CatalogStore: 预写磁盘缓存含模型 A 窗口，再新建实例在未显式 load 前写入模型 B 窗口，两者应共存不互相覆盖
-    const cat1 = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    const cat1 = new CatalogStore({ cacheDir: dir })
     cat1.observeConfigOptions(configOptionsFor('gemini-4-neon', 'high'))
     cat1.noteContextWindow('gemini-4-neon', 500_000)
     await cat1.flush()
 
-    const cat2 = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    const cat2 = new CatalogStore({ cacheDir: dir })
     cat2.noteContextWindow('claude-sonnet-5-5', 250_000)
     await cat2.flush()
 
-    const cat3 = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    const cat3 = new CatalogStore({ cacheDir: dir })
     expect((await cat3.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(500_000)
     expect((await cat3.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(250_000)
   })
@@ -794,7 +800,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-inplace-'))
     dirs.push(dir)
     const store = createFileSessionStore(dir)
-    const catalog = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    const catalog = new CatalogStore({ cacheDir: dir })
 
     const EFFORTS_NEON = [
       { value: 'low', name: 'Low' },
@@ -997,7 +1003,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-sysmeta-'))
     dirs.push(dir)
     const store = createFileSessionStore(dir)
-    const catalog = new CatalogStore({ cacheDir: dir, acpVersion: '1.5.21' })
+    const catalog = new CatalogStore({ cacheDir: dir })
 
     const sys1 = createSystemMessage('You are an AI agent powered by DeepSeek Harness.')
     const u1 = createUserMessage({ content: [{ type: 'text', text: 'hello world' }], source: { kind: 'user' } })
@@ -1166,7 +1172,6 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     let cliCalls = 0
     const reloaded = new CatalogStore({
       cacheDir: dir,
-      acpVersion: '1.5.21',
       loadCliModels: async () => {
         cliCalls += 1
         return []

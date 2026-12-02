@@ -11,7 +11,7 @@
  * 用真实历史快照做纯计算验证（问题 2、3），再用真机跑一轮（问题 1）。
  */
 import { describe, expect, it } from 'vitest'
-import { readFileSync, readdirSync, existsSync } from 'node:fs'
+import { readdirSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { execFileSync } from 'node:child_process'

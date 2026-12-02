@@ -4,6 +4,25 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.3 · 2026-12-03（MCP 工具预算二分水位与溢出口路由、JSON Schema 兼容性清洗、验证拒绝加固与彻底瘦身）
+
+- **修复（[#8](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/8)）：彻底解决 `agy 1.5+` 全局共享 MCP 工具预算静默淘汰核心工具问题**（[src/session/tool-args.ts](../src/session/tool-args.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 基于真机探针建立 `agyTokens = ceil(utf8Bytes / 3)` + 单工具 340 B 注入开销的精确预算模型（40 KB 安全目标 / 46 KB 硬上限），并将 A 层描述压缩升级为**二分水位削峰（Water-Filling）**：普通属性 `1×L`、顶层工具描述 `2.5×L`、裸 `object` / 联合变体契约属性 **`11×L`**；先剥离末尾 `Examples:` 块再按完整码点/句末边界裁剪，低于 `MIN_TEXT_BYTES = 24 B` 的碎片直接丢弃。
+  - 保留 B 层合成路由工具 `dsh_call_tool`：极端多工具（160+）场景下将核心工具保为一等直出、长尾工具透明路由并在 MCP 桥侧解包，权限识别与 `<dsh-tool-signatures>` 提示同步标注 `[via dsh_call_tool]`。
+  - 为所有暴露给 `agy` 的 MCP 工具注入 `_meta: { "antigravity/alwaysLoad": true }`，防止单工具因体积超阈值被划入 `Lazy`。
+- **新增：MCP 工具 JSON Schema 兼容性清洗**（[src/session/tool-schema.ts](../src/session/tool-schema.ts)）：
+  - 剥离 `$schema` / `title` / `examples` 等装饰关键字（不误删同名参数如 `properties.title`）；
+  - Go RE2 正则清洗（`sanitizeRe2Pattern`）：将 JS Unicode 转义（`\uXXXX` / `\u{...}` / UTF-16 代理对）转写为 `\x{XXXX}`、命名组 `(?<name>...)` 转写为 `(?P<name>...)`，RE2 不支持的 lookaround / 反向引用 / `\A` / `\z` 自动移除并降级写入 `description`；
+  - 为缺少 `items` 的 `array` 自动补齐兼容 `items`，折叠 `prefixItems`/元组 `items`；轻量展开本地 `#/$defs` / `#/definitions`（带循环保护）、`allOf`、`const`→`enum`、可空 `anyOf` 与复杂 `oneOf`/`anyOf` 变体提示。
+- **加固：Google 账号验证链接提取与账号拒绝分类**（[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+  - `extractVerificationUrl` 先反转义 `\u0026` / `&amp;` 再执行严格白名单校验；
+  - 新增 `classifyAgyAccountRefusal` 统一识别 `verification-required`（含带/不带链接及裸行 `⚠ Verification Required`）、`license-refused`（403 `#3501`）与 `account-disabled`，接入 `fetchAgyUsage` 与 `fetchAgyModels`；`describeUpstreamErrorNotice` 补齐对无工具调用时模型仅吐出裸行 `⚠ Verification Required` 的拦截。
+- **瘦身：清理死代码、空转功能与旧版独立 `agy_acp_server 1.4.0` 兼容包袱**：
+  - 统一到官方 `agy` CLI（`agy acp`），移除 `binaryPath`、`acpVersion`、`authTimeoutMs` 三个冗余/空转配置项及 `AGY_ACP_BIN` / `AGY_ACP_HOME`、独立 `.par/.exe` 解析逻辑（[src/runtime/binary.ts](../src/runtime/binary.ts) 由 255 行精简至 85 行，[src/settings.ts](../src/settings.ts) 配置项由 16 项精简至 13 项，[src/session/catalog-store.ts](../src/session/catalog-store.ts) 移除 `acpVersion` 强校验并兼容现有 `format: 4` 缓存）；
+  - 移除 `AgentLink.authenticate()` / `requestPermission()`、`McpToolBridge.attach()` / `lastHttpError` / `toolNames` / `toolSchemas` / `pendingCallIds`、`AcpRuntimeManagerOptions.fetchImpl`、Client 多余 `remote.llm` 注入、3 组死 i18n 键、残留 HTTP 额度错误码与未消费 RPC 字段；
+  - 清理仅测试使用的生产导出（`compactToolSchemas`、`writeSessionMap`，`parsePromptTranscript` 迁至 `tests/helpers/`），并移除已失效的离线预览脚本与陈旧 `README.upstream.md`。
+- **验证与断言**：[docs/claims.md](claims.md) 更新 #33、#35 并新增 #41；`tsc --noUnusedLocals --noUnusedParameters` 0 告警、离线 `npm run check` 13 文件 / 112 用例全绿；本机 `agy 1.5.22` 真机全量回归 6 文件 / 29 用例（`integration-real-agent`、`real-usage-accounting`、`real-session-core`、`auth-and-accounts`、`remote-and-plugin`、`client-bundle`）及 Killer Schema / 双 MCP 55+35 / 160 工具溢出路由实测全通。
+
 ## 1.3.2 · 2026-12-02（全面加固账号重登隔离、客户端异步挂载、注册报错暴露与额度防串台）
 
 - **修复：`relogin`（重新登录）取消或失败导致原正常隔离账号“变砖”，并补全隔离自证**（[src/accounts/manager.ts](../src/accounts/manager.ts)）：`startLogin` 在 `relogin` 模式下改用独立 `.staging-login-*` 暂存目录，不再直接向线上账号目录写入 `.dsh-isolation-unverified`；严格校验暂存目录确有新凭据落盘后，通过带备份回滚的 `replaceAccountDir` 原子替换目标目录（RT 导入同步复用）。

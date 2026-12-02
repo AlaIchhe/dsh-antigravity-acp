@@ -12,7 +12,7 @@
 
 - **按账号共享常驻 ACP 进程**：[`src/runtime/acp-runtime.ts`](src/runtime/acp-runtime.ts) 按 `(accountId, revision)` 维护单一共享 `AgentLink`；切换账号或重新登录后自动回收旧进程。
 - **多作用域并发 MCP 桥**：[`src/bridge/mcp-bridge.ts`](src/bridge/mcp-bridge.ts) 为每个对话作用域独立维护 Bearer token、工具目录、HTTP 会话、`pending` 队列与 `onParked` 监听器，支持多对话真正并发。
-- **模块化会话核心**：[`src/session/`](src/session/) 将原巨型适配器拆分为 `catalog-store`、`model-router`、`session-coordinator`、`session-reuse`、`session-store`、`transcript`、`turn-runner`、`usage-accounting`、`permission`、`tool-args` 与薄外观 `adapter`。
+- **模块化会话核心**：[`src/session/`](src/session/) 将原巨型适配器拆分为 `catalog-store`、`model-router`、`session-coordinator`、`session-reuse`、`session-store`、`transcript`、`turn-runner`、`usage-accounting`、`permission`、`tool-args`、`tool-schema` 与薄外观 `adapter`。
 - **账号与官方登录域**：[`src/accounts/`](src/accounts/)（`isolation.ts`、`agy-auth-driver.ts`、`manager.ts`）通过官方 `agy acp --login`、`--gemini-dir`、`--app-data-dir antigravity-cli` 与 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 管理隔离账号；常规登录与状态探测均不打开凭据文件、不调系统钥匙串；RT 导入仅写入不含 `client_secret` 的最小过期种子文件并立即交由官方 `agy` 自身刷新校验。
 - **共享 RPC 契约 + TSX 客户端**：[`src/shared/rpc-contract.ts`](src/shared/rpc-contract.ts) 唯一定义 `remote.antigravity` 的 9 个方法与严格 codec；[`src/client/`](src/client/) 为纯 TypeScript + JSX（经 `scripts/build-client.mjs` 用 rolldown 打包至 `dist/client.js`，禁止导入 `node:*`）。
 
@@ -32,5 +32,5 @@
 
 - 配置唯一来源：[`src/settings.ts`](src/settings.ts)；原子落盘统一走 [`src/storage/atomic-json.ts`](src/storage/atomic-json.ts)。
 - `AntigravityRemoteService` 继承 `TypertRemoteService`（Cordis Service 经 Proxy 调用），必须使用 TS `private` 而非 ES `#private`。
-- 客户端 `remote.settings` / `remote.llm` 须逐个声明在 `inject` 中；`remote.antigravity` 绝不写进 `inject`。
+- 客户端 `remote.settings` 须显式声明在 `inject` 中；`remote.antigravity` 绝不写进 `inject`。
 - 验证入口：`npm run check`（顺序执行 `typecheck` → `build` → `test`）；发版前跑 `AGY_REAL_ACP=1 npx vitest run tests/integration-real-agent.test.ts tests/real-usage-accounting.test.ts`。

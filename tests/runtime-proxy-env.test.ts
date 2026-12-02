@@ -22,14 +22,8 @@ import {
 import { buildSubprocessEnv, isolatedHomeEnv } from '../src/runtime/process-env.js'
 import {
   AGY_BINARY_ERROR,
-  assertValidVersion,
-  defaultAgentArgs,
   ensureAgentBinary,
-  isAgyCliExecutable,
-  pickExecutablePath,
   resolveAgentArgs,
-  resolveInstallRoot,
-  versionCachePaths,
 } from '../src/runtime/binary.js'
 import {
   agyCliCandidates,
@@ -129,36 +123,22 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
   })
 
-  it('locates ACP binary from config, env, versioned cache, and local agy CLI fallback without downloading', async () => {
-    expect(() => assertValidVersion('../evil')).toThrow()
-    expect(pickExecutablePath(['sub/agy_acp_server.par', 'agy_acp_server.par'], 'posix')).toBe('agy_acp_server.par')
-    expect(resolveInstallRoot({ LOCALAPPDATA: 'C:\\Local' }, 'win32', 'C:\\Users\\u')).toContain('dsh-antigravity-host')
-
+  it('locates official agy CLI from config.agyCliPath, AGY_CLI_BIN, PATH, and default install dirs without downloading', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-bin-'))
     tempDirs.push(dir)
-    const { extractDir } = versionCachePaths(dir, '1.5.0')
-    mkdirSync(extractDir, { recursive: true })
-    const bin = join(extractDir, 'agy_acp_server.par')
-    writeFileSync(bin, '#!/bin/sh\n')
 
-    const found = await ensureAgentBinary({ cacheDir: dir, version: '1.5.0', platform: 'linux', arch: 'x64', env: {}, home: dir })
-    expect(found).toEqual({ executablePath: bin, source: 'cache', version: '1.5.0' })
-
-    // 缓存缺失且 PATH / 默认目录均无 agy 时明确报错
+    // PATH / 默认目录均无 agy 时明确报错
     await expect(
-      ensureAgentBinary({ cacheDir: dir, version: '9.9.9', platform: 'linux', arch: 'x64', env: {}, home: dir }),
+      ensureAgentBinary({ platform: 'linux', env: {}, home: dir }),
     ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.BINARY_MISSING })
 
-    // 缓存缺失但默认安装目录（~/.local/bin/agy）存在时自动回退到本机 agy CLI
+    // 默认安装目录（~/.local/bin/agy）存在时自动发现
     const localBinDir = join(dir, '.local', 'bin')
     mkdirSync(localBinDir, { recursive: true })
     const localAgy = join(localBinDir, 'agy')
     writeFileSync(localAgy, '#!/bin/sh\n')
     const fromDefaultCli = await ensureAgentBinary({
-      cacheDir: dir,
-      version: '9.9.9',
       platform: 'linux',
-      arch: 'x64',
       env: {},
       home: dir,
     })
@@ -170,55 +150,44 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const pathAgy = join(pathBinDir, 'agy')
     writeFileSync(pathAgy, '#!/bin/sh\n')
     const fromPathCli = await ensureAgentBinary({
-      cacheDir: dir,
-      version: '9.9.9',
       platform: 'linux',
-      arch: 'x64',
       env: { PATH: pathBinDir },
       home: dir,
     })
     expect(fromPathCli).toEqual({ executablePath: pathAgy, source: 'cli' })
 
-    // 显式 cliPath（对应 config.agyCliPath）优先于 PATH
+    // AGY_CLI_BIN 优先于 PATH
+    const envAgy = join(dir, 'env-dir', 'agy')
+    mkdirSync(join(dir, 'env-dir'), { recursive: true })
+    writeFileSync(envAgy, '#!/bin/sh\n')
+    const fromEnvCli = await ensureAgentBinary({
+      platform: 'darwin',
+      env: { AGY_CLI_BIN: envAgy, PATH: pathBinDir },
+      home: dir,
+    })
+    expect(fromEnvCli).toEqual({ executablePath: envAgy, source: 'cli' })
+
+    // 显式 cliPath（对应 config.agyCliPath）优先于 AGY_CLI_BIN / PATH
     const customAgy = join(dir, 'custom-dir', 'agy')
     mkdirSync(join(dir, 'custom-dir'), { recursive: true })
     writeFileSync(customAgy, '#!/bin/sh\n')
     const fromCliPath = await ensureAgentBinary({
-      cacheDir: dir,
       cliPath: customAgy,
-      version: '9.9.9',
       platform: 'linux',
-      arch: 'x64',
-      env: { PATH: pathBinDir },
+      env: { AGY_CLI_BIN: envAgy, PATH: pathBinDir },
       home: dir,
     })
-    expect(fromCliPath).toEqual({ executablePath: customAgy, source: 'cli' })
+    expect(fromCliPath).toEqual({ executablePath: customAgy, source: 'config' })
 
-    // AGY_ACP_BIN 指向 agy 时保留 source=env
-    const fromEnvAgy = await ensureAgentBinary({
-      cacheDir: dir,
-      version: '9.9.9',
-      platform: 'darwin',
-      arch: 'arm64',
-      env: { AGY_ACP_BIN: localAgy },
-      home: dir,
-    })
-    expect(fromEnvAgy).toEqual({ executablePath: localAgy, source: 'env' })
+    // 显式 cliPath 不存在时报错而非静默回退
+    await expect(
+      ensureAgentBinary({ cliPath: join(dir, 'missing-agy'), env: { PATH: pathBinDir }, home: dir }),
+    ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.BINARY_MISSING })
 
-    // 统一 agy CLI 与旧版独立 agy_acp_server 的参数区分
-    expect(isAgyCliExecutable('/Users/alice/.local/bin/agy')).toBe(true)
-    expect(isAgyCliExecutable('C:\\Users\\alice\\AppData\\Local\\agy\\bin\\agy.exe')).toBe(true)
-    expect(isAgyCliExecutable('/usr/local/bin/antigravity')).toBe(true)
-    expect(isAgyCliExecutable('C:\\tools\\antigravity.exe')).toBe(true)
-    expect(isAgyCliExecutable('/opt/agy/agy_acp_server.par')).toBe(false)
-    expect(defaultAgentArgs('linux', '/usr/local/bin/agy')).toEqual(['acp'])
-    expect(defaultAgentArgs('darwin', '/Users/alice/.local/bin/agy')).toEqual(['acp'])
-    expect(defaultAgentArgs('linux', '/opt/agy/agy_acp_server.par')).toEqual(['--uid='])
-    expect(resolveAgentArgs('/root/.local/bin/agy', undefined, 'linux')).toEqual(['acp'])
-    expect(resolveAgentArgs('/root/.local/bin/agy', ['--disable-telemetry'], 'linux')).toEqual(['acp', '--disable-telemetry'])
-    expect(resolveAgentArgs('/root/.local/bin/agy', ['acp', '--disable-telemetry'], 'linux')).toEqual(['acp', '--disable-telemetry'])
-    expect(resolveAgentArgs('/opt/agy/agy_acp_server.par', ['--foo'], 'linux')).toEqual(['--uid=', '--foo'])
-    expect(resolveAgentArgs('/opt/agy/agy_acp_server.par', ['--foo'], 'darwin')).toEqual(['--foo'])
+    // 统一 agy CLI 启动参数自动补 acp 且不重复
+    expect(resolveAgentArgs()).toEqual(['acp'])
+    expect(resolveAgentArgs(['--disable-telemetry'])).toEqual(['acp', '--disable-telemetry'])
+    expect(resolveAgentArgs(['acp', '--disable-telemetry'])).toEqual(['acp', '--disable-telemetry'])
   })
 
   it('parses agy CLI models with per-family tiers, usage, and credits cleanly', () => {

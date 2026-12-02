@@ -80,10 +80,10 @@ describe('isLowIntegrityTarget', () => {
 
 describe('describeLowIntegrity', () => {
   it('给出路径、机制与可执行的修法，且提到两个覆盖入口', () => {
-    const text = describeLowIntegrity('C:\\x\\agy_acp_server.exe')
-    expect(text).toContain('C:\\x\\agy_acp_server.exe')
-    expect(text).toContain('AGY_ACP_HOME')
-    expect(text).toContain('binaryPath')
+    const text = describeLowIntegrity('C:\\x\\agy.exe')
+    expect(text).toContain('C:\\x\\agy.exe')
+    expect(text).toContain('AGY_CLI_BIN')
+    expect(text).toContain('agyCliPath')
     expect(text).toContain('低完整性')
   })
 })

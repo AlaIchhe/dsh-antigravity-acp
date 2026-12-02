@@ -150,10 +150,6 @@ export class SessionCoordinator {
     this.#store = store
   }
 
-  setStore(store: SessionStore | undefined): void {
-    this.#store = store
-  }
-
   getLive(key: string): LiveSession | undefined {
     return this.#live.get(key)
   }

@@ -9,7 +9,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import readline from 'node:readline'
 
 export const REAL_ACP_ENABLED = process.env.AGY_REAL_ACP === '1'
-export const REAL_ACP_BIN = process.env.AGY_ACP_BIN ?? '/root/.local/bin/agy'
+export const REAL_ACP_BIN = process.env.AGY_CLI_BIN ?? '/root/.local/bin/agy'
 export const REAL_ACP_CWD = process.env.AGY_REAL_ACP_CWD ?? '/tmp'
 
 export interface RpcFailure extends Error { rpc?: { code?: number; message?: string } }

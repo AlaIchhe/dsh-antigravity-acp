@@ -48,7 +48,6 @@ export function normalizeAccounts(baseDir: string, raw: unknown): AccountRecord[
       ? value.email.trim().slice(0, 254)
       : undefined
     const createdAt = typeof value.createdAt === 'number' && Number.isFinite(value.createdAt) ? value.createdAt : Date.now()
-    const lastUsedAt = typeof value.lastUsedAt === 'number' && Number.isFinite(value.lastUsedAt) ? value.lastUsedAt : undefined
     seen.add(id)
     accounts.push({
       id,
@@ -56,7 +55,6 @@ export function normalizeAccounts(baseDir: string, raw: unknown): AccountRecord[
       ...(email ? { email } : {}),
       dir,
       createdAt,
-      ...(lastUsedAt === undefined ? {} : { lastUsedAt }),
     })
   }
   return accounts

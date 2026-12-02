@@ -12,10 +12,7 @@
  */
 import { lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { isAgyCliExecutable } from '../runtime/binary.js'
 import { writeAtomicJson } from '../storage/atomic-json.js'
-
-export { isAgyCliExecutable }
 
 export const APP_DATA_DIR_NAME = 'antigravity-cli'
 export const CLI_TOKEN_FILENAME = 'antigravity-oauth-token'
@@ -68,9 +65,9 @@ export function ensureAccountSubdirs(accountDir: string): void {
   mkdirSync(appDataDirOf(accountDir), { recursive: true, mode: 0o700 })
 }
 
-/** 为官方 `agy acp` 构造隔离目录参数；系统账号或旧版独立 `agy_acp_server` 返回空数组。 */
-export function isolationArgsForAccount(executablePath: string, accountDir?: string): string[] {
-  if (!accountDir || !isAgyCliExecutable(executablePath)) return []
+/** 为官方 `agy acp` 构造隔离目录参数；系统账号返回空数组。 */
+export function isolationArgsForAccount(accountDir?: string): string[] {
+  if (!accountDir) return []
   return ['--gemini-dir', geminiDirOf(accountDir), '--app-data-dir', APP_DATA_DIR_NAME]
 }
 

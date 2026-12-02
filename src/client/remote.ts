@@ -58,9 +58,6 @@ export interface ClientContextLike {
       describe(): Promise<unknown>
       mutate(entryId: string, ops: Array<{ op: 'set'; path: string[]; value: unknown }>, revision: number): Promise<unknown>
     }
-    llm?: {
-      listProviders?(): Promise<unknown>
-    }
   }
 }
 

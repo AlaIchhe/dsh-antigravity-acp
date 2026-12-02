@@ -99,7 +99,7 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
       const argv = [
         cliPath,
         'acp',
-        ...isolationArgsForAccount(cliPath, accountDir),
+        ...isolationArgsForAccount(accountDir),
         '--log-file',
         logFile,
       ]
@@ -165,7 +165,7 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
       cliPath,
       'acp',
       '--login',
-      ...isolationArgsForAccount(cliPath, accountDir),
+      ...isolationArgsForAccount(accountDir),
       '--log-file',
       logFile,
     ]

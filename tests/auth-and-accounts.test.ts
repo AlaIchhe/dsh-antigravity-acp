@@ -77,27 +77,14 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     expect(isIsolationUnverified(dir)).toBe(false)
     expect(hasVerifiedIsolatedSignIn(dir)).toBe(true)
 
-    // 参数构造：仅官方 agy / antigravity CLI 带 --gemini-dir / --app-data-dir
-    expect(isolationArgsForAccount('/usr/local/bin/agy', dir)).toEqual([
+    // 参数构造：隔离账号带 --gemini-dir / --app-data-dir，系统账号为空
+    expect(isolationArgsForAccount(dir)).toEqual([
       '--gemini-dir',
       join(dir, '.gemini'),
       '--app-data-dir',
       'antigravity-cli',
     ])
-    expect(isolationArgsForAccount('/usr/local/bin/antigravity', dir)).toEqual([
-      '--gemini-dir',
-      join(dir, '.gemini'),
-      '--app-data-dir',
-      'antigravity-cli',
-    ])
-    expect(isolationArgsForAccount('C:\\Tools\\antigravity.exe', dir)).toEqual([
-      '--gemini-dir',
-      join(dir, '.gemini'),
-      '--app-data-dir',
-      'antigravity-cli',
-    ])
-    expect(isolationArgsForAccount('/usr/local/bin/agy', undefined)).toEqual([])
-    expect(isolationArgsForAccount('/opt/agy_acp_server', dir)).toEqual([])
+    expect(isolationArgsForAccount(undefined)).toEqual([])
 
     // 日志邮箱提取（取最后一次合法匹配，忽略非邮箱）
     const log = [
