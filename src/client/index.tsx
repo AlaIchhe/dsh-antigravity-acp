@@ -24,8 +24,16 @@ import { AntigravitySettingsCard } from './settings/SettingsCard.js'
 interface ClientCordisContext extends ClientContextLike {
   slots: SlotsServiceLike
   modelDirectories?: { directoryFor(sessionId: string): { store: ModelDirectoryStoreLike } }
-  effect(fn: () => (() => void) | void, label?: string): void
+  effect(fn: () => (() => void | Promise<void>) | void, label?: string): void
   inject(deps: string[], fn: (scope: ClientCordisContext) => void): void
+}
+
+const CLIENT_MOUNT_RETRY_MS = 100
+const CLIENT_MOUNT_RETRY_LIMIT = 50
+
+function isAlreadyRegisteredError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /already registered/i.test(message)
 }
 
 const clientPlugin = {
@@ -38,12 +46,42 @@ const clientPlugin = {
 
     ctx.effect(() => registerClientLocales(getLocale()), 'antigravity-acp: locales')
 
-    try {
-      const unmount = mountAntigravityRemote(ctx)
-      ctx.effect(() => unmount, 'antigravity-acp: mount remote')
-    } catch (error) {
-      console.error(`[${PACKAGE_NAME}] remote 客户端挂载失败:`, error)
-    }
+    ctx.effect(() => {
+      let disposed = false
+      let unmount: (() => void | Promise<void>) | undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let attempts = 0
+
+      const tryMount = async (): Promise<void> => {
+        if (disposed || unmount !== undefined) return
+        try {
+          const release = await mountAntigravityRemote(ctx)
+          if (disposed) {
+            await release()
+            return
+          }
+          unmount = release
+        } catch (error) {
+          if (disposed) return
+          if (isAlreadyRegisteredError(error) && attempts < CLIENT_MOUNT_RETRY_LIMIT) {
+            attempts += 1
+            timer = setTimeout(() => { void tryMount() }, CLIENT_MOUNT_RETRY_MS)
+            return
+          }
+          console.error(`[${PACKAGE_NAME}] remote 客户端挂载失败:`, error)
+        }
+      }
+
+      void tryMount()
+
+      return () => {
+        disposed = true
+        if (timer !== undefined) clearTimeout(timer)
+        const release = unmount
+        unmount = undefined
+        return release?.()
+      }
+    }, 'antigravity-acp: mount remote')
 
     const api = createAntigravityClientApi(ctx)
 

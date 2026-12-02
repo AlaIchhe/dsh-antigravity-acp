@@ -269,6 +269,9 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
         cleanup()
       }
     })()
+    // 防止调用方在 await result 之前（例如等待打开浏览器期间）进程异常退出触发 Node unhandledRejection；
+    // 仅标记已观测，不影响调用方后续 await result 时正常收到原始异常。
+    void result.catch(() => undefined)
 
     return {
       authUrl,

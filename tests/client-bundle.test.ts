@@ -431,4 +431,138 @@ describe('dist/client.js bundled TSX client', () => {
 
     tree.unmount()
   })
+
+  it('handles async $mount failures cleanly, retries client HMR conflict, and clears stale quota when switching to uncached account', async () => {
+    // 1. 客户端 $mount 是异步 Promise：冲突时自动重试，非冲突错误记 console.error 且无 unhandledRejection
+    let loaded: { id: string; factory: (req: (id: string) => unknown) => { name: string; inject: string[]; apply: (ctx: unknown) => void } } | undefined
+    runInNewContext(clientBundleSource, {
+      window: { __ModuleLoader__: { load: (v: unknown) => { loaded = v as typeof loaded } } },
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    })
+    const plugin = loaded!.factory((id) => {
+      if (id === 'react') return React
+      throw new Error(`Unexpected require in client bundle: ${id}`)
+    })
+
+    let unhandled: unknown
+    const onUnhandled = (reason: unknown) => { unhandled = reason }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      let mountAttempts = 0
+      let unmounted = 0
+      const cleanups: Array<() => unknown> = []
+      const ctxConflict = {
+        get: () => undefined,
+        effect: (fn: () => unknown) => {
+          const res = fn()
+          if (typeof res === 'function') cleanups.push(res as () => unknown)
+        },
+        inject: () => {},
+        slots: { inject: () => () => {}, register: () => () => {} },
+        remote: {
+          $mount: async () => {
+            mountAttempts += 1
+            if (mountAttempts === 1) throw new Error('typert: Remote package "dsh-bundle-antigravity-acp" is already registered')
+            return async () => { unmounted += 1 }
+          },
+        },
+      }
+      plugin.apply(ctxConflict)
+      await new Promise((r) => setTimeout(r, 200))
+      expect(mountAttempts).toBe(2)
+      for (const release of cleanups) await release()
+      expect(unmounted).toBe(1)
+      expect(unhandled).toBeUndefined()
+
+      // 非冲突异步失败：必须进入 console.error 且无 unhandledRejection
+      const errLogs: unknown[][] = []
+      const origErr = console.error
+      console.error = (...args: unknown[]) => { errLogs.push(args) }
+      try {
+        const ctxFail = {
+          get: () => undefined,
+          effect: (fn: () => unknown) => { fn() },
+          inject: () => {},
+          slots: { inject: () => () => {}, register: () => () => {} },
+          remote: {
+            $mount: async () => { throw new Error('descriptor schema mismatch') },
+          },
+        }
+        plugin.apply(ctxFail)
+        await new Promise((r) => setTimeout(r, 30))
+        expect(errLogs.some((args) => String(args[0]).includes('remote 客户端挂载失败'))).toBe(true)
+        expect(unhandled).toBeUndefined()
+      } finally {
+        console.error = origErr
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    // 2. 从已缓存额度的账号 A 切到未登录账号 B 时，药丸必须清掉 A 的缓存，不得串显 A 的额度
+    let activeId = 'acc_a'
+    const switchFace = {
+      listAccounts: async () => ({
+        ok: true,
+        value: {
+          accounts: [
+            { id: 'acc_a', alias: 'A', system: false, active: activeId === 'acc_a', ready: true, createdAt: 1 },
+            { id: 'acc_b', alias: 'B', system: false, active: activeId === 'acc_b', ready: false, createdAt: 2 },
+          ],
+          activeAccountId: activeId,
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        },
+      }),
+      activateAccount: async (req: unknown) => {
+        activeId = (req as { id: string }).id
+        return switchFace.listAccounts()
+      },
+      readQuota: async () => activeId === 'acc_a'
+        ? {
+            ok: true,
+            value: {
+              status: 'ok',
+              updatedAt: 'now',
+              plan: 'Plan A',
+              groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 88, disabled: false }] }],
+            },
+          }
+        : {
+            ok: true,
+            value: {
+              status: 'error',
+              updatedAt: 'now',
+              groups: [],
+              error: { code: 'token-missing', message: '未登录' },
+            },
+          },
+    }
+
+    const { slots } = loadClientBundleWithService(undefined, { face: switchFace })
+    const pillSlot = slots.get('antigravity-quota')!
+    const injected = pillSlot.row.inject!('sess-switch') as { api: ReturnType<typeof createAntigravityClientApi> }
+    let pillTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      await injected.api.listAccounts()
+      pillTree = TestRenderer.create(React.createElement(pillSlot.component, injected))
+      await new Promise((r) => setTimeout(r, 60))
+    })
+    expect(JSON.stringify(pillTree.toJSON())).toContain('88%')
+
+    await act(async () => {
+      await injected.api.activateAccount('acc_b')
+      injected.api.notifyAccountChanged()
+      await new Promise((r) => setTimeout(r, 60))
+    })
+    expect(injected.api.getCachedCurrentQuota()).toBeNull()
+    const renderedAfterSwitch = JSON.stringify(pillTree.toJSON())
+    expect(renderedAfterSwitch).not.toContain('88%')
+    expect(renderedAfterSwitch).toContain('读取失败')
+    pillTree.unmount()
+  })
 })

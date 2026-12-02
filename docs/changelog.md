@@ -4,6 +4,17 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.2 · 2026-12-02（全面加固账号重登隔离、客户端异步挂载、注册报错暴露与额度防串台）
+
+- **修复：`relogin`（重新登录）取消或失败导致原正常隔离账号“变砖”，并补全隔离自证**（[src/accounts/manager.ts](../src/accounts/manager.ts)）：`startLogin` 在 `relogin` 模式下改用独立 `.staging-login-*` 暂存目录，不再直接向线上账号目录写入 `.dsh-isolation-unverified`；严格校验暂存目录确有新凭据落盘后，通过带备份回滚的 `replaceAccountDir` 原子替换目标目录（RT 导入同步复用）。
+- **修复：Web Client 侧 `remote.$mount` 异步契约处理**（[src/client/index.tsx](../src/client/index.tsx)、[src/client/remote.ts](../src/client/remote.ts)）：`mountAntigravityRemote` 改为 `async` 并正确 `await ctx.remote.$mount(...)`；在 `ctx.effect` 内对客户端 HMR `already registered` 冲突做有界重试、卸载时兜底释放仍在途的挂载、非冲突失败明确 `console.error`，消除异步拒绝绕过同步 `try/catch` 导致的 `unhandledRejection`。
+- **修复：Host 端 `registerAntigravityRemote` 仅对占用冲突重试**（[src/remote/service.ts](../src/remote/service.ts)）：不再将非 `already registered` 的真实错误（如契约/codec 校验失败）误当成 HMR 重载吞错重试 30 秒，非冲突异常直接 `warn` 并抛出，杜绝插件“假活”。
+- **修复：统一 `isAgyCliExecutable` 判定**（[src/accounts/isolation.ts](../src/accounts/isolation.ts)）：删除重复定义，直接复用 [src/runtime/binary.ts](../src/runtime/binary.ts) 实现，修复可执行文件名为 `antigravity` / `antigravity.exe` 时补了 `acp` 却漏传 `--gemini-dir` / `--app-data-dir` 的分叉。
+- **修复：交互登录 `openBrowser` 等待期 `unhandledRejection` 竞态**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)）：为 `session.result` 提前挂无副作用异常观测标记，防止登录进程在打开浏览器期间提前退出触发 Node `unhandledRejection`。
+- **修复：切换或删除当前账号后额度药丸串显上一个账号旧额度**（[src/client/remote.ts](../src/client/remote.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：切到无缓存新账号时清空 `currentQuotaCache` 与在途请求表，拦截旧账号在途响应回写，药丸订阅收到账号变更时同步清空旧进度条。
+- **修复：热更新 `agyCliPath` 联动刷新模型目录**（[src/index.ts](../src/index.ts)）：`loader/volatile-update` 监听 `agyCliPath`，变更时清空 `CatalogStore` CLI 模型缓存并触发 `llm/models-updated`。
+- **测试**：[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts)、[tests/remote-and-plugin.test.ts](../tests/remote-and-plugin.test.ts)、[tests/client-bundle.test.ts](../tests/client-bundle.test.ts) 补齐全部 7 项回归单测，离线全量测试 12 文件 / 109 用例通过，本机 `AGY_REAL_ACP=1` 实机套件 3 文件 / 15 用例全绿。
+
 ## 1.3.1 · 2026-12-02（修复升级/HMR 重载后 `remote.antigravity` 全部方法失效）
 
 - **修复：HMR 重载后 `remote.antigravity` 端点永久缺失，设置页报 `its strict definition was withdrawn and SRC fallback is forbidden`**（[src/remote/service.ts](../src/remote/service.ts)）：Cordis 热重载的顺序是**先 apply 新实例、后 dispose 旧实例**（`Fiber._reload`），而旧实例仍持有 `dsh-bundle-antigravity-acp#host` 这个 package face，于是新实例的 `typert.register()` 抛「already registered」后被 `catch` 吞掉、彻底放弃注册；紧接着旧实例 dispose 把 10 个 endpoint 全部 `withdraw`，从此 `local.hasSeen(endpoint) === true` 而 `local.get(endpoint) === undefined`，Gateway 拒绝回退反射解析，每次调用必报该错。

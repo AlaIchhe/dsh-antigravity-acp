@@ -279,7 +279,8 @@ export class AccountsManager {
       if (id === SYSTEM_ACCOUNT_ID) throw new Error('系统账号使用本机官方 CLI 登录态，请在终端执行 agy acp --login')
       const record = this.file.accounts.find((row) => row.id === id)
       if (!record || !record.dir) throw new Error('账号不存在或已删除')
-      target = { kind: 'relogin', id: record.id, alias: record.alias, home: record.dir }
+      const staging = join(this.baseDir, `.staging-login-${record.id}-${this.now()}`)
+      target = { kind: 'relogin', id: record.id, alias: record.alias, staging, home: record.dir }
     } else {
       const id = this.randomId()
       if (!isValidAccountId(id)) throw new Error('生成的账号标识不合法')
@@ -289,7 +290,7 @@ export class AccountsManager {
       target = { kind: 'add', id, ...(alias ? { alias } : {}), staging, home: finalDir }
     }
 
-    const workDir = target.staging ?? target.home
+    const workDir = target.staging as string
     this.setAuth({ phase: 'preparing', message: '正在启动官方 agy 登录流程…', accountId: target.id, startedAt: this.now() })
 
     ensureAccountSubdirs(workDir)
@@ -412,9 +413,7 @@ export class AccountsManager {
         }
       }
 
-      await mkdir(this.baseDir, { recursive: true })
-      await rm(target.home, { recursive: true, force: true }).catch(() => undefined)
-      await rename(staging, target.home)
+      await this.replaceAccountDir(staging, target.home)
 
       let autoActivated = false
       if (target.kind === 'add') {
@@ -532,9 +531,10 @@ export class AccountsManager {
         return
       }
 
-      // Fail-closed 隔离自证：仅通过目录元数据检查官方 agy 是否确实在隔离目录落盘，不打开凭据文件。
+      // Fail-closed 隔离自证：仅通过目录元数据检查官方 agy 是否确实在隔离暂存目录落盘，不打开凭据文件。
+      // add 与 relogin 均使用全新空暂存目录，因此始终严格要求存在新写入的隔离凭据文件。
       const afterStore = snapshotIsolatedStoreFiles(workDir)
-      if (afterStore.size === 0 || (beforeStore.size === 0 && !hasUpdatedIsolatedStoreFile(beforeStore, afterStore))) {
+      if (afterStore.size === 0 || !hasUpdatedIsolatedStoreFile(beforeStore, afterStore)) {
         throw new Error('官方 agy 未在隔离账号目录写入登录态，已中止以保护系统账号')
       }
 
@@ -558,18 +558,14 @@ export class AccountsManager {
         this.syncFromDisk()
         if (!this.file.accounts.some((row) => row.id === target.id)) {
           if (this.login === active) this.login = undefined
+          if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
           this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: target.id })
           return
         }
       }
 
-      let finalHome = target.home
-      if (target.kind === 'add') {
-        await rm(target.home, { recursive: true, force: true }).catch(() => undefined)
-        await mkdir(this.baseDir, { recursive: true })
-        await rename(target.staging as string, target.home)
-        finalHome = target.home
-      }
+      const finalHome = target.home
+      await this.replaceAccountDir(target.staging as string, finalHome)
 
       if (active.cancelled || this.login !== active || this.disposed) {
         if (target.kind === 'add') void rm(finalHome, { recursive: true, force: true }).catch(() => undefined)
@@ -700,6 +696,23 @@ export class AccountsManager {
 
   private isSystemReady(): boolean {
     return hasIsolatedStoreFile(this.homeDir) || this.systemProbedReady
+  }
+
+  private async replaceAccountDir(staging: string, targetHome: string): Promise<void> {
+    await mkdir(this.baseDir, { recursive: true })
+    if (!existsSync(targetHome)) {
+      await rename(staging, targetHome)
+      return
+    }
+    const backup = join(this.baseDir, `.staging-backup-${this.now()}-${randomBytes(4).toString('hex')}`)
+    await rename(targetHome, backup)
+    try {
+      await rename(staging, targetHome)
+    } catch (error) {
+      await rename(backup, targetHome).catch(() => undefined)
+      throw error
+    }
+    await rm(backup, { recursive: true, force: true }).catch(() => undefined)
   }
 
   private cleanupStagingDirs(): void {

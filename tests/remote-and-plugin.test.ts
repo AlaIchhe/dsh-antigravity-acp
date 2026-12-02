@@ -80,10 +80,12 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
     for (const fn of listeners.get('loader/volatile-update') ?? []) {
       fn([['hiddenModels']])
+      fn([['agyCliPath']])
       fn([['proxyUrl']])
       fn([['idleRecycleMs']])
     }
     expect(emit).toHaveBeenCalledWith('llm/models-updated', 'antigravity-acp')
+    expect(emit.mock.calls.filter((call) => call[0] === 'llm/models-updated').length).toBeGreaterThanOrEqual(2)
 
     for (const release of cleanups.reverse()) await release()
     expect(REMOTE_SERVICE_NAME).toBe('antigravity')
@@ -133,6 +135,33 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
     for (const release of cleanups.reverse()) await release()
     expect(activeDisposers).toBe(0)
+  })
+
+  it('fails loud immediately when remote registration throws a non-conflict error instead of retrying as HMR', () => {
+    let attempts = 0
+    const warn = vi.fn()
+    const info = vi.fn()
+    const ctx = {
+      subprocess: { spawn: vi.fn() },
+      logger: { info, warn },
+      get: (name: string) => name === 'typert'
+        ? {
+            register: () => {
+              attempts += 1
+              throw new Error('typert: invocation "antigravity/broken" strict codec has no create() factory')
+            },
+          }
+        : undefined,
+      inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
+      effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
+        cb()
+      },
+    } as unknown as Context
+
+    expect(() => registerAntigravityRemote(ctx)).toThrow(/strict codec has no create\(\) factory/)
+    expect(attempts).toBe(1)
+    expect(info).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledTimes(1)
   })
 
   it('preserves persisted sessions.json mapping on session/disposed and plugin teardown (restart resume)', async () => {

@@ -77,8 +77,20 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     expect(isIsolationUnverified(dir)).toBe(false)
     expect(hasVerifiedIsolatedSignIn(dir)).toBe(true)
 
-    // 参数构造：仅官方 agy CLI 带 --gemini-dir / --app-data-dir
+    // 参数构造：仅官方 agy / antigravity CLI 带 --gemini-dir / --app-data-dir
     expect(isolationArgsForAccount('/usr/local/bin/agy', dir)).toEqual([
+      '--gemini-dir',
+      join(dir, '.gemini'),
+      '--app-data-dir',
+      'antigravity-cli',
+    ])
+    expect(isolationArgsForAccount('/usr/local/bin/antigravity', dir)).toEqual([
+      '--gemini-dir',
+      join(dir, '.gemini'),
+      '--app-data-dir',
+      'antigravity-cli',
+    ])
+    expect(isolationArgsForAccount('C:\\Tools\\antigravity.exe', dir)).toEqual([
       '--gemini-dir',
       join(dir, '.gemini'),
       '--app-data-dir',
@@ -238,6 +250,119 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
       mgr.importRefreshToken({ mode: 'relogin', id: 'acc_rt_1', refreshToken: '1//0g-bad-rt-token' }),
     ).rejects.toThrow(/无效|过期/)
     expect(mgr.snapshot().accounts.find((a) => a.id === 'acc_rt_1')?.ready).toBe(true)
+
+    await mgr.dispose()
+  })
+
+  it('AccountsManager relogin uses staging dir so cancel/leak/failure never bricks existing account, and avoids unhandledRejection during openBrowser', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-relogin-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-relogin-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    const accId = 'acc_relogin_1'
+    const accDir = join(baseDir, accId)
+    ensureAccountSubdirs(accDir)
+    writeFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), '{"token":{"refresh_token":"original-valid-rt"}}')
+    writeFileSync(join(baseDir, 'accounts.json'), JSON.stringify({
+      version: 1,
+      activeAccountId: accId,
+      accounts: [{ id: accId, alias: '主力号', email: 'orig@example.com', dir: accDir, createdAt: Date.now() }],
+    }))
+
+    let mode: 'cancel' | 'leak' | 'success' | 'early-crash' = 'cancel'
+    let resolveLogin!: (v: { email?: string }) => void
+    let rejectLogin!: (e: Error) => void
+
+    const driver: AgyAuthDriver = {
+      async startInteractiveLogin({ accountDir }) {
+        // 必须运行在独立 staging 目录，绝不可直接碰线上 accDir
+        expect(accountDir).not.toBe(accDir)
+        if (mode === 'early-crash') {
+          const result = (async () => {
+            await new Promise((r) => setTimeout(r, 10))
+            throw new Error('官方 agy 登录失败（退出码 1）')
+          })()
+          void result.catch(() => undefined)
+          return {
+            authUrl: 'https://accounts.google.com/o/oauth2/auth?x=crash',
+            submitCode() {},
+            cancel() {},
+            result,
+          }
+        }
+        const result = new Promise<{ email?: string }>((resolve, reject) => {
+          resolveLogin = resolve
+          rejectLogin = reject
+        })
+        void result.catch(() => undefined)
+        return {
+          authUrl: 'https://accounts.google.com/o/oauth2/auth?x=relogin',
+          submitCode() {
+            if (mode === 'success') {
+              ensureAccountSubdirs(accountDir)
+              writeFileSync(join(accountDir, ...CLI_TOKEN_SUBPATH), '{"token":{"refresh_token":"new-valid-rt"}}')
+            }
+            resolveLogin({ email: 'new@example.com' })
+          },
+          cancel() {
+            rejectLogin(new Error('登录已取消'))
+          },
+          result,
+        }
+      },
+      async probeAccountStatus() {
+        return { signedIn: true, email: 'new@example.com' }
+      },
+    }
+
+    const mgr = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      authDriver: driver,
+      openBrowser: async () => { await new Promise((r) => setTimeout(r, 40)); return false },
+    })
+
+    // 1. 取消 relogin：原账号目录必须保持 ready=true 且凭据原封不动
+    await mgr.startLogin({ mode: 'relogin', id: accId })
+    await mgr.cancelLogin()
+    expect(hasVerifiedIsolatedSignIn(accDir)).toBe(true)
+    expect(mgr.snapshot().accounts.find((a) => a.id === accId)?.ready).toBe(true)
+    expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('original-valid-rt')
+
+    // 2. relogin 时 agy 未在 staging 写入凭据（模拟泄露回系统钥匙串）：必须被隔离自证拦截且保留原账号
+    mode = 'leak'
+    await mgr.startLogin({ mode: 'relogin', id: accId })
+    mgr.submitCallback('4/0A-leak-relogin')
+    await new Promise((r) => setTimeout(r, 30))
+    expect(mgr.snapshot().auth.phase).toBe('failed')
+    expect(mgr.snapshot().auth.message).toContain('隔离')
+    expect(hasVerifiedIsolatedSignIn(accDir)).toBe(true)
+    expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('original-valid-rt')
+
+    // 3. openBrowser 等待期间登录进程提前崩溃：零 unhandledRejection，状态正确转 failed，原账号完好
+    mode = 'early-crash'
+    let unhandled: unknown
+    const onUnhandled = (reason: unknown) => { unhandled = reason }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      await mgr.startLogin({ mode: 'relogin', id: accId })
+      await new Promise((r) => setTimeout(r, 40))
+      expect(unhandled).toBeUndefined()
+      expect(mgr.snapshot().auth.phase).toBe('failed')
+      expect(hasVerifiedIsolatedSignIn(accDir)).toBe(true)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+
+    // 4. 正常 relogin 成功：原子替换新凭据并更新邮箱
+    mode = 'success'
+    await mgr.startLogin({ mode: 'relogin', id: accId })
+    mgr.submitCallback('4/0A-ok-relogin')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(mgr.snapshot().auth.phase).toBe('done')
+    expect(mgr.snapshot().accounts.find((a) => a.id === accId)?.email).toBe('new@example.com')
+    expect(hasVerifiedIsolatedSignIn(accDir)).toBe(true)
+    expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('new-valid-rt')
 
     await mgr.dispose()
   })

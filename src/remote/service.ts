@@ -54,13 +54,17 @@ function isRegistrar(value: unknown): value is HostTypertRegistrar {
 /**
  * 注册 `remote.antigravity` Host 贡献。
  *
- * HMR 重载时宿主会**先 apply 新实例、后 dispose 旧实例**（见 cordis `Fiber._reload`）。
- * 若在此期间发现 package face 已被旧实例占用，绝不能吞掉错误直接放弃——否则旧实例随后
- * 撤销注册，endpoint 就永久缺失（Gateway 报 `its strict definition was withdrawn and
- * SRC fallback is forbidden`）。这里改为有界重试，等旧实例释放后立刻补注册。
+ * 若重载过程中短暂撞上上一实例尚未释放的 package face / endpoint 占用冲突
+ * （`already registered`），做有界重试等待释放后补注册；对于其他真实错误
+ * （例如契约校验失败、fiber 失活等），直接抛出避免插件处于“假活”状态。
  */
 const REGISTER_RETRY_MS = 100
 const REGISTER_RETRY_LIMIT = 300
+
+function isAlreadyRegisteredError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /already registered/i.test(message)
+}
 
 export function registerAntigravityRemote(ctx: Context): void {
   ctx.inject(['typert'], (scope) => {
@@ -88,6 +92,10 @@ export function registerAntigravityRemote(ctx: Context): void {
           })
           ctx.logger?.info?.(`antigravity-acp: 已注册 remote.${REMOTE_SERVICE_NAME}（${ANTIGRAVITY_REMOTE_INVOCATIONS.length} 个方法）`)
         } catch (error) {
+          if (!isAlreadyRegisteredError(error)) {
+            ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败', error)
+            throw error
+          }
           attempts += 1
           if (attempts === 1) {
             ctx.logger?.info?.('antigravity-acp: remote.antigravity 暂被上一实例占用（HMR 重载中），等待其释放后补注册')

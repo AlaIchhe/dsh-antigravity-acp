@@ -11,8 +11,11 @@
  *   的过期种子文件，后续换发与校验全部交由官方 `agy` 自身完成。
  */
 import { lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
+import { isAgyCliExecutable } from '../runtime/binary.js'
 import { writeAtomicJson } from '../storage/atomic-json.js'
+
+export { isAgyCliExecutable }
 
 export const APP_DATA_DIR_NAME = 'antigravity-cli'
 export const CLI_TOKEN_FILENAME = 'antigravity-oauth-token'
@@ -63,12 +66,6 @@ export function isolationUnverifiedFileOf(accountDir: string): string {
 
 export function ensureAccountSubdirs(accountDir: string): void {
   mkdirSync(appDataDirOf(accountDir), { recursive: true, mode: 0o700 })
-}
-
-/** 是否为官方 `agy` CLI（支持 `--gemini-dir` 与 `--app-data-dir`）。 */
-export function isAgyCliExecutable(executablePath: string): boolean {
-  const base = basename(executablePath).toLowerCase()
-  return base === 'agy' || base === 'agy.exe'
 }
 
 /** 为官方 `agy acp` 构造隔离目录参数；系统账号或旧版独立 `agy_acp_server` 返回空数组。 */

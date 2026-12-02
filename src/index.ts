@@ -196,9 +196,13 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     })
   })
 
-  // 响应隐藏模型、代理地址与空闲回收时长等即时设置变更。
+  // 响应隐藏模型、CLI 路径、代理地址与空闲回收时长等即时设置变更。
   ctx.on('loader/volatile-update', (paths) => {
     if (paths.some((path) => path[0] === 'hiddenModels')) {
+      notifyCatalogChanged()
+    }
+    if (paths.some((path) => path[0] === 'agyCliPath')) {
+      catalog.clearCliModels()
       notifyCatalogChanged()
     }
     if (paths.some((path) => path[0] === 'proxyUrl')) {

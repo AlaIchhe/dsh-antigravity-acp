@@ -52,7 +52,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
 export interface ClientContextLike {
   get?(name: string): unknown
   remote?: {
-    $mount?(spec: { package: string; descriptors: unknown[] }): () => void
+    $mount?(spec: { package: string; descriptors: unknown[] }): Promise<() => void | Promise<void>> | (() => void | Promise<void>)
     $on?(event: string, listener: (ns?: string) => void): () => void
     settings?: {
       describe(): Promise<unknown>
@@ -121,13 +121,14 @@ async function waitForRemoteFace(ctx: ClientContextLike): Promise<RawRemoteFace>
   }
 }
 
-/** 挂载 `remote.antigravity` 客户端描述符（每包仅执行一次）。 */
-export function mountAntigravityRemote(ctx: ClientContextLike): () => void {
+/** 挂载 `remote.antigravity` 客户端描述符（兼容 DSH 异步 `$mount` 与同步测试桩）。 */
+export async function mountAntigravityRemote(ctx: ClientContextLike): Promise<() => void | Promise<void>> {
   if (typeof ctx.remote?.$mount !== 'function') return () => undefined
-  return ctx.remote.$mount({
+  const unmount = await ctx.remote.$mount({
     package: PACKAGE_NAME,
     descriptors: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
   })
+  return typeof unmount === 'function' ? unmount : () => undefined
 }
 
 export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityClientApi {
@@ -156,10 +157,14 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   const observeAccounts = (result: AccountsResult): AccountsResult => {
     const prevActive = activeAccountIdCache
     activeAccountIdCache = result.activeAccountId
-    if (result.activeAccountId !== prevActive) {
+    if (prevActive !== null && result.activeAccountId !== prevActive) {
+      inflightCurrent.clear()
       const cachedForNext = accountQuotaCache.get(result.activeAccountId)
       if (cachedForNext && cachedForNext.status === 'ok') {
         emitCurrentQuota(cachedForNext)
+      } else {
+        // 切到尚无额度缓存的新账号时立刻清空旧账号的药丸缓存，避免串显上一账号额度。
+        currentQuotaCache = null
       }
     }
     return result
@@ -184,9 +189,9 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const activeAtStart = activeAccountIdCache
       const task = (async () => {
         const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.(req))
-        if (snapshot.status === 'ok') {
+        if (snapshot.status === 'ok' && (activeAtStart === null || activeAtStart === activeAccountIdCache)) {
           emitCurrentQuota(snapshot)
-          if (activeAtStart && activeAtStart === activeAccountIdCache) {
+          if (activeAtStart) {
             emitAccountQuota(activeAtStart, snapshot)
           }
         }
@@ -245,6 +250,8 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       if (options?.invalidate) {
         currentQuotaCache = null
         accountQuotaCache.clear()
+        inflightCurrent.clear()
+        inflightAccount.clear()
       }
       for (const listener of accountListeners) listener()
     },

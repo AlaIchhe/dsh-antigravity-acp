@@ -236,8 +236,8 @@ export function AgYQuotaPill({
     void load(false)
     const offQuota = api.subscribeCurrentQuota((next) => { if (alive) setData(next) })
     const offAccount = api.subscribeAccountChanged(() => {
-      const nextCached = api.getCachedCurrentQuota()
-      if (alive && nextCached) setData(nextCached)
+      // 无论新账号有无缓存都要先同步（无缓存时置 null），防止切到未登录账号时药丸继续串显旧账号额度。
+      if (alive) setData(api.getCachedCurrentQuota())
       void load(false)
     })
     const timer = setInterval(() => { void load(false) }, POLL_INTERVAL_MS)
