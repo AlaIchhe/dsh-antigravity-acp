@@ -51,6 +51,17 @@ function isRegistrar(value: unknown): value is HostTypertRegistrar {
   return typeof value === 'object' && value !== null && typeof (value as { register?: unknown }).register === 'function'
 }
 
+/**
+ * 注册 `remote.antigravity` Host 贡献。
+ *
+ * HMR 重载时宿主会**先 apply 新实例、后 dispose 旧实例**（见 cordis `Fiber._reload`）。
+ * 若在此期间发现 package face 已被旧实例占用，绝不能吞掉错误直接放弃——否则旧实例随后
+ * 撤销注册，endpoint 就永久缺失（Gateway 报 `its strict definition was withdrawn and
+ * SRC fallback is forbidden`）。这里改为有界重试，等旧实例释放后立刻补注册。
+ */
+const REGISTER_RETRY_MS = 100
+const REGISTER_RETRY_LIMIT = 300
+
 export function registerAntigravityRemote(ctx: Context): void {
   ctx.inject(['typert'], (scope) => {
     scope.effect(() => {
@@ -59,19 +70,45 @@ export function registerAntigravityRemote(ctx: Context): void {
         ctx.logger?.warn?.('antigravity-acp: typert 服务不可用，remote.antigravity 未注册')
         return () => undefined
       }
-      try {
-        const dispose = candidate.register({
-          package: PACKAGE_NAME,
-          face: 'host',
-          schemas: [],
-          model: { services: [], events: [], objects: [] },
-          invocations: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
-        })
-        ctx.logger?.info?.(`antigravity-acp: 已注册 remote.${REMOTE_SERVICE_NAME}（${ANTIGRAVITY_REMOTE_INVOCATIONS.length} 个方法）`)
-        return dispose
-      } catch (error) {
-        ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败', error)
-        return () => undefined
+      const registrar = candidate
+      let disposed = false
+      let registered: (() => void | Promise<void>) | undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let attempts = 0
+
+      const tryRegister = (): void => {
+        if (disposed || registered !== undefined) return
+        try {
+          registered = registrar.register({
+            package: PACKAGE_NAME,
+            face: 'host',
+            schemas: [],
+            model: { services: [], events: [], objects: [] },
+            invocations: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
+          })
+          ctx.logger?.info?.(`antigravity-acp: 已注册 remote.${REMOTE_SERVICE_NAME}（${ANTIGRAVITY_REMOTE_INVOCATIONS.length} 个方法）`)
+        } catch (error) {
+          attempts += 1
+          if (attempts === 1) {
+            ctx.logger?.info?.('antigravity-acp: remote.antigravity 暂被上一实例占用（HMR 重载中），等待其释放后补注册')
+          }
+          if (attempts >= REGISTER_RETRY_LIMIT) {
+            ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败（重试次数已耗尽）', error)
+            return
+          }
+          timer = setTimeout(tryRegister, REGISTER_RETRY_MS)
+          timer.unref?.()
+        }
+      }
+
+      tryRegister()
+
+      return () => {
+        disposed = true
+        if (timer !== undefined) clearTimeout(timer)
+        const dispose = registered
+        registered = undefined
+        return dispose?.()
       }
     }, 'antigravity-acp: remote registration')
   })

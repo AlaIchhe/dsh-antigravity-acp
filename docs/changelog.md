@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.1 · 2026-12-02（修复升级/HMR 重载后 `remote.antigravity` 全部方法失效）
+
+- **修复：HMR 重载后 `remote.antigravity` 端点永久缺失，设置页报 `its strict definition was withdrawn and SRC fallback is forbidden`**（[src/remote/service.ts](../src/remote/service.ts)）：Cordis 热重载的顺序是**先 apply 新实例、后 dispose 旧实例**（`Fiber._reload`），而旧实例仍持有 `dsh-bundle-antigravity-acp#host` 这个 package face，于是新实例的 `typert.register()` 抛「already registered」后被 `catch` 吞掉、彻底放弃注册；紧接着旧实例 dispose 把 10 个 endpoint 全部 `withdraw`，从此 `local.hasSeen(endpoint) === true` 而 `local.get(endpoint) === undefined`，Gateway 拒绝回退反射解析，每次调用必报该错。
+  - 现改为**占用时有界重试**（每 100ms，最多 300 次 / 30s）：等待上一实例释放后立即补注册；effect 释放时清理定时器并撤销自己那次注册。首次占用只记 `info`（属于预期重载过程），重试耗尽才 `warn`。
+- **测试**：[tests/remote-and-plugin.test.ts](../tests/remote-and-plugin.test.ts) 新增用例「retries remote registration while the previous HMR instance still owns it, then re-registers after release」，模拟连续两次占用后成功补注册，并断言释放后自身注册被撤销、无残留。
+
 ## 1.3.0 · 2026-12-01（合规重构：移除自管 OAuth 与直连 Google HTTP 额度，登录与额度全部交由官方 agy）
 
 > 响应 [Issue #7](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/7)（11/30 新版 Antigravity ToS §6），包含 `1.3.0-rc.1` 全部改动与系统消息纯文本序列化优化。核心对话链路（未修改官方 `agy` 运行时、ACP 包装）本就合规，本次只重构有风险的外围：凭据与额度。

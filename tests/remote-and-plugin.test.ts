@@ -89,6 +89,52 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     expect(REMOTE_SERVICE_NAME).toBe('antigravity')
   })
 
+  it('retries remote registration while the previous HMR instance still owns it, then re-registers after release', async () => {
+    // 复现线上报错：HMR 先 apply 新实例、后 dispose 旧实例。旧实例占用期间注册必然失败，
+    // 若直接放弃，旧实例撤销后 endpoint 永久缺失（Gateway: its strict definition was withdrawn…）。
+    const cleanups: Array<() => void | Promise<void>> = []
+    let attempt = 0
+    let activeDisposers = 0
+    const warn = vi.fn()
+    const info = vi.fn()
+
+    const ctx = {
+      subprocess: { spawn: vi.fn() },
+      logger: { info, warn },
+      get: (name: string) => name === 'typert'
+        ? {
+            register: (_c: unknown) => {
+              attempt += 1
+              // 前两次模拟「旧实例仍持有注册」
+              if (attempt <= 2) throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
+              activeDisposers += 1
+              return () => { activeDisposers -= 1 }
+            },
+          }
+        : undefined,
+      inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
+      effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
+        const res = cb()
+        if (typeof res === 'function') cleanups.push(res)
+        else cleanups.push(...res)
+      },
+    } as unknown as Context
+
+    registerAntigravityRemote(ctx)
+    expect(activeDisposers).toBe(0)
+    expect(warn).not.toHaveBeenCalled()
+
+    await new Promise((r) => setTimeout(r, 500))
+    expect(attempt).toBeGreaterThanOrEqual(3)
+    expect(activeDisposers).toBe(1)
+
+    // 唯一失败日志只出现在首次占用时，且级别是 info（属于预期重载过程），不是 warn
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('HMR 重载中'))
+
+    for (const release of cleanups.reverse()) await release()
+    expect(activeDisposers).toBe(0)
+  })
+
   it('preserves persisted sessions.json mapping on session/disposed and plugin teardown (restart resume)', async () => {
     const dshHome = mkdtempSync(join(tmpdir(), 'agy-dsh-home-'))
     dirs.push(dshHome)
