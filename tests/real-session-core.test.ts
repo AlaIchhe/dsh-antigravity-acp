@@ -17,6 +17,7 @@ import {
   ReasoningEffortId,
   ToolCallId,
   createAssistantMessage,
+  createDeveloperMessage,
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
@@ -475,6 +476,293 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
       await new Promise((r) => setTimeout(r, 100))
       const persisted = await readSessionMap(stack.cacheDir)
       expect(persisted[`${sidA}::chat`]?.accountId).toBe(accountB.id)
+    },
+    300_000,
+  )
+
+  it(
+    'reuses in-place and resumes across restart when developer snapshots bulk-retire (Issue #9), and survives developer retirement mid-tool-turn',
+    async () => {
+      const account = toResolvedAccount(REAL_READY_ACCOUNTS[0]!)
+      const stack = await createRealStack(account)
+      const effort = ReasoningEffortId('low')
+
+      const devSnap = (text: string) => createDeveloperMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'mnemon', form: 'snapshot', sections: [{ name: 'runtime', text }] } as never,
+      }) as RequestMessage
+      const usr = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+      const asst = (blocks: ContentBlock[]) => createAssistantMessage({
+        content: blocks,
+        source: { provider: 'antigravity-acp', model: MODEL },
+      })
+
+      const sid = `real-issue9-${Date.now()}` as GenerateOptions['sessionId']
+      const d1 = devSnap('[MNEMON RUNTIME MEMORY SNAPSHOT v1] project=antigravity-acp')
+      const d2 = devSnap('[MNEMON RUNTIME MEMORY SNAPSHOT v2] updated=day2')
+      const d3 = devSnap('[MNEMON RUNTIME MEMORY SNAPSHOT v3] updated=day3')
+      const d4 = devSnap('[MNEMON RUNTIME MEMORY SNAPSHOT v4] updated=day4')
+
+      // 连续 4 轮累计注入 4 份不同 developer 快照（模拟 dsh-mnemon MAX_SNAPSHOTS=4）
+      const u1 = usr('记住对话暗号 MNEMON-ANCHOR-77，只回复：记住了1')
+      const r1 = await runStream(stack.adapter, {
+        provider: 'antigravity-acp', model: MODEL, reasoningEffort: effort, sessionId: sid,
+        messages: [d1, u1],
+      })
+      expect(r1.finishKind).toBe('stop')
+      const a1 = asst(r1.blocks)
+
+      const u2 = usr('只回复：收到2')
+      const r2 = await runStream(stack.adapter, {
+        provider: 'antigravity-acp', model: MODEL, reasoningEffort: effort, sessionId: sid,
+        messages: [d1, u1, a1, d2, u2],
+      })
+      expect(r2.finishKind).toBe('stop')
+      const a2 = asst(r2.blocks)
+
+      const u3 = usr('只回复：收到3')
+      const r3 = await runStream(stack.adapter, {
+        provider: 'antigravity-acp', model: MODEL, reasoningEffort: effort, sessionId: sid,
+        messages: [d1, u1, a1, d2, u2, a2, d3, u3],
+      })
+      expect(r3.finishKind).toBe('stop')
+      const a3 = asst(r3.blocks)
+
+      const u4 = usr('只回复：收到4')
+      const msgs4 = [d1, u1, a1, d2, u2, a2, d3, u3, a3, u4, d4]
+      const r4 = await runStream(stack.adapter, {
+        provider: 'antigravity-acp', model: MODEL, reasoningEffort: effort, sessionId: sid,
+        messages: msgs4,
+      })
+      expect(r4.finishKind).toBe('stop')
+      const a4 = asst(r4.blocks)
+
+      await stack.sessionStore.flush()
+      const persistedAfterR4 = await readSessionMap(stack.cacheDir)
+      const acpSessionId = persistedAfterR4[`${sid}::chat`]?.sessionId
+      expect(acpSessionId).toBeTruthy()
+      expect(persistedAfterR4[`${sid}::chat`]?.sentCount).toBe(msgs4.length)
+
+      // 第 5 轮：精确复现 Issue #9 — 一次性退休 d1..d4（-4），末尾加 a4 + d5 + u5（+3），
+      // 总长度 10 < sentCount(11)，验证原位 reuse（同一 acpSessionId、免冷重放）且模型同时看到旧暗号与新快照！
+      const d5 = devSnap('[MNEMON RUNTIME MEMORY SNAPSHOT v5] secret_tag=MNEMON-NEW-55')
+      const u5 = usr('请在一行内同时写出：1) 我在第1轮让你记住的对话暗号；2) 最新快照里的 secret_tag 值。不要多余解释。')
+      const msgs5 = [u1, a1, u2, a2, u3, a3, u4, a4, d5, u5]
+      expect(msgs5.length).toBeLessThan(msgs4.length)
+
+      const r5 = await runStream(stack.adapter, {
+        provider: 'antigravity-acp', model: MODEL, reasoningEffort: effort, sessionId: sid,
+        messages: msgs5,
+      })
+      expect(r5.failureCode).toBeUndefined()
+      expect(r5.finishKind).toBe('stop')
+      expect(r5.text).toContain('MNEMON-ANCHOR-77')
+      expect(r5.text).toContain('MNEMON-NEW-55')
+
+      await stack.sessionStore.flush()
+      const persistedAfterR5 = await readSessionMap(stack.cacheDir)
+      expect(persistedAfterR5[`${sid}::chat`]?.sessionId).toBe(acpSessionId)
+      expect(stack.logs.some((line) => line.includes('已按主干原位对齐复用原 ACP 会话'))).toBe(true)
+      expect(stack.logs.some((line) => line.includes('将新建会话并重放当前历史'))).toBe(false)
+
+      // 第 6 轮：模拟跨进程重启，释放内存句柄后用同一 cacheDir 恢复，同时再次退休 d5 并注入 d6
+      const a5 = asst(r5.blocks)
+      const cacheDir = stack.cacheDir
+      await stack.adapter.dispose()
+      await stack.runtime.dispose()
+      await stack.sessionStore.close()
+
+      const { runtime: subprocess2, killAll: killAll2 } = createRealSubprocessRuntime()
+      const logs2: string[] = []
+      const log2 = {
+        info: (m: string) => { logs2.push(m) },
+        warn: (m: string, e?: unknown) => { logs2.push(`WARN ${m}${e ? `: ${e instanceof Error ? e.message : String(e)}` : ''}`) },
+      }
+      const sessionStore2 = createFileSessionStore(cacheDir)
+      const catalog2 = new CatalogStore({ cacheDir })
+      let adapter2Ref: AntigravityAcpAdapter | undefined
+      const runtime2 = new AcpRuntimeManager({
+        subprocess: subprocess2,
+        readConfig: () => ({ agyCliPath: REAL_AGY_BIN!, cancelGraceMs: 15_000, idleRecycleMs: 0 }),
+        resolveAccount: () => account,
+        isLinkBusy: (link) => adapter2Ref?.isLinkBusy(link) ?? false,
+        log: log2,
+      })
+      const adapter2 = new AntigravityAcpAdapter({
+        catalog: catalog2,
+        getLink: (handlers, signal) => runtime2.getLink(handlers, signal),
+        recycleLink: (link) => runtime2.recycle(link),
+        resolveAccount: () => account,
+        sessionStore: sessionStore2,
+        cwd: process.cwd(),
+        readSettings: () => ({ resumeSessions: true, cancelGraceMs: 15_000, idleRecycleMs: 0, promptTimeoutMs: 180_000, bridgeParkSettleMs: 150 }),
+        log: log2,
+      })
+      adapter2Ref = adapter2
+      disposers.push(async () => {
+        await adapter2.dispose().catch(() => undefined)
+        await runtime2.dispose().catch(() => undefined)
+        await sessionStore2.close().catch(() => undefined)
+        killAll2()
+      })
+
+      const d6 = devSnap('[MNEMON RUNTIME MEMORY SNAPSHOT v6] resume_tag=MNEMON-RESUME-66')
+      const u6 = usr('再核对一次：一行写出第1轮的对话暗号和最新快照里的 resume_tag，不要多余解释。')
+      const msgs6 = [u1, a1, u2, a2, u3, a3, u4, a4, u5, a5, d6, u6]
+      const r6 = await runStream(adapter2, {
+        provider: 'antigravity-acp', model: MODEL, reasoningEffort: effort, sessionId: sid,
+        messages: msgs6,
+      })
+      expect(r6.failureCode).toBeUndefined()
+      expect(r6.finishKind).toBe('stop')
+      expect(r6.text).toContain('MNEMON-ANCHOR-77')
+      expect(r6.text).toContain('MNEMON-RESUME-66')
+      await sessionStore2.flush()
+      expect((await readSessionMap(cacheDir))[`${sid}::chat`]?.sessionId).toBe(acpSessionId)
+      expect(logs2.some((line) => line.includes('将按主干原位对齐 session/resume'))).toBe(true)
+
+      // 补充实机验证：工具续轮中途退休历史 developer 快照并在尾部追加新快照，ContinuationState 不得打断回合
+      const sidTool = `real-issue9-tool-${Date.now()}` as GenerateOptions['sessionId']
+      const echoTool: ToolSchema = {
+        name: 'echo_tag',
+        description: 'Return the provided tag string.',
+        parameters: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'] },
+      }
+      const td1 = devSnap('[MNEMON TOOL SNAPSHOT 1]')
+      const td2 = devSnap('[MNEMON TOOL SNAPSHOT 2]')
+      const tu1 = usr('请调用 echo_tag 工具，参数 tag="DEV-CONT-OK"，拿到结果后把结果原样回复给我。')
+      const step1 = await runStream(adapter2, {
+        provider: 'antigravity-acp', model: MODEL, reasoningEffort: effort, sessionId: sidTool,
+        tools: [echoTool],
+        messages: [td1, td2, tu1],
+      })
+      expect(step1.finishKind).toBe('tool-calls')
+      const toolCall = step1.blocks.find((b): b is ToolCallBlock => b.type === 'tool-call')
+      expect(toolCall).toBeTruthy()
+      const ta1 = asst(step1.blocks)
+      const tr1 = createToolResultMessage({
+        callId: toolCall!.id,
+        content: [{ type: 'text', text: 'ECHO:DEV-CONT-OK' }],
+        isError: false,
+      })
+      const td3 = devSnap('[MNEMON TOOL SNAPSHOT 3]')
+      // 续轮时同时退休 td1、td2 并在尾部追加 td3
+      const step2 = await runStream(adapter2, {
+        provider: 'antigravity-acp', model: MODEL, reasoningEffort: effort, sessionId: sidTool,
+        tools: [echoTool],
+        messages: [tu1, ta1, tr1, td3],
+      })
+      expect(step2.failureCode).toBeUndefined()
+      expect(step2.finishKind).toBe('stop')
+      expect(step2.text).toContain('DEV-CONT-OK')
+    },
+    300_000,
+  )
+
+  it(
+    'delivers trailing subagent-settled and tool-jobs mid-turn messages through MCP tool continuation without swallowing them (Issue #10)',
+    async () => {
+      const account = toResolvedAccount(REAL_READY_ACCOUNTS[0]!)
+      const stack = await createRealStack(account)
+      const effort = ReasoningEffortId('low')
+
+      const waitAgentTool: ToolSchema = {
+        name: 'wait_agent',
+        description: 'Wait until a running background subagent settles.',
+        parameters: {
+          type: 'object',
+          properties: { timeout_ms: { type: 'number' } },
+        },
+      }
+      const sid = `real-issue10-${Date.now()}` as GenerateOptions['sessionId']
+      const u1 = createUserMessage({
+        content: [{
+          type: 'text',
+          text: '后台子智能体和后台任务都在运行中，请立即调用 wait_agent 工具等待它们完成；拿到完成汇报后，在一行内原样写出子智能体汇报中的 report_code 和后台任务通知中的 job_code，不要多余解释。',
+        }],
+        source: { kind: 'user' },
+      })
+
+      const step1 = await runStream(stack.adapter, {
+        provider: 'antigravity-acp',
+        model: MODEL,
+        reasoningEffort: effort,
+        sessionId: sid,
+        tools: [waitAgentTool],
+        messages: [u1],
+      })
+      expect(step1.finishKind).toBe('tool-calls')
+      const waitCall = step1.blocks.find((b): b is ToolCallBlock => b.type === 'tool-call' && b.name === 'wait_agent')
+      expect(waitCall).toBeTruthy()
+
+      const a1 = createAssistantMessage({
+        content: step1.blocks,
+        source: { provider: 'antigravity-acp', model: MODEL },
+      })
+      // 与真实 DSH 一致：wait_agent 工具本身仅返回 {"timedOut":false}，真正汇报在尾部 subagent-settled 与 tool-jobs 中
+      const tr1 = createToolResultMessage({
+        callId: waitCall!.id,
+        content: [{ type: 'text', text: '{"timedOut":false}' }],
+        isError: false,
+      })
+      const subagentSettled = createUserMessage({
+        content: [{
+          type: 'text',
+          text: 'Subagent "researcher" has settled.\nFinal report: analysis complete, report_code=SUBAGENT-OMEGA-42.',
+        }],
+        source: { kind: 'subagent-settled' } as never,
+      }) as RequestMessage
+      const toolJobDone = createUserMessage({
+        content: [{
+          type: 'text',
+          text: 'Background job job-99 completed with exit code 0: job_code=JOB-BETA-88.',
+        }],
+        source: { kind: 'tool-jobs' } as never,
+      }) as RequestMessage
+
+      const msgsStep2 = [u1, a1, tr1, subagentSettled, toolJobDone]
+      const step2 = await runStream(stack.adapter, {
+        provider: 'antigravity-acp',
+        model: MODEL,
+        reasoningEffort: effort,
+        sessionId: sid,
+        tools: [waitAgentTool],
+        messages: msgsStep2,
+      })
+      expect(step2.failureCode).toBeUndefined()
+      expect(step2.finishKind).toBe('stop')
+      expect(step2.text).toContain('SUBAGENT-OMEGA-42')
+      expect(step2.text).toContain('JOB-BETA-88')
+      expect(stack.logs.some((line) => line.includes('工具续轮透传步间宿主消息 count=2 [user:subagent-settled,user:tool-jobs]'))).toBe(true)
+      expect(stack.logs.some((line) => line.includes('将新建会话并重放当前历史'))).toBe(false)
+
+      // 下一轮继续复用同一 ACP 会话，模型仍记得刚刚透传的子智能体汇报与后台任务结果
+      await stack.sessionStore.flush()
+      const acpSessionId = (await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId
+      expect(acpSessionId).toBeTruthy()
+
+      const a2 = createAssistantMessage({
+        content: step2.blocks,
+        source: { provider: 'antigravity-acp', model: MODEL },
+      })
+      const u2 = createUserMessage({
+        content: [{ type: 'text', text: '再确认一次刚才的 report_code 和 job_code，一行输出。' }],
+        source: { kind: 'user' },
+      })
+      const round2 = await runStream(stack.adapter, {
+        provider: 'antigravity-acp',
+        model: MODEL,
+        reasoningEffort: effort,
+        sessionId: sid,
+        tools: [waitAgentTool],
+        messages: [...msgsStep2, a2, u2],
+      })
+      expect(round2.failureCode).toBeUndefined()
+      expect(round2.finishKind).toBe('stop')
+      expect(round2.text).toContain('SUBAGENT-OMEGA-42')
+      expect(round2.text).toContain('JOB-BETA-88')
+      await stack.sessionStore.flush()
+      expect((await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId).toBe(acpSessionId)
     },
     300_000,
   )

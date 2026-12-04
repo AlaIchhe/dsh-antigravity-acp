@@ -36,6 +36,7 @@ import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
   ContinuationState,
   incrementalMessages,
+  messageSourceKind,
   reusableSessionKey,
   rotateContinuation,
   routeBaseFingerprint,
@@ -47,6 +48,7 @@ import type { SessionStore } from './session-store.js'
 import {
   buildDeltaPrompt,
   buildFullPrompt,
+  buildMidTurnHostContent,
   buildToolResultContent,
   hasPriorConversation,
   hasPriorProviderConversation,
@@ -313,8 +315,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
       const tail = trailingToolResults(options.messages, existing.continuation)
       if (matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
+        // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
+        const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
         rotateContinuation(existing, options)
-        yield* this.#runContinuation(lockKey, existing, options, tail)
+        yield* this.#runContinuation(lockKey, existing, options, tail, midTurnHostMessages)
         return
       }
       // 不能续接：终止旧回合再开新轮
@@ -350,6 +354,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
     let live: LiveSession | undefined
     let reused = false
+    let deltaStartIndex: number | undefined
 
     if (chatKey !== undefined) {
       const decision = await this.#coordinator.decide({
@@ -373,6 +378,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       if (decision.kind === 'reuse') {
         live = decision.live
         reused = true
+        deltaStartIndex = decision.deltaStartIndex
         if (decision.needsConfigUpdate || selectionNeedsUpdate(live.configOptions, options.model, options.reasoningEffort)) {
           const liveRef = live
           const updated = await applySessionSelection({
@@ -403,6 +409,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       } else if (decision.kind === 'resume') {
         live = await this.#resumeSession(chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate)
         reused = live !== undefined
+        if (reused) deltaStartIndex = decision.deltaStartIndex
       } else if (priorHistory) {
         this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
       }
@@ -513,7 +520,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     try {
       const imageOpts = this.#imageOptions(options.signal)
       if (reused && live) {
-        const delta = incrementalMessages(options.messages, live.sentCount, { skipToolResults: live.cancelled === true })
+        const delta = incrementalMessages(options.messages, deltaStartIndex ?? live.sentCount, { skipToolResults: live.cancelled === true })
         promptContent = await buildDeltaPrompt(delta, imageOpts)
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
@@ -590,6 +597,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     active: ActiveConversation,
     options: GenerateOptions,
     tail: readonly RequestMessage[],
+    midTurnHostMessages: readonly RequestMessage[] = [],
   ): AsyncGenerator<StreamChunk> {
     const { turn, link } = active
     this.#retainLinkStream(link)
@@ -603,6 +611,31 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const content = await buildToolResultContent(message.content, imageOpts)
         const text = content.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map((b) => b.text).join('\n')
         results.push({ callId: message.toolCallId, text, content, isError: message.isError === true })
+      }
+      if (midTurnHostMessages.length > 0 && results.length > 0) {
+        const extraContent = await buildMidTurnHostContent(midTurnHostMessages, imageOpts)
+        if (extraContent.length > 0) {
+          const extraText = extraContent
+            .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+            .map((b) => b.text)
+            .join('\n')
+          // 优先挂载到最后一个非报错工具回包（如 wait_agent 成功返回），全报错时退回最后一个。
+          const targetIdx = results.findLastIndex((item) => !item.isError)
+          const target = results[targetIdx >= 0 ? targetIdx : results.length - 1]!
+          const mergedContent = [...(target.content ?? [{ type: 'text' as const, text: target.text }]), ...extraContent]
+          const mergedText = target.text ? `${target.text}\n\n${extraText}` : extraText
+          results[targetIdx >= 0 ? targetIdx : results.length - 1] = {
+            ...target,
+            text: mergedText,
+            content: mergedContent,
+          }
+          const kinds = midTurnHostMessages
+            .map((m) => `${m.role}:${messageSourceKind(m) ?? 'none'}`)
+            .join(',')
+          this.#options.log?.info(
+            `antigravity-acp: 工具续轮透传步间宿主消息 count=${midTurnHostMessages.length} [${kinds}] → callId=${target.callId}`,
+          )
+        }
       }
 
       turn.resume(options.signal)

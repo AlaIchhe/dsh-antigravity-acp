@@ -12,6 +12,7 @@ import {
   ReasoningEffortId,
   ToolCallId,
   createAssistantMessage,
+  createDeveloperMessage,
   createSystemMessage,
   createToolResultMessage,
   createUserMessage,
@@ -26,6 +27,10 @@ import { SessionCoordinator, evaluateRecordContinuity } from '../src/session/ses
 import {
   ContinuationState,
   ROUTE_FINGERPRINT_VERSION,
+  coreMessages,
+  corePrefixHash,
+  developerMessageDigests,
+  incrementalMessages,
   outputHash,
   prefixHash,
   prefixMatches,
@@ -37,7 +42,10 @@ import {
 import { createFileSessionStore, pruneSessionMap, readSessionMap } from '../src/session/session-store.js'
 import type { SessionMapEntry } from '../src/session/session-store.js'
 import {
+  MID_TURN_EVENTS_CLOSE,
+  MID_TURN_EVENTS_OPEN,
   buildFullPrompt,
+  buildMidTurnHostContent,
   encodeMessage,
   hasPriorConversation,
   hasPriorProviderConversation,
@@ -1183,5 +1191,292 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     await adapter.dispose()
     await store.close()
+  })
+
+  it('reuses/resumes in-place when host plugins bulk-retire historical developer snapshots (Issue #9) and preserves mapping on unrecoverable', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-issue9-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const coord = new SessionCoordinator('/work', store)
+
+    const dev = (text: string) => createDeveloperMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'mnemon', form: 'snapshot', sections: [{ name: 'runtime', text }] } as never,
+    }) as RequestMessage
+    const usr = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+    const timeCtx = (text: string) => createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'time-context' } as never,
+    }) as RequestMessage
+    const asst = (text: string) => createAssistantMessage({
+      content: [{ type: 'text', text }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+
+    const sys = createSystemMessage('DSH system prompt')
+    const d1 = dev('SNAPSHOT v1')
+    const d2 = dev('SNAPSHOT v2')
+    const d3 = dev('SNAPSHOT v3')
+    const d4 = dev('SNAPSHOT v4')
+    const u1 = usr('round 1')
+    const a1 = asst('reply 1')
+    const u2 = usr('round 2')
+    const a2 = asst('reply 2')
+    const u3 = usr('round 3')
+    const a3 = asst('reply 3')
+    const u4 = usr('round 4')
+    const a4 = asst('reply 4')
+    const d5 = dev('SNAPSHOT v5')
+    const t5 = timeCtx('Time sampled round 5')
+    const u5 = usr('round 5')
+
+    // 第 4 轮结束时已发送 12 条消息（含 4 条 developer 快照，且最后一条为 d4 在 u4 之后）
+    const sentRound4 = [sys, d1, u1, a1, d2, u2, a2, d3, u3, a3, u4, d4]
+    const base = { provider: 'antigravity-acp', model: 'gemini-4-neon' }
+    const dummyLink = { closed: false } as never
+
+    const live = coord.registerNew({
+      key: 'sess-issue9::chat',
+      sessionId: 'acp-issue9',
+      link: dummyLink,
+      options: { ...base, messages: sentRound4 },
+      systemViaMeta: false,
+      accountId: 'primary',
+      accountRevision: 1,
+    })
+    coord.advance(live, { ...base, messages: sentRound4 }, a4.content, true, 'delivered')
+    await store.flush()
+
+    // 1. 精确复现 Issue #9：dsh-mnemon 批量退休 d1..d4（-4），末尾加 a4 + d5 + u5（+3），
+    //    总长度从 12 缩减到 11（<= sentCount），必须原位 reuse（免冷重放），而非 unrecoverable！
+    const retiredShrink = [sys, u1, a1, u2, a2, u3, a3, u4, a4, d5, u5]
+    expect(retiredShrink.length).toBeLessThan(sentRound4.length)
+    const dReuseShrink = await coord.decide({
+      key: 'sess-issue9::chat',
+      options: { ...base, messages: retiredShrink },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(dReuseShrink.kind).toBe('reuse')
+    if (dReuseShrink.kind === 'reuse') {
+      expect(dReuseShrink.deltaStartIndex).toBe(8)
+      expect(incrementalMessages(retiredShrink, dReuseShrink.deltaStartIndex!)).toEqual([d5, u5])
+    }
+
+    // 2. 净长度刚好相等（-4 + 4 = 12 === sentCount）：同样原位 reuse 且增量精准为 [d5, t5, u5]
+    const retiredEqual = [sys, u1, a1, u2, a2, u3, a3, u4, a4, d5, t5, u5]
+    expect(retiredEqual.length).toBe(sentRound4.length)
+    const dReuseEqual = await coord.decide({
+      key: 'sess-issue9::chat',
+      options: { ...base, messages: retiredEqual },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(dReuseEqual.kind).toBe('reuse')
+    if (dReuseEqual.kind === 'reuse') {
+      expect(dReuseEqual.deltaStartIndex).toBe(8)
+      expect(incrementalMessages(retiredEqual, dReuseEqual.deltaStartIndex!)).toEqual([d5, t5, u5])
+    }
+
+    // 3. 部分退休边界（只退 d1..d3，保留紧邻 u4 之后的 d4）：游标必须越过 d4，不重复发送 d4
+    const partialRetired = [sys, u1, a1, u2, a2, u3, a3, u4, d4, a4, d5, u5]
+    const dReusePartial = await coord.decide({
+      key: 'sess-issue9::chat',
+      options: { ...base, messages: partialRetired },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(dReusePartial.kind).toBe('reuse')
+    if (dReusePartial.kind === 'reuse') {
+      expect(dReusePartial.deltaStartIndex).toBe(9)
+      expect(incrementalMessages(partialRetired, dReusePartial.deltaStartIndex!)).toEqual([d5, u5])
+    }
+
+    // 4. 跨进程重启后从磁盘 sessions.json 恢复：coreSentCount/coreSentHash/sentDeveloperDigests 完整保留，直接走 resume！
+    const coordReloaded = new SessionCoordinator('/work', createFileSessionStore(dir))
+    const dResume = await coordReloaded.decide({
+      key: 'sess-issue9::chat',
+      options: { ...base, messages: retiredShrink },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(dResume.kind).toBe('resume')
+    if (dResume.kind === 'resume') {
+      expect(dResume.deltaStartIndex).toBe(8)
+      expect(dResume.entry.coreSentCount).toBe(coreMessages(sentRound4).length)
+      expect(dResume.entry.coreSentHash).toBe(corePrefixHash(sentRound4))
+      expect(dResume.entry.sentDeveloperDigests).toEqual(developerMessageDigests(sentRound4))
+    }
+
+    // 5. 若历史 developer 被原地改写（非纯退休）或历史中间新插内容：安全降级到 reset-fresh，不得静默忽略
+    const mutatedMid = [sys, dev('MUTATED v1'), u1, a1, u2, a2, u3, a3, u4, a4, d5, u5]
+    const checkMutated = evaluateRecordContinuity(live, { ...base, messages: mutatedMid }, '/work', 'primary')
+    expect(checkMutated).toMatchObject({ ok: false, kind: 'reset-fresh' })
+
+    // 6. 存量旧 sessions.json（尚无 coreSentCount/coreSentHash）遭遇批量退休且 length <= sentCount：
+    //    尾部能匹配到上轮 outputHash 且带新输入 → 平滑 reset-fresh，绝不误判 unrecoverable
+    const legacyRecord = {
+      sessionId: 'acp-legacy-issue9',
+      cwd: '/work',
+      sentCount: sentRound4.length,
+      sentHash: prefixHash(sentRound4),
+      outputHash: outputHash(a4.content),
+      route: routeFingerprint(base),
+      routeBase: routeBaseFingerprint(base),
+      routeSystem: routeSystemFingerprint(base),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      accountId: 'primary',
+    }
+    expect(evaluateRecordContinuity(legacyRecord, { ...base, messages: retiredShrink }, '/work', 'primary'))
+      .toMatchObject({ ok: false, kind: 'reset-fresh' })
+    // 截断回退到早期轮次（不含 a4 的 outputHash）仍保持 unrecoverable
+    expect(evaluateRecordContinuity(legacyRecord, { ...base, messages: [sys, u1, a1, u5] }, '/work', 'primary'))
+      .toMatchObject({ ok: false, kind: 'unrecoverable' })
+
+    // 7. 遇到真正的 unrecoverable（重发完全相同的旧前缀）时，不得销毁原本有效的内存与磁盘映射，后续正常请求仍可复用！
+    const dupDecision = await coord.decide({
+      key: 'sess-issue9::chat',
+      options: { ...base, messages: sentRound4 },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(dupDecision).toMatchObject({ kind: 'unrecoverable' })
+    expect(coord.getLive('sess-issue9::chat')).toBe(live)
+    await store.flush()
+    expect((await readSessionMap(dir))['sess-issue9::chat']?.sessionId).toBe('acp-issue9')
+    // 随后正常发新一轮，依然顺利原位 reuse（绝无「没有可用的会话映射」连锁死锁）
+    const recoveredDecision = await coord.decide({
+      key: 'sess-issue9::chat',
+      options: { ...base, messages: retiredEqual },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(recoveredDecision.kind).toBe('reuse')
+
+    await store.close()
+  })
+
+  it('ContinuationState tolerates developer snapshot additions and bulk retirements during tool continuation without aborting', () => {
+    const dev = (text: string) => createDeveloperMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'mnemon', form: 'snapshot', sections: [{ name: 'runtime', text }] } as never,
+    }) as RequestMessage
+    const sys = createSystemMessage('DSH system prompt')
+    const d1 = dev('SNAP 1')
+    const d2 = dev('SNAP 2')
+    const d3 = dev('SNAP 3')
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'inspect workspace' }], source: { kind: 'user' } })
+    const call1 = { type: 'tool-call' as const, id: ToolCallId('dsh-tools-dev-1'), name: 'read', arguments: '{}' }
+    const a1 = createAssistantMessage({ content: [call1], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const tr1 = createToolResultMessage({ callId: ToolCallId('dsh-tools-dev-1'), content: [{ type: 'text', text: 'ok' }], isError: false })
+
+    const baseOpts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      messages: [sys, d1, d2, u1],
+    }
+    const cont = new ContinuationState(baseOpts)
+    cont.emitted(call1)
+
+    // 1. 工具等待期间在尾部或 assistant 后追加新的 developer 快照：必须接受
+    expect(cont.accepts({ ...baseOpts, messages: [sys, d1, d2, u1, a1, tr1, d3] }, 1)).toBe(true)
+    expect(cont.accepts({ ...baseOpts, messages: [sys, d1, d2, u1, d3, a1, tr1] }, 1)).toBe(true)
+
+    // 2. 工具等待期间批量退休历史 d1、d2 并在尾部追加 d3：双指针必须对齐放行
+    expect(cont.accepts({ ...baseOpts, messages: [sys, u1, a1, tr1, d3] }, 1)).toBe(true)
+
+    // 3. 历史中间篡改或插入未见过的 developer 消息、或删掉 system/user：仍必须严格拒绝
+    expect(cont.accepts({ ...baseOpts, messages: [sys, dev('TAMPERED'), u1, a1, tr1] }, 1)).toBe(false)
+    expect(cont.accepts({ ...baseOpts, messages: [u1, a1, tr1] }, 1)).toBe(false)
+  })
+
+  it('collects between-step and trailing mid-turn host messages (Issue #10) without swallowing subagent-settled or duplicating across steps', async () => {
+    const sys1 = createSystemMessage('System v1')
+    const sys2 = createSystemMessage('System v2 refreshed in-place')
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'wait for subagent' }], source: { kind: 'user' } })
+    const call1 = { type: 'tool-call' as const, id: ToolCallId('dsh-tools-wait-1'), name: 'wait_agent', arguments: '{}' }
+    const a1 = createAssistantMessage({ content: [call1], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const tr1 = createToolResultMessage({ callId: ToolCallId('dsh-tools-wait-1'), content: [{ type: 'text', text: '{"timedOut":false}' }], isError: false })
+
+    const devBetween = createDeveloperMessage({
+      content: [{ type: 'text', text: 'NEW MEMORY SNAPSHOT' }],
+      source: { kind: 'mnemon', form: 'snapshot', sections: [{ name: 'runtime', text: 'NEW MEMORY SNAPSHOT' }] } as never,
+    }) as RequestMessage
+    const settled = createUserMessage({
+      content: [{ type: 'text', text: 'Subagent worker-1 finished. Secret=SUBAGENT-42' }],
+      source: { kind: 'subagent-settled' } as never,
+    }) as RequestMessage
+    const jobDone = createUserMessage({
+      content: [{ type: 'text', text: 'Background job finished.' }],
+      source: { kind: 'tool-jobs' } as never,
+    }) as RequestMessage
+
+    const baseOpts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      messages: [sys1, u1],
+    }
+    const host = { continuation: new ContinuationState(baseOpts) }
+    host.continuation.emitted(call1)
+
+    // 1. 原地刷新 system 槽位 + 步间夹带 devBetween + 尾部追加 subagent-settled & tool-jobs：
+    //    必须精准收集 [devBetween, settled, jobDone]，且不把原地刷新的 sys2 重复算进新增事件
+    const step2Opts: GenerateOptions = {
+      ...baseOpts,
+      messages: [sys2, u1, devBetween, a1, tr1, settled, jobDone],
+    }
+    expect(host.continuation.accepts(step2Opts, 1)).toBe(true)
+    const collected1 = host.continuation.collectMidTurnHostMessages(step2Opts, 1)
+    expect(collected1).toEqual([devBetween, settled, jobDone])
+
+    // 2. 编码为 <dsh-mid-turn-events> 信封（含标准 <dsh-message>）
+    const encoded = await buildMidTurnHostContent(collected1, { supported: false })
+    expect(encoded).toHaveLength(1)
+    const text = encoded[0]?.type === 'text' ? encoded[0].text : ''
+    expect(text).toContain(MID_TURN_EVENTS_OPEN)
+    expect(text).toContain(MID_TURN_EVENTS_CLOSE)
+    expect(text).toContain('SUBAGENT-42')
+    expect(text).toContain('NEW MEMORY SNAPSHOT')
+    expect(text).toContain('Background job finished.')
+
+    // 3. 轮换账本后进入第 2 段工具调用：已透传过的 devBetween/settled/jobDone 不得重复收集
+    rotateContinuation(host, step2Opts)
+    const call2 = { type: 'tool-call' as const, id: ToolCallId('dsh-tools-read-2'), name: 'read', arguments: '{}' }
+    host.continuation.emitted(call2)
+    const a2 = createAssistantMessage({ content: [call2], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const tr2 = createToolResultMessage({ callId: ToolCallId('dsh-tools-read-2'), content: [{ type: 'text', text: 'file ok' }], isError: false })
+    const step3Opts: GenerateOptions = {
+      ...step2Opts,
+      messages: [...step2Opts.messages, a2, tr2],
+    }
+    expect(host.continuation.accepts(step3Opts, 1)).toBe(true)
+    expect(host.continuation.collectMidTurnHostMessages(step3Opts, 1)).toEqual([])
+
+    // 4. 尾部若出现人类用户发言（source.kind === 'user' 或无 source 的 RequestUserInput），
+    //    绝不视为宿主上下文，必须拒绝续轮走正规打断通路
+    const humanInterrupt = createUserMessage({ content: [{ type: 'text', text: 'stop and change plan' }], source: { kind: 'user' } })
+    const rawUserInput: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'raw human input' }] }
+    expect(host.continuation.isHostContext(humanInterrupt)).toBe(false)
+    expect(host.continuation.isHostContext(rawUserInput)).toBe(false)
+    expect(host.continuation.accepts({ ...step3Opts, messages: [...step3Opts.messages, humanInterrupt] }, 1)).toBe(false)
+    expect(host.continuation.accepts({ ...step3Opts, messages: [...step3Opts.messages, rawUserInput] }, 1)).toBe(false)
   })
 })

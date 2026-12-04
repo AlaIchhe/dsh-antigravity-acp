@@ -4,6 +4,17 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.4 · 2026-12-04（修复历史注入退休误判死与工具续轮步间宿主消息丢失）
+
+- **修复（[#9](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/9)）：插件批量退休历史注入消息（如 `dsh-mnemon` 快照退休）不再误报 `AGY_SESSION_UNRECOVERABLE` 或触发冷重放与映射死锁**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - **主干原位复用 / `session/resume`（免冷重放）**：在 `LiveSession` 与 `SessionMapEntry`（保持 `format: 3` 向后兼容）新增可选字段 `coreSentCount`、`coreSentHash`（排除 `role === 'developer'` 的对话主干指纹）与 `sentDeveloperDigests`；历史区间仅发生 `developer` 纯退休（有序子序列删除、无原地改写或中插）时，经 `resolveDeveloperRetirementOffset()` 自动校准增量偏移 `deltaStartIndex` 原位续聊，保留服务端上下文与 KV 缓存。
+  - **通用长度缩减兜底 + 消除删映射连锁死锁**：`evaluateRecordContinuity()` 在 `options.messages.length <= record.sentCount` 且无 `compact-checkpoint` 时，通过 `hasMatchingTailOutputWithNewInput()` 区分「历史注入被缩减 + 尾部保留上轮 `outputHash` 与新输入（平滑 `reset-fresh`）」与「重复旧前缀 / 截断回退（仍严格报 `unrecoverable`）」；`SessionCoordinator.decide()` 仅在 `reset-fresh` 时清理旧映射，遇到 `unrecoverable` 时保留原内存与磁盘映射。
+  - **工具续轮兼容 `role === 'developer'`**：`ContinuationState` 双指针容忍工具等待期间的 `developer` 追加与历史纯退休，不再误判偏离并 abort 回合。
+- **修复（[#10](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/10)）：工具续轮阶段不再静默吞掉 `subagent-settled`、`tool-jobs` 等步间到达的宿主消息**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - `ContinuationState` 新增 `collectMidTurnHostMessages()`（与 `accepts()` 共享 `#matchContinuation()`），在 `rotateContinuation()` 刷新 `#knownIds` 前完整收集「`assistant` 与 `tool` 之间夹带 + `tool` 结果尾部被裁」的全部新增宿主消息（含 `subagent-settled`、`tool-jobs`、`agent-message`、`time-context`、`developer` 快照等），并修正无 `source` 的手造 `RequestUserInput` 仍按人类用户发言处理。
+  - 新增 `buildMidTurnHostContent()`，将步间宿主消息以 `<dsh-mid-turn-events>` 信封与标准 `<dsh-message role="...">` 编码（支持附带图像块），在 `#runContinuation()` 中优先挂载到最后一个非报错 `BridgeToolResult` 末尾随 `deliverToolResults()` 零中断透传给 ACP。
+- **验证**：[tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 补齐 Issue #9 / #10 单元与真机端到端回归用例；离线校验、真机状态机回归（`real-session-core`）、`real-injection-regression`、`real-restart-resume` 及发版前真机集成套件（`integration-real-agent`、`real-usage-accounting`）全量通过。
+
 ## 1.3.3 · 2026-12-03（MCP 工具预算二分水位与溢出口路由、JSON Schema 兼容性清洗、验证拒绝加固与彻底瘦身）
 
 - **修复（[#8](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/8)）：彻底解决 `agy 1.5+` 全局共享 MCP 工具预算静默淘汰核心工具问题**（[src/session/tool-args.ts](../src/session/tool-args.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：

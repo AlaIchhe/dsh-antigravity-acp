@@ -127,6 +127,128 @@ export function prefixMatches(messages: readonly RequestMessage[], sentCount: nu
     && prefixHash(messages, sentCount) === sentHash
 }
 
+/** 提取排除 `role === 'developer'` 后的对话主干消息（`system / user / assistant / tool`）。 */
+export function coreMessages(messages: readonly RequestMessage[]): RequestMessage[] {
+  return messages.filter((message) => message.role !== 'developer')
+}
+
+/** 计算对话主干（排除 `role === 'developer'`）的前缀哈希。 */
+export function corePrefixHash(messages: readonly RequestMessage[], count?: number): string {
+  const core = coreMessages(messages)
+  return prefixHash(core, count ?? core.length)
+}
+
+/** 单条 `developer` 消息的稳定短指纹（128 bit hex），用于检测纯退休 vs 原地改写/中插。 */
+export function developerDigest(message: RequestMessage): string {
+  return createHash('sha256').update(messageFingerprint(message)).digest('hex').slice(0, 32)
+}
+
+/** 按顺序提取已发送消息序列中全部 `role === 'developer'` 消息的指纹。 */
+export function developerMessageDigests(messages: readonly RequestMessage[]): string[] {
+  const digests: string[] = []
+  for (const message of messages) {
+    if (message.role === 'developer') digests.push(developerDigest(message))
+  }
+  return digests
+}
+
+/**
+ * 尝试在「宿主/插件批量退休历史 `developer` 注入消息（如 `dsh-mnemon` 快照退休）」后原位对齐游标。
+ *
+ * 只有当以下条件全部满足时才返回对齐后的 `deltaStartIndex`，否则返回 `undefined`：
+ * 1. 非 `developer` 主干消息的前 `coreSentCount` 条与 `coreSentHash` 100% 一致；
+ * 2. 历史主干区间内的 `developer` 消息是 `sentDeveloperDigests` 的严格有序子序列
+ *    （即仅发生了纯退休删除，没有原地改写旧内容，也没有在历史中间插入新内容）；
+ * 3. 若历史主干末尾紧邻着上轮已发过且未退休的 `developer` 消息，游标自动越过它们，
+ *    精准停在上一轮 assistant 输出（或新增量）之前。
+ */
+export function resolveDeveloperRetirementOffset(
+  messages: readonly RequestMessage[],
+  record: {
+    readonly coreSentCount?: number
+    readonly coreSentHash?: string
+    readonly sentDeveloperDigests?: readonly string[]
+  },
+): number | undefined {
+  const { coreSentCount, coreSentHash, sentDeveloperDigests } = record
+  if (coreSentCount === undefined || !Number.isSafeInteger(coreSentCount) || coreSentCount < 0) return undefined
+  if (coreSentHash === undefined) return undefined
+
+  const currentCore: RequestMessage[] = []
+  const coreIndices: number[] = []
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!
+    if (message.role !== 'developer') {
+      currentCore.push(message)
+      coreIndices.push(index)
+    }
+  }
+  if (currentCore.length < coreSentCount) return undefined
+  if (prefixHash(currentCore, coreSentCount) !== coreSentHash) return undefined
+
+  const lastCoreIdx = coreSentCount === 0 ? -1 : coreIndices[coreSentCount - 1]!
+  const known = sentDeveloperDigests ?? []
+  let knownCursor = 0
+
+  // 校验历史主干区间 [0 .. lastCoreIdx] 内的 developer 消息必须是原已发序列的严格有序子序列
+  for (let index = 0; index <= lastCoreIdx; index += 1) {
+    const message = messages[index]!
+    if (message.role !== 'developer') continue
+    const digest = developerDigest(message)
+    const found = known.indexOf(digest, knownCursor)
+    if (found < 0) return undefined
+    knownCursor = found + 1
+  }
+
+  // 越过紧邻历史主干末尾、上轮已发送且尚未退休的 developer 消息
+  let deltaStartIndex = lastCoreIdx + 1
+  while (deltaStartIndex < messages.length) {
+    const message = messages[deltaStartIndex]!
+    if (message.role !== 'developer') break
+    const digest = developerDigest(message)
+    const found = known.indexOf(digest, knownCursor)
+    if (found < 0) break
+    knownCursor = found + 1
+    deltaStartIndex += 1
+  }
+
+  return deltaStartIndex
+}
+
+/**
+ * 兜底判断：当消息条数因宿主/插件退休历史注入而 `<= sentCount`（且无 `compact-checkpoint`）时，
+ * 验证当前消息尾部是否保留了上一轮已交付的 `outputHash` 连续 assistant 输出，且其后存在合法的新增量输入。
+ *
+ * 用于区分「历史注入被批量退休 + 新一轮用户输入（应平滑 reset-fresh）」与
+ * 「重复发送旧请求 / 历史被截断回退到早期轮次（仍应保持 unrecoverable）」。
+ */
+export function hasMatchingTailOutputWithNewInput(
+  messages: readonly RequestMessage[],
+  expectedOutputHash: string | undefined,
+): boolean {
+  if (expectedOutputHash === undefined || messages.length === 0) return false
+  let tailStart = messages.length
+  while (tailStart > 0 && messages[tailStart - 1]!.role !== 'assistant') {
+    tailStart -= 1
+  }
+  // 尾部必须存在跟在最后一段 assistant 之后的新输入，且至少包含一段 assistant 输出
+  if (tailStart === messages.length || tailStart === 0) return false
+
+  let assistantStart = tailStart
+  while (assistantStart > 0 && messages[assistantStart - 1]!.role === 'assistant') {
+    assistantStart -= 1
+  }
+  const blocks: ContentBlock[] = []
+  for (let index = assistantStart; index < tailStart; index += 1) {
+    blocks.push(...messages[index]!.content)
+  }
+  if (outputHash(blocks) !== expectedOutputHash) return false
+
+  const tail = messages.slice(tailStart)
+  if (tail.some((message) => message.role === 'tool')) return false
+  return incrementalMessages(messages, tailStart).length > 0
+}
+
 export function outputHash(blocks: readonly ContentBlock[]): string {
   return createHash('sha256').update(stableJson(blocks)).digest('hex')
 }
@@ -209,9 +331,11 @@ export class ContinuationState {
   }
 
   isHostContext(message: RequestMessage): boolean {
-    if (message.role === 'system') return !this.#knownIds.has(messageId(message))
+    if (message.role === 'system' || message.role === 'developer') return !this.#knownIds.has(messageId(message))
     if (message.role !== 'user') return false
-    if (messageSourceKind(message) === 'user') return false
+    const kind = messageSourceKind(message)
+    // 无 source（手造 RequestUserInput）或 source.kind === 'user' 均为真实人类发言，不得视为宿主上下文。
+    if (kind === undefined || kind === 'user') return false
     return !this.#knownIds.has(messageId(message))
   }
 
@@ -221,22 +345,77 @@ export class ContinuationState {
     return end === messages.length ? messages : messages.slice(0, end)
   }
 
-  accepts(options: GenerateOptions, resultCount: number): boolean {
-    if (routeFingerprint(options) !== this.#route) return false
+  /**
+   * 校验当前请求是否严格延续本回合，并在匹配时同时提取所有步间新到达、尚未发给 ACP 的宿主消息
+   * （同时覆盖 `assistant` 与 `tool` 之间夹带的 + `tool` 结果尾部被裁掉的宿主事件与上下文通知）。
+   */
+  #matchContinuation(
+    options: GenerateOptions,
+    resultCount: number,
+  ): { readonly hostMessages: RequestMessage[] } | undefined {
+    if (routeFingerprint(options) !== this.#route) return undefined
     const current = this.trimTrailingHostContext(options.messages)
+    if (resultCount <= 0 || resultCount > current.length) return undefined
     const prefix = current.slice(0, -resultCount)
-    if (prefix.length < this.#history.length) return false
-    for (const [index, entry] of this.#history.entries()) {
-      const message = prefix[index]
-      if (message === undefined) return false
-      // 宿主在工具等待期间原地刷新 `role === 'system'`（如插件列表变动）不得打断正在进行的工具续轮。
-      if (entry.role === 'system' && message.role === 'system') continue
-      if (messageId(message) !== entry.id) return false
-      if (stableJson(messageValue(message)) !== entry.value) return false
+
+    // 双指针校验前缀：允许宿主在工具等待期间原地刷新 `role === 'system'`，
+    // 以及退休（置空消失）已发送的历史 `role === 'developer'` 注入消息；
+    // 任何非 developer 历史消息缺失/篡改或历史中间新插内容仍严格拒绝。
+    let histIdx = 0
+    let prefIdx = 0
+    while (histIdx < this.#history.length && prefIdx < prefix.length) {
+      const entry = this.#history[histIdx]!
+      const message = prefix[prefIdx]!
+      const matched = (entry.role === 'system' && message.role === 'system')
+        || (messageId(message) === entry.id && stableJson(messageValue(message)) === entry.value)
+      if (matched) {
+        histIdx += 1
+        prefIdx += 1
+        continue
+      }
+      if (entry.role === 'developer') {
+        histIdx += 1
+        continue
+      }
+      return undefined
     }
-    const appended = prefix.slice(this.#history.length).filter((message) => !this.isHostContext(message))
-    if (appended.some((message) => message.role !== 'assistant')) return false
-    return stableJson(appended.flatMap((message) => [...message.content])) === stableJson(this.#emitted)
+    while (histIdx < this.#history.length && this.#history[histIdx]!.role === 'developer') {
+      histIdx += 1
+    }
+    if (histIdx < this.#history.length) return undefined
+
+    const betweenHost: RequestMessage[] = []
+    const appended: RequestMessage[] = []
+    for (const message of prefix.slice(prefIdx)) {
+      if (this.isHostContext(message)) betweenHost.push(message)
+      else appended.push(message)
+    }
+    if (appended.some((message) => message.role !== 'assistant')) return undefined
+    if (stableJson(appended.flatMap((message) => [...message.content])) !== stableJson(this.#emitted)) {
+      return undefined
+    }
+
+    const trailingHost = options.messages.slice(current.length)
+    const hostMessages: RequestMessage[] = []
+    const seen = new Set<string>()
+    for (const message of [...betweenHost, ...trailingHost]) {
+      const id = messageId(message)
+      if (id !== '' && seen.has(id)) continue
+      if (id !== '') seen.add(id)
+      hostMessages.push(message)
+    }
+    return { hostMessages }
+  }
+
+  accepts(options: GenerateOptions, resultCount: number): boolean {
+    return this.#matchContinuation(options, resultCount) !== undefined
+  }
+
+  /**
+   * 校验续轮并返回本步新到达、需随 MCP 工具回包透传的宿主消息（必须在 `rotateContinuation` 之前调用）。
+   */
+  collectMidTurnHostMessages(options: GenerateOptions, resultCount: number): RequestMessage[] {
+    return this.#matchContinuation(options, resultCount)?.hostMessages ?? []
   }
 }
 

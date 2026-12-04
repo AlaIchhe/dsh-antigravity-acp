@@ -17,6 +17,12 @@ export interface SessionMapEntry {
   cwd: string
   sentCount: number
   sentHash: string
+  /** 非 developer 对话主干的已发送条数（用于在历史 developer 快照退休后仍原位复用/resume）。 */
+  coreSentCount?: number
+  /** 非 developer 对话主干的前缀哈希。 */
+  coreSentHash?: string
+  /** 已发送的 developer 消息短指纹序列（按发送顺序，用于识别纯退休与原地改写/中插）。 */
+  sentDeveloperDigests?: readonly string[]
   outputHash: string
   /** 完整路由指纹（provider / 模型 / 思考档位 / system）。 */
   route: string
@@ -95,6 +101,16 @@ function isHash(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 }
 
+function isShortDigest(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)
+}
+
+function parseDeveloperDigests(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  if (!value.every(isShortDigest)) return undefined
+  return [...value]
+}
+
 export async function readSessionMap(cacheDir: string): Promise<Record<string, SessionMapEntry>> {
   const file = join(cacheDir, FILE_NAME)
   let raw: string
@@ -124,11 +140,22 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
       const routeVersion = typeof row.routeVersion === 'number' && Number.isSafeInteger(row.routeVersion)
         ? row.routeVersion
         : 0
+      const coreSentCount = typeof row.coreSentCount === 'number'
+        && Number.isSafeInteger(row.coreSentCount)
+        && row.coreSentCount >= 0
+        ? row.coreSentCount
+        : undefined
+      const coreSentHash = isHash(row.coreSentHash) ? row.coreSentHash : undefined
+      const sentDeveloperDigests = parseDeveloperDigests(row.sentDeveloperDigests)
       entries[key] = {
         sessionId: row.sessionId,
         cwd: row.cwd,
         sentCount: row.sentCount,
         sentHash: row.sentHash,
+        ...(coreSentCount !== undefined && coreSentHash !== undefined
+          ? { coreSentCount, coreSentHash }
+          : {}),
+        ...(sentDeveloperDigests !== undefined ? { sentDeveloperDigests } : {}),
         outputHash: row.outputHash,
         route: row.route,
         ...(isHash(row.routeBase) ? { routeBase: row.routeBase } : {}),

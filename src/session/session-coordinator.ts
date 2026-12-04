@@ -13,13 +13,18 @@ import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { AgentLink } from '../protocol/agent-link.js'
 import {
+  coreMessages,
+  corePrefixHash,
+  developerMessageDigests,
   hasCompactionCheckpoint,
+  hasMatchingTailOutputWithNewInput,
   incrementalMessages,
   looksLikeInterruptedTurn,
   outputHash,
   outputMatches,
   prefixHash,
   prefixMatches,
+  resolveDeveloperRetirementOffset,
   ROUTE_FINGERPRINT_VERSION,
   routeBaseFingerprint,
   routeFingerprint,
@@ -36,6 +41,9 @@ export interface LiveSession {
   cwd: string
   sentCount: number
   sentHash: string
+  coreSentCount?: number
+  coreSentHash?: string
+  sentDeveloperDigests?: readonly string[]
   outputHash?: string
   route: string
   routeBase?: string
@@ -55,8 +63,8 @@ export interface LiveSession {
 }
 
 export type SessionDecision =
-  | { kind: 'reuse'; live: LiveSession; needsConfigUpdate: boolean }
-  | { kind: 'resume'; entry: SessionMapEntry; needsConfigUpdate: boolean }
+  | { kind: 'reuse'; live: LiveSession; needsConfigUpdate: boolean; deltaStartIndex?: number }
+  | { kind: 'resume'; entry: SessionMapEntry; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { kind: 'reset-fresh'; reason: string }
   | { kind: 'unrecoverable'; reason: string }
 
@@ -67,6 +75,9 @@ export interface EvaluatedRecord {
   cwd: string
   sentCount: number
   sentHash: string
+  coreSentCount?: number
+  coreSentHash?: string
+  sentDeveloperDigests?: readonly string[]
   outputHash?: string
   route: string
   routeBase?: string
@@ -85,7 +96,9 @@ export function evaluateRecordContinuity(
   options: GenerateOptions,
   cwd: string,
   currentAccountId?: string,
-): { ok: true; needsConfigUpdate: boolean } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
+):
+  | { ok: true; needsConfigUpdate: boolean; deltaStartIndex?: number }
+  | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
   if (record.inFlight === true) {
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
   }
@@ -111,18 +124,37 @@ export function evaluateRecordContinuity(
     }
     needsConfigUpdate = true
   }
-  if (options.messages.length <= record.sentCount) {
+
+  let deltaStartIndex: number | undefined
+  let adjustedByDevRetirement = false
+  if (options.messages.length > record.sentCount && prefixMatches(options.messages, record.sentCount, record.sentHash)) {
+    deltaStartIndex = record.sentCount
+  } else {
+    const retiredOffset = resolveDeveloperRetirementOffset(options.messages, record)
+    if (retiredOffset !== undefined && retiredOffset < options.messages.length) {
+      deltaStartIndex = retiredOffset
+      adjustedByDevRetirement = true
+    }
+  }
+
+  if (deltaStartIndex === undefined) {
     // 上下文压缩（/compact）会把消息条数大幅缩减并插入 compact-checkpoint；
     // 必须在长度检查阶段识别，否则会被误判为「没有严格追加的新输入」而判死对话。
     if (hasCompactionCheckpoint(options.messages)) {
       return { ok: false, kind: 'reset-fresh', reason: '会话已触发上下文压缩，按新会话开始' }
     }
-    return { ok: false, kind: 'unrecoverable', reason: '没有严格追加的新输入' }
-  }
-  if (!prefixMatches(options.messages, record.sentCount, record.sentHash)) {
+    if (options.messages.length <= record.sentCount) {
+      const exactSamePrefix = options.messages.length === record.sentCount
+        && prefixMatches(options.messages, record.sentCount, record.sentHash)
+      if (!exactSamePrefix && hasMatchingTailOutputWithNewInput(options.messages, record.outputHash)) {
+        return { ok: false, kind: 'reset-fresh', reason: '历史注入消息已缩减或改写，按新会话继续（历史保留）' }
+      }
+      return { ok: false, kind: 'unrecoverable', reason: '没有严格追加的新输入' }
+    }
     return { ok: false, kind: 'reset-fresh', reason: '历史前缀已变化（如触发上下文压缩），按新会话开始' }
   }
-  const fresh = options.messages.slice(record.sentCount)
+
+  const fresh = options.messages.slice(deltaStartIndex)
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
     if (looksLikeInterruptedTurn(fresh, record.outputHash)) {
       return { ok: false, kind: 'reset-fresh', reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始` }
@@ -132,10 +164,12 @@ export function evaluateRecordContinuity(
   if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
     return { ok: false, kind: 'unrecoverable', reason: '新增消息包含未匹配的工具结果' }
   }
-  if (incrementalMessages(options.messages, record.sentCount, { skipToolResults: record.cancelled === true }).length === 0) {
+  if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults: record.cancelled === true }).length === 0) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
   }
-  return { ok: true, needsConfigUpdate }
+  return adjustedByDevRetirement
+    ? { ok: true, needsConfigUpdate, deltaStartIndex }
+    : { ok: true, needsConfigUpdate }
 }
 
 export class SessionCoordinator {
@@ -206,7 +240,9 @@ export class SessionCoordinator {
       }
       const check = evaluateRecordContinuity(live, options, this.#cwd, currentAccountId)
       if (!check.ok) {
-        this.drop(key, true)
+        // 仅 reset-fresh 需要销毁旧映射准备重建；unrecoverable 仅拒绝本次异常请求，
+        // 绝不顺手清空原本有效的会话映射，避免把一次性异常放大为永久「无映射」死锁。
+        if (check.kind === 'reset-fresh') this.drop(key, true)
         return { kind: check.kind, reason: check.reason }
       }
       // 第 1 轮未挂 MCP 桥，本轮首次带上工具：旧 ACP 会话上没有 dsh-tools server，必须重建挂载。
@@ -233,7 +269,18 @@ export class SessionCoordinator {
             + '新系统提示从下一个新会话开始生效',
           )
         }
-        return { kind: 'reuse', live, needsConfigUpdate: check.needsConfigUpdate }
+        if (check.deltaStartIndex !== undefined) {
+          log?.info(
+            `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${live.sentCount} → ${check.deltaStartIndex}），`
+            + '已按主干原位对齐复用原 ACP 会话（免冷重放）',
+          )
+        }
+        return {
+          kind: 'reuse',
+          live,
+          needsConfigUpdate: check.needsConfigUpdate,
+          ...(check.deltaStartIndex === undefined ? {} : { deltaStartIndex: check.deltaStartIndex }),
+        }
       }
       // 链路已断或桥作用域失效：清内存句柄但保留磁盘映射，转入 resume 路径。
       this.#live.delete(key)
@@ -272,10 +319,21 @@ export class SessionCoordinator {
     }
     const check = evaluateRecordContinuity(entry, options, this.#cwd, currentAccountId)
     if (!check.ok) {
-      this.#store?.delete(key)
+      if (check.kind === 'reset-fresh') this.#store?.delete(key)
       return { kind: check.kind, reason: check.reason }
     }
-    return { kind: 'resume', entry, needsConfigUpdate: check.needsConfigUpdate }
+    if (check.deltaStartIndex !== undefined) {
+      log?.info(
+        `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${entry.sentCount} → ${check.deltaStartIndex}），`
+        + '将按主干原位对齐 session/resume（免冷重放）',
+      )
+    }
+    return {
+      kind: 'resume',
+      entry,
+      needsConfigUpdate: check.needsConfigUpdate,
+      ...(check.deltaStartIndex === undefined ? {} : { deltaStartIndex: check.deltaStartIndex }),
+    }
   }
 
   registerNew(input: {
@@ -289,6 +347,7 @@ export class SessionCoordinator {
     accountRevision?: number
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
+    const core = coreMessages(input.options.messages)
     const live: LiveSession = {
       key: input.key,
       sessionId: input.sessionId,
@@ -296,6 +355,9 @@ export class SessionCoordinator {
       cwd: this.#cwd,
       sentCount: input.options.messages.length,
       sentHash: prefixHash(input.options.messages),
+      coreSentCount: core.length,
+      coreSentHash: corePrefixHash(input.options.messages),
+      sentDeveloperDigests: developerMessageDigests(input.options.messages),
       route: routeFingerprint(input.options),
       routeBase: routeBaseFingerprint(input.options),
       routeSystem: routeSystemFingerprint(input.options),
@@ -340,6 +402,9 @@ export class SessionCoordinator {
       cwd: input.entry.cwd,
       sentCount: input.entry.sentCount,
       sentHash: input.entry.sentHash,
+      ...(input.entry.coreSentCount === undefined ? {} : { coreSentCount: input.entry.coreSentCount }),
+      ...(input.entry.coreSentHash === undefined ? {} : { coreSentHash: input.entry.coreSentHash }),
+      ...(input.entry.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...input.entry.sentDeveloperDigests] }),
       outputHash: input.entry.outputHash,
       route: resolvedRoute,
       // 旧映射没有 routeBase/routeSystem 时由调用方按当前请求补齐；两处都没有则留空，
@@ -384,6 +449,10 @@ export class SessionCoordinator {
       cwd: live.cwd,
       sentCount: live.sentCount,
       sentHash: live.sentHash,
+      ...(live.coreSentCount !== undefined && live.coreSentHash !== undefined
+        ? { coreSentCount: live.coreSentCount, coreSentHash: live.coreSentHash }
+        : {}),
+      ...(live.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...live.sentDeveloperDigests] }),
       outputHash: live.outputHash ?? outputHash([]),
       route: live.route,
       ...(live.routeBase === undefined ? {} : { routeBase: live.routeBase }),
@@ -413,6 +482,9 @@ export class SessionCoordinator {
     if (this.#live.get(live.key) !== live) return
     live.sentCount = options.messages.length
     live.sentHash = prefixHash(options.messages)
+    live.coreSentCount = coreMessages(options.messages).length
+    live.coreSentHash = corePrefixHash(options.messages)
+    live.sentDeveloperDigests = developerMessageDigests(options.messages)
     live.outputHash = outputHash(emitted)
     live.systemDigest = systemMessagesDigest(options.messages)
     if (outcome === 'cancelled') {
@@ -441,6 +513,10 @@ export class SessionCoordinator {
       cwd: live.cwd,
       sentCount: live.sentCount,
       sentHash: live.sentHash,
+      ...(live.coreSentCount !== undefined && live.coreSentHash !== undefined
+        ? { coreSentCount: live.coreSentCount, coreSentHash: live.coreSentHash }
+        : {}),
+      ...(live.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...live.sentDeveloperDigests] }),
       outputHash: hash,
       route: live.route,
       ...(live.routeBase === undefined ? {} : { routeBase: live.routeBase }),
