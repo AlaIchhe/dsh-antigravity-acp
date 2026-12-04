@@ -4,6 +4,10 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.6 · 2026-12-04（补发带 npm Provenance 溯源证明的正式版）
+
+- **发布修正**：源码与功能同 `1.3.5`，由 GitHub Actions（`.github/workflows/publish.yml`）全自动执行 `npm publish --provenance` 重新发布，补齐 npm SLSA provenance 溯源证明。
+
 ## 1.3.5 · 2026-12-04（上游执行器报错按步拦截与防漂移、工具约束保真 #12 与 offload 图片只读白名单 #13）
 
 - **修复：上游执行器报错漏检与模型静默漂移**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
