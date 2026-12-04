@@ -4,7 +4,7 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
-## 1.3.5-rc.1 · 2026-12-04（预发布：上游执行器报错按步拦截与防漂移、工具约束保真 #12 与 offload 图片只读白名单 #13）
+## 1.3.5 · 2026-12-04（上游执行器报错按步拦截与防漂移、工具约束保真 #12 与 offload 图片只读白名单 #13）
 
 - **修复：上游执行器报错漏检与模型静默漂移**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
   - `describeUpstreamErrorNotice` 新增识别单行 `⚠ agent executor error: ...`（含 `unknown model key ...: model not found` 中文诊断），并将正文与工具调用追踪从整轮细化至当前步（`resume()` 归档上一步 `toolCallId`，忽略工具回喂后补发的 `tool_call_update(completed)`），修复多步工具调用后上游报错被当作正常回复 `completed` 吞掉的问题。
