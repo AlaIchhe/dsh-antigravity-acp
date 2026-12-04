@@ -32,3 +32,9 @@ npm run check       # 顺序执行 typecheck → build → test
 ```console
 AGY_REAL_ACP=1 npx vitest run tests/integration-real-agent.test.ts tests/real-usage-accounting.test.ts
 ```
+
+## 发布
+
+- 本仓库通过 [`.github/workflows/publish.yml`](../.github/workflows/publish.yml) 自动发布到 npm 并附带 SLSA `--provenance` 溯源证明：推送匹配 `package.json` 版本号的 `v*` 标签（例如 `v1.3.6` 或预发布 `v1.3.6-rc.1`）后，CI 会自动校验标签版本、运行 `npm run check`，并按版本号是否含预发布后缀自动选择 `latest` 或对应 dist-tag（如 `rc`）发布。
+- **不要在本地手动执行 `npm publish`**，否则会与 CI 触发的发布产生 `E409` 竞态冲突，且发出的包缺少 provenance 证明。`package.json` 已通过 `prepublishOnly` 护栏默认拦截非 CI 环境的 `npm publish`（仅在应急时可显式传 `ALLOW_LOCAL_PUBLISH=1` 覆盖）。
+- 标准发版流程：更新 `package.json`、`package-lock.json` 与 `docs/changelog.md` → 本地验证通过 → 提交并打 annotated tag `v<version>` → `git push origin main v<version>` → 等待 `Publish package` workflow 通过后创建 GitHub Release。

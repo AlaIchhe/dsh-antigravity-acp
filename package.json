@@ -61,7 +61,8 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
-    "check": "npm run typecheck && npm run build && npm run test"
+    "check": "npm run typecheck && npm run build && npm run test",
+    "prepublishOnly": "node -e \"if (process.env.GITHUB_ACTIONS !== 'true' && process.env.ALLOW_LOCAL_PUBLISH !== '1') { console.error('Refusing local npm publish: push a v* git tag to let .github/workflows/publish.yml publish with provenance (or set ALLOW_LOCAL_PUBLISH=1 to override).'); process.exit(1); }\""
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.4 <5",
