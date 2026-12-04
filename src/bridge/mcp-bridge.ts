@@ -19,7 +19,10 @@ import type { McpServer as AcpMcpServer } from '@agentclientprotocol/sdk'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import {
   BRIDGE_ROUTER_TOOL_NAME,
+  BRIDGE_SCHEMA_TOOL_NAME,
   MCP_TOOL_ALWAYS_LOAD_META,
+  formatFullToolSchema,
+  formatMissingParameterHints,
   inspectToolArguments,
   planExposedTools,
   renderToolSignature,
@@ -623,6 +626,43 @@ export class McpToolBridge {
     }
   }
 
+  #describeToolsLocally(scope: BridgeScope, rawNames: readonly string[]): CallToolResult {
+    const cleaned = rawNames
+      .map((item) => item.trim().replace(ROUTER_PREFIX_RE, ''))
+      .filter((item) => item.length > 0)
+      .slice(0, 10)
+    if (cleaned.length === 0) {
+      return {
+        content: [{
+          type: 'text',
+          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: 请至少传入 1 个 DSH 工具短名（见 <dsh-tool-signatures>）。`,
+        }],
+        isError: true,
+      }
+    }
+    const found: string[] = []
+    const unknown: string[] = []
+    for (const targetName of cleaned) {
+      const tool = scope.tools.find((item) => item.name === targetName)
+      if (tool) found.push(formatFullToolSchema(tool))
+      else unknown.push(targetName)
+    }
+    if (found.length === 0) {
+      return {
+        content: [{
+          type: 'text',
+          text: `${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${unknown.join(', ')}（请对照 <dsh-tool-signatures> 中的准确工具短名）`,
+        }],
+        isError: true,
+      }
+    }
+    const suffix = unknown.length > 0 ? `\n\n未找到以下工具：${unknown.join(', ')}` : ''
+    return {
+      content: [{ type: 'text', text: `${found.join('\n\n')}${suffix}` }],
+      isError: false,
+    }
+  }
+
   #parkCall(
     scope: BridgeScope,
     name: string,
@@ -637,11 +677,27 @@ export class McpToolBridge {
       })
     }
 
+    // 合成只读工具 `dsh_tool_schema`：桥侧本地返回未压缩原始 schema，不转交 DSH、不触发审批。
+    const isSyntheticInspector = name === BRIDGE_SCHEMA_TOOL_NAME
+      && !scope.tools.some((tool) => tool.name === BRIDGE_SCHEMA_TOOL_NAME)
+    if (isSyntheticInspector) {
+      const rawList = Array.isArray(args?.names)
+        ? args.names.filter((item): item is string => typeof item === 'string')
+        : typeof args?.name === 'string'
+          ? [args.name]
+          : []
+      return Promise.resolve(this.#describeToolsLocally(scope, rawList))
+    }
+
     let resolvedName = name
     let resolvedArgs: Record<string, unknown> = args ?? {}
     const isSyntheticRouter = name === BRIDGE_ROUTER_TOOL_NAME
       && !scope.tools.some((tool) => tool.name === BRIDGE_ROUTER_TOOL_NAME)
     if (isSyntheticRouter) {
+      if (args?.describe === true) {
+        const rawName = typeof args.name === 'string' ? args.name : ''
+        return Promise.resolve(this.#describeToolsLocally(scope, rawName ? [rawName] : []))
+      }
       const unwrapped = this.#unwrapRouterCall(scope, args)
       if (!unwrapped.ok) {
         return Promise.resolve({
@@ -662,10 +718,11 @@ export class McpToolBridge {
     }
     const { missing } = inspectToolArguments(tool, resolvedArgs)
     if (missing.length > 0) {
+      const hints = formatMissingParameterHints(tool, missing)
       return Promise.resolve({
         content: [{
           type: 'text',
-          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${resolvedName} 缺少必填参数 ${safeKeyNames(missing).join(', ')}。正确签名：${renderToolSignature(tool)}。请补齐后重新调用。`,
+          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${resolvedName} 缺少必填参数 ${safeKeyNames(missing).join(', ')}。正确签名：${renderToolSignature(tool)}。${hints}\n请补齐后重新调用。`,
         }],
         isError: true,
       })

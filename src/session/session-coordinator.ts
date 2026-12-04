@@ -12,6 +12,7 @@
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { AgentLink } from '../protocol/agent-link.js'
+import { findModelSelector } from './model-router.js'
 import {
   coreMessages,
   corePrefixHash,
@@ -58,6 +59,8 @@ export interface LiveSession {
   cancelled?: boolean
   /** 仅内存态：当前 ACP 会话最近一次观测到的 `configOptions`（供复用轮原位切换模型/思考档位）。 */
   configOptions?: readonly SessionConfigOption[]
+  /** 仅内存态：上游模型目录短暂收缩或报错后置位，下次复用前强制重发 `session/set_config_option` 防止静默漂移。 */
+  configDirty?: boolean
   /** 仅内存态：该 ACP 会话连续以 error 结束的次数，达到阈值后放弃复用。 */
   consecutiveErrors?: number
 }
@@ -434,6 +437,39 @@ export class SessionCoordinator {
     live.routeBase = routeBaseFingerprint(options)
     live.routeSystem = routeSystemFingerprint(options)
     if (configOptions !== undefined) live.configOptions = configOptions
+    delete live.configDirty
+  }
+
+  /** 标记指定共享链路上的内存会话需在下次复用前强制重发 `session/set_config_option`。 */
+  markLinkConfigDirty(link: AgentLink): number {
+    let count = 0
+    for (const item of this.#live.values()) {
+      if (item.link === link) {
+        item.configDirty = true
+        count += 1
+      }
+    }
+    return count
+  }
+
+  /** 当某次 `session/new` / `session/resume` 返回的模型列表不再包含某活跃会话所选模型时，标记其需强制校准配置。 */
+  markLinkConfigDirtyIfModelMissing(
+    link: AgentLink,
+    advertised: readonly SessionConfigOption[] | null | undefined,
+  ): number {
+    const selector = findModelSelector(advertised)
+    if (!selector || selector.options.length === 0) return 0
+    const available = new Set(selector.options.map((opt) => opt.value))
+    let count = 0
+    for (const item of this.#live.values()) {
+      if (item.link !== link) continue
+      const activeModel = findModelSelector(item.configOptions)?.currentValue
+      if (activeModel && !available.has(activeModel)) {
+        item.configDirty = true
+        count += 1
+      }
+    }
+    return count
   }
 
   /**

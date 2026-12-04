@@ -52,7 +52,7 @@ import {
   lastAssistantFromOtherProvider,
 } from '../src/session/transcript.js'
 import { parsePromptTranscript } from './helpers/transcript-parser.js'
-import { describeUpstreamErrorNotice } from '../src/session/turn-runner.js'
+import { AGY_TURN_ERROR, PromptTurn, describeUpstreamErrorNotice } from '../src/session/turn-runner.js'
 import { TurnUsageAccounting } from '../src/session/usage-accounting.js'
 
 const dirs: string[] = []
@@ -1478,5 +1478,282 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(host.continuation.isHostContext(rawUserInput)).toBe(false)
     expect(host.continuation.accepts({ ...step3Opts, messages: [...step3Opts.messages, humanInterrupt] }, 1)).toBe(false)
     expect(host.continuation.accepts({ ...step3Opts, messages: [...step3Opts.messages, rawUserInput] }, 1)).toBe(false)
+  })
+
+  it('catches agent executor error notice after a prior step tool call even when tool_call_update(completed) arrives after resume()', async () => {
+    let resolvePrompt!: (resp: { stopReason: 'end_turn' }) => void
+    const promptPromise = new Promise<{ stopReason: 'end_turn' }>((resolve) => {
+      resolvePrompt = resolve
+    })
+    const fakeLink = {
+      prompt: () => promptPromise,
+      cancel: async () => undefined,
+    }
+    const pending = new Set<string>(['dsh-tools-137'])
+    const fakeBridge = {
+      hasPending: (id: string) => pending.has(id),
+      deliverResults: async (results: Array<{ callId: string }>) => {
+        for (const r of results) pending.delete(r.callId)
+      },
+      exposedToolSchemas: () => [],
+      exposedToolNames: () => [],
+    }
+    const terminations: Array<{ reason: string; clean?: boolean }> = []
+    const turn = new PromptTurn('acp-step-err', {
+      link: fakeLink as never,
+      bridge: fakeBridge as never,
+      bridgeOwner: 'owner-1',
+      promptTimeoutMs: 60_000,
+      parkSettleMs: 5,
+      onTerminate: (reason, info) => terminations.push({ reason, clean: info?.clean }),
+    })
+
+    turn.startPrompt([{ type: 'text', text: 'filter tags' }])
+    // Step 1: 模型发起工具调用并 park
+    turn.handleSessionUpdate({
+      sessionId: 'acp-step-err',
+      update: { sessionUpdate: 'tool_call', toolCallId: 'acp-tc-1', title: 'bash', status: 'pending' },
+    } as never)
+    turn.handleParkedCall({ callId: 'dsh-tools-137', name: 'bash', arguments: '{"command":"echo ok"}' })
+
+    const step1Chunks: Array<{ type: string; reason?: unknown }> = []
+    for (;;) {
+      const chunk = await turn.nextChunk()
+      if (!chunk) break
+      step1Chunks.push(chunk)
+    }
+    expect(step1Chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+
+    // Step 2: 宿主回喂工具结果后，agy 先发回 Step 1 工具的 completed 更新，随后执行器报错并以 end_turn 收尾
+    turn.resume()
+    await turn.deliverToolResults([{ callId: 'dsh-tools-137', text: 'ok', isError: false }])
+    turn.handleSessionUpdate({
+      sessionId: 'acp-step-err',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'acp-tc-1', status: 'completed' },
+    } as never)
+    turn.handleSessionUpdate({
+      sessionId: 'acp-step-err',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found\n',
+        },
+      },
+    } as never)
+    resolvePrompt({ stopReason: 'end_turn' })
+
+    const step2Chunks: Array<{ type: string; reason?: { kind: string; failure?: { code: string; message: string } } }> = []
+    for (;;) {
+      const chunk = await turn.nextChunk()
+      if (!chunk) break
+      step2Chunks.push(chunk as never)
+    }
+    const finish = step2Chunks.at(-1)
+    expect(finish?.type).toBe('finish')
+    expect(finish?.reason?.kind).toBe('error')
+    expect(finish?.reason?.failure?.code).toBe(AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE)
+    expect(finish?.reason?.failure?.message).toContain('MODEL_PLACEHOLDER_M532')
+    expect(terminations).toHaveLength(1)
+    expect(terminations[0]?.clean).toBe(true)
+  })
+
+  it('forces session/set_config_option on reuse after upstream model-not-found or shrunken model list to prevent silent model drift', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-model-drift-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let handlersRef: { onSessionUpdate: (n: unknown) => void } | undefined
+    let newSessionCalls = 0
+    let degraded = false
+    let failNextChatWithModelNotFound = false
+    let activeModelOnServer = 'gemini-4-neon'
+    let activeEffortOnServer = 'high'
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = []
+
+    const makeOpts = (model: string, effort: string, shrink: boolean): SessionConfigOption[] => [
+      {
+        type: 'select',
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        currentValue: model,
+        options: shrink
+          ? [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }]
+          : [
+              { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+            ],
+      },
+      {
+        type: 'select',
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        currentValue: effort,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ]
+
+    const fakeLink = {
+      closed: false,
+      setHandlers: (h: unknown) => { handlersRef = h as { onSessionUpdate: (n: unknown) => void } },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      newSession: async () => {
+        newSessionCalls += 1
+        const defaultModel = degraded ? 'gemini-4-hydrogen' : 'gemini-4-neon'
+        if (degraded) activeModelOnServer = 'gemini-4-hydrogen'
+        return {
+          sessionId: `acp-drift-${newSessionCalls}`,
+          configOptions: makeOpts(defaultModel, 'high', degraded),
+        }
+      },
+      resumeSession: async (params: { sessionId: string }) => ({
+        sessionId: params.sessionId,
+        configOptions: makeOpts(activeModelOnServer, activeEffortOnServer, degraded),
+      }),
+      setConfigOption: async (params: { sessionId: string; configId: string; value: string }) => {
+        setConfigCalls.push(params)
+        if (degraded && params.configId === 'model' && params.value === 'gemini-4-neon') {
+          throw new Error('ACP 请求被拒绝 (session/set_config_option): Unknown model ID: gemini-4-neon')
+        }
+        if (params.configId === 'model') activeModelOnServer = params.value
+        if (params.configId === 'thought_level') activeEffortOnServer = params.value
+        return { configOptions: makeOpts(activeModelOnServer, activeEffortOnServer, degraded) }
+      },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined,
+      prompt: async (params: { sessionId: string }) => {
+        if (failNextChatWithModelNotFound) {
+          failNextChatWithModelNotFound = false
+          activeModelOnServer = 'gemini-4-hydrogen'
+          handlersRef?.onSessionUpdate({
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found\n',
+              },
+            },
+          })
+          return { stopReason: 'end_turn' as const }
+        }
+        handlersRef?.onSessionUpdate({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `ok:${activeModelOnServer}:${activeEffortOnServer}` },
+          },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    }
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (handlers) => {
+        handlersRef = handlers as { onSessionUpdate: (n: unknown) => void }
+        return fakeLink as never
+      },
+      recycleLink: async () => undefined,
+      resolveAccount: () => ({ id: 'primary', revision: 1 }),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let finishReason: { kind: string; failure?: { code: string; message: string } } | undefined
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishReason = chunk.reason as never
+      }
+      return { blocks, finishReason }
+    }
+
+    const sid = 'dsh-drift-1' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn-1' }], source: { kind: 'user' } })
+    const r1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1],
+    })
+    expect(r1.finishReason?.kind).toBe('stop')
+    expect(r1.blocks[0]).toEqual({ type: 'text', text: 'ok:gemini-4-neon:high' })
+    expect(setConfigCalls).toHaveLength(0)
+
+    // 场景 A：后台 one-shot（如 session-title / timeline）触发 session/new 时上游列表短暂收缩为 count=1（缺 gemini-4-neon）
+    degraded = true
+    await expect(run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      purpose: 'session-title',
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'summarize' }], source: { kind: 'user' } })],
+    })).rejects.toThrow('Unknown model ID: gemini-4-neon')
+
+    // 随后上游恢复完整模型列表，但主会话服务端状态已漂移到 gemini-4-hydrogen；
+    // 复用主会话时即使本地缓存仍是 gemini-4-neon，也必须强制重发 session/set_config_option 拉回！
+    degraded = false
+    const a1 = createAssistantMessage({ content: r1.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn-2' }], source: { kind: 'user' } })
+    setConfigCalls.length = 0
+    const r2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2],
+    })
+    expect(r2.finishReason?.kind).toBe('stop')
+    expect(r2.blocks[0]).toEqual({ type: 'text', text: 'ok:gemini-4-neon:high' })
+    expect(setConfigCalls).toEqual([
+      { sessionId: 'acp-drift-1', configId: 'model', value: 'gemini-4-neon' },
+      { sessionId: 'acp-drift-1', configId: 'thought_level', value: 'high' },
+    ])
+
+    // 场景 B：主会话自身在回合中遭遇 ⚠ agent executor error: ... unknown model key MODEL_PLACEHOLDER_M532: model not found
+    // 必须按 AGY_UPSTREAM_ERROR_NOTICE 失败收尾，且下一轮「继续」复用时强制重发 set_config_option 拉回原模型
+    const a2 = createAssistantMessage({ content: r2.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'turn-3' }], source: { kind: 'user' } })
+    failNextChatWithModelNotFound = true
+    setConfigCalls.length = 0
+    const r3 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3],
+    })
+    expect(r3.finishReason?.kind).toBe('error')
+    expect(r3.finishReason?.failure?.code).toBe(AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE)
+
+    const u4 = createUserMessage({ content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } })
+    setConfigCalls.length = 0
+    const r4 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3, u4],
+    })
+    expect(r4.finishReason?.kind).toBe('stop')
+    expect(r4.blocks[0]).toEqual({ type: 'text', text: 'ok:gemini-4-neon:high' })
+    expect(setConfigCalls).toEqual([
+      { sessionId: 'acp-drift-1', configId: 'model', value: 'gemini-4-neon' },
+      { sessionId: 'acp-drift-1', configId: 'thought_level', value: 'high' },
+    ])
+
+    await adapter.dispose()
+    await store.close()
   })
 })

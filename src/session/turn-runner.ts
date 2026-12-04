@@ -18,7 +18,7 @@ import type {
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import type { BridgeParkedCall, BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
-import { describePermissionRequest, parsePermissionHandoff } from './permission.js'
+import { describePermissionRequest, matchOffloadedMediaRead, parsePermissionHandoff } from './permission.js'
 import type { PermissionDiagnostic } from './permission.js'
 import { inspectToolArguments, safeKeyNames } from './tool-args.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
@@ -53,6 +53,8 @@ export interface PromptTurnOptions {
   promptTimeoutMs: number
   parkSettleMs: number
   oneShot?: boolean
+  /** 允许原生 `read_file` 仅读取本会话 offload 图片时的 `brain` 根目录白名单（Issue #13）。 */
+  allowedBrainRoots?: readonly string[]
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean }): void
@@ -60,6 +62,7 @@ export interface PromptTurnOptions {
   onNativeRefusal?(info: { kind: 'permission' | 'request'; detail: string; count: number }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
   onBridgePermission?(tool: string): void
+  onOffloadedMediaPermission?(path: string): void
   onArgumentIssues?(info: { tool: string; missing: string[]; unknown: string[]; unknownCount: number }): void
 }
 
@@ -71,6 +74,7 @@ export class PromptTurn {
   readonly #promptTimeoutMs: number
   readonly #parkSettleMs: number
   readonly #oneShot: boolean
+  readonly #allowedBrainRoots: readonly string[]
   readonly #queue: StreamChunk[] = []
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
@@ -90,14 +94,17 @@ export class PromptTurn {
   #abortCleanup: (() => void) | undefined
   #terminated = false
   #hasOutput = false
+  #hasDeliveredImage = false
   #nativeRefusals = 0
-  readonly #textParts: string[] = []
-  #toolCallSeen = false
+  #stepTextParts: string[] = []
+  #stepToolCallSeen = false
+  readonly #stepToolCallIds = new Set<string>()
+  readonly #priorStepToolCallIds = new Set<string>()
   readonly #permissionIds = new Set<string>()
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
-    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onArgumentIssues'
+    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onOffloadedMediaPermission' | 'onArgumentIssues'
   >
 
   constructor(sessionId: string, options: PromptTurnOptions) {
@@ -108,6 +115,7 @@ export class PromptTurn {
     this.#promptTimeoutMs = options.promptTimeoutMs
     this.#parkSettleMs = options.parkSettleMs
     this.#oneShot = options.oneShot === true
+    this.#allowedBrainRoots = options.allowedBrainRoots ?? []
     this.#callbacks = options
   }
 
@@ -156,6 +164,19 @@ export class PromptTurn {
       this.#permissionIds.add(request.toolCall.toolCallId)
       this.#reportArgumentIssues(handoff)
       this.#callbacks.onBridgePermission?.(handoff.name)
+      return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
+    }
+    const offloadedMediaPath = allowance
+      ? matchOffloadedMediaRead(request, {
+          sessionId: this.sessionId,
+          hasDeliveredImage: this.#hasDeliveredImage,
+          allowedBrainRoots: this.#allowedBrainRoots,
+        })
+      : undefined
+    if (offloadedMediaPath && allowance) {
+      if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
+      this.#permissionIds.add(request.toolCall.toolCallId)
+      this.#callbacks.onOffloadedMediaPermission?.(offloadedMediaPath)
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
     this.#reportPermissionDiagnostic(request)
@@ -207,6 +228,13 @@ export class PromptTurn {
     this.#producerDone = false
     this.#nextIndex = 0
     this.#open = undefined
+    // 将上一步出现过的工具调用 ID 归档，防止回喂工具结果后 agent 补发的 `tool_call_update(completed)`
+    // 误把当前步的 `#stepToolCallSeen` 置位，导致本步伪正文上游错误漏检。
+    for (const id of this.#stepToolCallIds) this.#priorStepToolCallIds.add(id)
+    for (const id of this.#permissionIds) this.#priorStepToolCallIds.add(id)
+    this.#stepToolCallIds.clear()
+    this.#stepToolCallSeen = false
+    this.#stepTextParts = []
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
     if (signal) this.#attachAbort(signal)
@@ -227,6 +255,9 @@ export class PromptTurn {
       if (!this.#bridge.hasPending(result.callId)) {
         throw new Error(`${AGY_TURN_ERROR.NO_PENDING_TOOL_CALL}: 本回合没有等待回喂的工具调用 ${result.callId}`)
       }
+    }
+    if (results.some((result) => result.content?.some((block) => block.type === 'image'))) {
+      this.#hasDeliveredImage = true
     }
     await this.#bridge.deliverResults(results)
     this.#promptTimer?.resume()
@@ -368,7 +399,7 @@ export class PromptTurn {
       return
     }
     if (response.stopReason === 'end_turn') {
-      const notice = describeUpstreamErrorNotice(this.#textParts.join(''), this.#toolCallSeen)
+      const notice = describeUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)
       if (notice !== undefined) {
         this.#fail({ code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: notice }, true)
         return
@@ -434,9 +465,15 @@ export class PromptTurn {
         return
       }
       case 'tool_call':
-      case 'tool_call_update':
-        this.#toolCallSeen = true
+      case 'tool_call_update': {
+        const toolCallId = 'toolCallId' in update && typeof update.toolCallId === 'string'
+          ? update.toolCallId
+          : undefined
+        if (toolCallId !== undefined && this.#priorStepToolCallIds.has(toolCallId)) return
+        if (toolCallId !== undefined) this.#stepToolCallIds.add(toolCallId)
+        this.#stepToolCallSeen = true
         return
+      }
       default:
         return
     }
@@ -449,7 +486,7 @@ export class PromptTurn {
     }
     const text = renderContentText(content)
     if (text === undefined) return
-    if (blockType === 'text') this.#textParts.push(text)
+    if (blockType === 'text') this.#stepTextParts.push(text)
     if (blockType === 'text' && text.trim().length > 0) this.#hasOutput = true
     if (this.#open && (this.#open.blockType !== blockType || this.#open.messageId !== messageId)) {
       this.closeOpenBlock()
@@ -466,7 +503,7 @@ export class PromptTurn {
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
     this.#hasOutput = true
-    this.#toolCallSeen = true
+    this.#stepToolCallSeen = true
     this.closeOpenBlock()
     const index = this.#nextIndex++
     this.#push({ type: 'block-start', index, blockType: 'tool-call' })
@@ -500,10 +537,24 @@ export class PromptTurn {
   }
 }
 
+export function isModelNotFoundErrorText(text: string): boolean {
+  return /unknown model key\s+\S+\s*:\s*model not found|Unknown model ID\b/i.test(text)
+}
+
 export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
   if (toolCallSeen) return undefined
   if (/^\s*⚠\s*Verification Required\s*$/i.test(text)) {
     return '上游返回了「⚠ Verification Required」，当前 Google 账号需要完成验证后才能继续对话；请在设置页点击刷新额度获取验证链接，或直接在浏览器完成账号验证后重试'
+  }
+  const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*$/i.exec(text)
+  if (executorMatch !== null) {
+    const rawDetail = executorMatch[1] ?? ''
+    const detail = rawDetail.length > 200 ? `${rawDetail.slice(0, 200)}…` : rawDetail
+    if (isModelNotFoundErrorText(rawDetail)) {
+      return `上游执行器报错（${detail}）：常驻 ACP 进程的模型目录缓存短暂缺失当前模型，本步未产生有效回复；请稍后重试或新开会话`
+    }
+    return `上游执行器报错并结束了本轮，正文只有这条通告：${detail}`
+      + ' 上游失败被 agent 当成正文返回，本轮没有任何产出；请稍后重试'
   }
   const match = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
   if (match === null) return undefined

@@ -106,6 +106,8 @@ export async function applySessionSelection(input: {
   configOptions: readonly SessionConfigOption[] | null | undefined
   model: string
   effort?: { toString(): string }
+  /** 为 true 时即使本地缓存的 `currentValue` 一致，也强制重发 `session/set_config_option` 以纠正上游静默漂移。 */
+  force?: boolean
   signal?: AbortSignal
   log?: { info(msg: string): void; warn(msg: string, err?: unknown): void }
   /** 每次 `session/set_config_option` 返回新 `configOptions` 时立即回调，防止模型切换成功但档位校验失败时状态漂移。 */
@@ -117,8 +119,8 @@ export async function applySessionSelection(input: {
     throw new LlmError('ACP 会话未声明 model 配置选择器，无法设置模型', AGY_ROUTING_ERROR.NO_MODEL_SELECTOR)
   }
 
-  // 1. 选模型（若当前会话值已一致则跳过无谓往返）。
-  if (modelSelector.currentValue !== input.model) {
+  // 1. 选模型（若当前会话值已一致且未要求强制同步则跳过无谓往返）。
+  if (input.force === true || modelSelector.currentValue !== input.model) {
     const resp = await input.link.setConfigOption(
       { sessionId: input.sessionId, configId: modelSelector.configId, value: input.model },
       { signal: input.signal },
@@ -153,7 +155,7 @@ export async function applySessionSelection(input: {
         AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
       )
     }
-    if (thoughtSelector.currentValue !== requestedEffort) {
+    if (input.force === true || thoughtSelector.currentValue !== requestedEffort) {
       const resp = await input.link.setConfigOption(
         { sessionId: input.sessionId, configId: thoughtSelector.configId, value: requestedEffort },
         { signal: input.signal },

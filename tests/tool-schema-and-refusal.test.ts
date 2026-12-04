@@ -2,6 +2,9 @@
  * Schema 兼容性清洗（RE2 / 数组 items / $ref / allOf / oneOf / const / 装饰键）、
  * 二分水位契约保护与账号拒绝分类的单元测试。
  */
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/session/tool-schema.js'
@@ -12,7 +15,9 @@ import {
   planExposedTools,
 } from '../src/session/tool-args.js'
 import { classifyAgyAccountRefusal, extractVerificationUrl, fetchAgyUsage } from '../src/runtime/agy-cli.js'
-import { describeUpstreamErrorNotice } from '../src/session/turn-runner.js'
+import { matchOffloadedMediaRead } from '../src/session/permission.js'
+import { OFFLOADED_MEDIA_HINT_TEXT, buildToolResultContent } from '../src/session/transcript.js'
+import { PromptTurn, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
 
 describe('tool-schema compatibility sanitizer', () => {
   it('rewrites JS Unicode escapes and named groups to RE2, and drops non-RE2 lookarounds/backrefs', () => {
@@ -271,8 +276,160 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(usageRes.error?.message).toContain('403 #3501')
   })
 
-  it('detects bare Verification Required banner in turn-runner when no tool call happened', () => {
+  it('detects bare Verification Required and agent executor error banners in turn-runner when no tool call happened in the current step', () => {
     expect(describeUpstreamErrorNotice('⚠ Verification Required', false)).toContain('Verification Required')
     expect(describeUpstreamErrorNotice('⚠ Verification Required', true)).toBeUndefined()
+
+    const modelErr = '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found\n'
+    expect(describeUpstreamErrorNotice(modelErr, false)).toContain('MODEL_PLACEHOLDER_M532')
+    expect(describeUpstreamErrorNotice(modelErr, false)).toContain('模型目录缓存')
+    expect(describeUpstreamErrorNotice(modelErr, true)).toBeUndefined()
+    expect(isModelNotFoundErrorText(modelErr)).toBe(true)
+    expect(isModelNotFoundErrorText('ACP 请求被拒绝 (session/set_config_option): Unknown model ID: gemini-4-neon')).toBe(true)
+
+    expect(describeUpstreamErrorNotice('⚠ agent executor error: context deadline exceeded', false)).toContain('context deadline exceeded')
+    // 含多行正常回复时不得误杀
+    expect(describeUpstreamErrorNotice('⚠ agent executor error: foo\n这是正文解释', false)).toBeUndefined()
+  })
+
+  it('Issue #13: enforces four-layer whitelist for native read_file on offloaded media and appends read hint for image tool results', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-offload-perm-'))
+    try {
+      const sid = 'sess-img-1234'
+      const brainRoot = join(tmp, '.gemini', 'antigravity-cli', 'brain')
+      const stepDir = join(brainRoot, sid, '.system_generated', 'steps', '7')
+      mkdirSync(stepDir, { recursive: true })
+      const validImg = join(stepDir, 'media_0.png')
+      writeFileSync(validImg, Buffer.from([137, 80, 78, 71]))
+      const secretFile = join(tmp, 'secret.png')
+      writeFileSync(secretFile, Buffer.from('top-secret'))
+      const symlinkImg = join(stepDir, 'media_1.png')
+      symlinkSync(secretFile, symlinkImg)
+
+      const makeReq = (name: string, path: string, kind: 'read' | 'edit' = 'read') => ({
+        sessionId: sid,
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+        ],
+        toolCall: {
+          toolCallId: `tc-${Math.random()}`,
+          name,
+          kind,
+          title: `File ${path}`,
+          locations: [{ path }],
+          rawInput: { Path: path },
+        },
+      })
+
+      // 1. 未回传过图片前一律拒绝
+      expect(matchOffloadedMediaRead(makeReq('read_file', validImg), {
+        sessionId: sid,
+        hasDeliveredImage: false,
+        allowedBrainRoots: [brainRoot],
+      })).toBeUndefined()
+
+      // 2. 回传过图片后，本会话 steps/*/media_*.png 放行（含 file:// 前缀与 Windows 路径）
+      expect(matchOffloadedMediaRead(makeReq('read_file', validImg), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBe(validImg)
+      expect(matchOffloadedMediaRead(makeReq('read_file', `file://${validImg}`), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBe(validImg)
+      expect(matchOffloadedMediaRead(
+        makeReq('view_file', `file:///C:/Users/Alice/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/3/media_0.jpg`),
+        {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: ['C:\\Users\\Alice\\.gemini\\antigravity-cli\\brain'],
+        },
+      )).toBeDefined()
+
+      // 3. 安全边界：软链逃逸 / 路径穿越 / 跨会话 / 非图片 / 写工具全部拒绝
+      expect(matchOffloadedMediaRead(makeReq('read_file', symlinkImg), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBeUndefined()
+      expect(matchOffloadedMediaRead(makeReq('read_file', join(stepDir, '..', '..', '..', '..', '..', 'secret.png')), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBeUndefined()
+      expect(matchOffloadedMediaRead(makeReq('read_file', join(brainRoot, 'other-sess', '.system_generated', 'steps', '1', 'media_0.png')), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBeUndefined()
+      expect(matchOffloadedMediaRead(makeReq('read_file', join(stepDir, 'output.txt')), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBeUndefined()
+      expect(matchOffloadedMediaRead(makeReq('write_file', validImg, 'edit'), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBeUndefined()
+
+      // 4. PromptTurn 门控联动：未 deliver 图片时拒，deliver 图片后放行，其它路径仍拒
+      const pending = new Set<string>(['call-img'])
+      const approvedMedia: string[] = []
+      const turn = new PromptTurn(sid, {
+        link: { prompt: () => new Promise(() => undefined), cancel: async () => undefined } as never,
+        bridge: {
+          hasPending: (id: string) => pending.has(id),
+          deliverResults: async () => { pending.clear() },
+          exposedToolSchemas: () => [],
+          exposedToolNames: () => [],
+        } as never,
+        bridgeOwner: 'owner-img',
+        promptTimeoutMs: 60_000,
+        parkSettleMs: 5,
+        allowedBrainRoots: [brainRoot],
+        onOffloadedMediaPermission: (p) => approvedMedia.push(p),
+        onTerminate: () => undefined,
+      })
+
+      expect(turn.handleRequestPermission(makeReq('read_file', validImg))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+      await turn.deliverToolResults([{
+        callId: 'call-img',
+        text: 'image returned',
+        content: [{ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }],
+        isError: false,
+      }])
+      expect(turn.handleRequestPermission(makeReq('read_file', validImg))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow' },
+      })
+      expect(approvedMedia).toEqual([validImg])
+      expect(turn.handleRequestPermission(makeReq('read_file', secretFile))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+      turn.dispose()
+
+      // 5. buildToolResultContent 仅在包含图像块时附带读图提示
+      const pngBytes = new Uint8Array([137, 80, 78, 71])
+      const ref = { attachmentId: 'att-1', mediaType: 'image/png' as const, bytes: pngBytes.byteLength, width: 1, height: 1 }
+      const withImg = await buildToolResultContent(
+        [{ type: 'image', attachment: ref } as never],
+        {
+          supported: true,
+          readImage: async () => ({ ref, data: pngBytes }) as never,
+        },
+      )
+      expect(withImg.some((b) => b.type === 'image')).toBe(true)
+      expect(withImg.some((b) => b.type === 'text' && b.text === OFFLOADED_MEDIA_HINT_TEXT)).toBe(true)
+
+      const textOnly = await buildToolResultContent([{ type: 'text', text: 'hello' }], { supported: true })
+      expect(textOnly).toEqual([{ type: 'text', text: 'hello' }])
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

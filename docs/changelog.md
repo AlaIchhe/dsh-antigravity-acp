@@ -4,6 +4,19 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.5-rc.1 · 2026-12-04（预发布：上游执行器报错按步拦截与防漂移、工具约束保真 #12 与 offload 图片只读白名单 #13）
+
+- **修复：上游执行器报错漏检与模型静默漂移**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - `describeUpstreamErrorNotice` 新增识别单行 `⚠ agent executor error: ...`（含 `unknown model key ...: model not found` 中文诊断），并将正文与工具调用追踪从整轮细化至当前步（`resume()` 归档上一步 `toolCallId`，忽略工具回喂后补发的 `tool_call_update(completed)`），修复多步工具调用后上游报错被当作正常回复 `completed` 吞掉的问题。
+  - `LiveSession` 新增 `configDirty` 标记，`applySessionSelection` 新增 `force?: boolean`；当同链路出现 `model not found` / `Unknown model ID` 或 `session/new` / `session/resume` 观测到模型目录收缩丢失活跃模型时自动置位，下次复用前强制重发 `session/set_config_option` 校准并核对模型与思考档位，防止续聊静默落在回退模型上。
+- **修复（[#12](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/12)）：工具签名/描述压缩不再丢失关键参数约束**（[src/session/tool-args.ts](../src/session/tool-args.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)）：
+  - `renderType` 补全渲染 `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum` / `multipleOf`、`format` / `minLength` / `maxLength` / `pattern` 与数组 `minItems` / `maxItems`；扩展 `CONTRACT_HINT_RE` 在二分水位削峰时优先保护占位符/格式/取值范围类说明。
+  - `dsh_call_tool` 新增 `describe?: boolean`（传 `{ name, describe: true }` 本地即时返回任意工具未压缩原始描述与参数 schema，不触发 DSH 审批）；未激活溢出路由但水位削峰清空工具描述时自动附带轻量只读 `dsh_tool_schema({ names })`；缺参拦截报错附带缺失字段的原始描述与约束。
+- **修复（[#13](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/13)）：MCP 工具结果图片被 `agy` offload 后支持安全只读查看**（[src/session/permission.ts](../src/session/permission.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - `matchOffloadedMediaRead` 实施四重锁死白名单：仅当本回合已通过 `deliverToolResults` 回传过图像块时，放行原生只读 `read_file` / `view_file` 读取当前账号当前 `acpSessionId` 的 `brain/<sessionId>/.system_generated/steps/<N>/media_<I>.<ext>` 落盘图片（兼容 POSIX 与 Windows `file:///C:/...` URI，`realpathSync` 防软链逃逸与路径穿越）。
+  - 在 `TOOL_POLICY_TEXT` 增加该窄例外并在含图工具结果末尾附带 `OFFLOADED_MEDIA_HINT_TEXT`，仅在模型无法直接看到像素时触发原生只读回看。
+- **断言与验证**：[docs/claims.md](claims.md) 新增实测断言 `#42`、`#43`；[AGENTS.md](../AGENTS.md) 同步登记 `#13` 窄例外边界；离线单测、真机状态机回归（`real-session-core`）及发版前真机集成套件（`integration-real-agent`、`real-usage-accounting`）全量通过。
+
 ## 1.3.4 · 2026-12-04（修复历史注入退休误判死与工具续轮步间宿主消息丢失）
 
 - **修复（[#9](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/9)）：插件批量退休历史注入消息（如 `dsh-mnemon` 快照退休）不再误报 `AGY_SESSION_UNRECOVERABLE` 或触发冷重放与映射死锁**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：

@@ -25,7 +25,7 @@
   - **严禁**引入含硬编码第一方 `client_secret` 或反风控指纹生成器的第三方认证库（如 `@cortexkit/antigravity-auth-core`）；
   - **严禁**做指纹对抗：绝不改写、打散或伪装 DSH/Harness 系统提示字样以绕过上游风控检测，也不修改官方 `agy` 运行时；
   - 账号验证链接（`VALIDATION_REQUIRED`）只允许白名单 `https://accounts.google.com/v3/signin/continue?...` 且 `continue` 精确指向 `developers.google.com/gemini-code-assist/auth/auth_success_gemini`。
-- **安全红线**：ACP `fs`/`terminal`/未知权限请求一律拒绝；子进程一律经 `ctx.subprocess` 并通过 [`src/runtime/process-env.ts`](src/runtime/process-env.ts) 构造最小环境；所有错误与日志经 `redactSensitiveText` 脱敏。
+- **安全红线**：ACP `fs`/`terminal`/未知权限请求一律拒绝（唯一显式窄例外（Issue #13）：当且仅当本回合已向 `agy` 回传过工具图片时，仅放行原生只读 `read_file`/`view_file` 读取当前账号当前 `acpSessionId` 的 `.system_generated/steps/<N>/media_*` 落盘图片，经 `realpathSync` 与 `brain` 根目录锁死防穿越/防软链）；子进程一律经 `ctx.subprocess` 并通过 [`src/runtime/process-env.ts`](src/runtime/process-env.ts) 构造最小环境；所有错误与日志经 `redactSensitiveText` 脱敏。
 - **上游断言**：新增任何对官方 `agy acp` 行为的判断，必须登记到 [`docs/claims.md`](docs/claims.md) 并注明证据等级。
 
 ## 维护约定

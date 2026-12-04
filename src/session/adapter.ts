@@ -12,7 +12,9 @@
  * - 空闲超时后回收进程，后续对话通过 `SessionCoordinator` 自动 `session/resume` 接回。
  */
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { appDataDirOf, geminiDirOf } from '../accounts/isolation.js'
 import type {
   ContentBlock,
   GenerateOptions,
@@ -55,7 +57,7 @@ import {
   lastAssistantFromOtherProvider,
 } from './transcript.js'
 import type { ImageReader } from './transcript.js'
-import { AGY_TURN_ERROR, PromptTurn } from './turn-runner.js'
+import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
 
 export const AGY_PROVIDER_ID = PROVIDER_ID
@@ -72,6 +74,17 @@ export interface AdapterLog {
 export interface AdapterAccountRef {
   id: string
   revision?: number
+  home?: string
+  dir?: string
+}
+
+function allowedBrainRootsForAccount(account: AdapterAccountRef | undefined): readonly string[] {
+  if (account?.dir) return [join(appDataDirOf(account.dir), 'brain')]
+  if (account?.home) {
+    const gdir = geminiDirOf(account.home)
+    return [join(gdir, 'antigravity-cli', 'brain'), join(gdir, 'antigravity', 'brain')]
+  }
+  return []
 }
 
 export interface AntigravityAdapterOptions {
@@ -379,7 +392,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         live = decision.live
         reused = true
         deltaStartIndex = decision.deltaStartIndex
-        if (decision.needsConfigUpdate || selectionNeedsUpdate(live.configOptions, options.model, options.reasoningEffort)) {
+        const forceConfigSync = live.configDirty === true
+        if (forceConfigSync || decision.needsConfigUpdate || selectionNeedsUpdate(live.configOptions, options.model, options.reasoningEffort)) {
           const liveRef = live
           const updated = await applySessionSelection({
             link: liveRef.link,
@@ -387,6 +401,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             configOptions: liveRef.configOptions,
             model: options.model,
             effort: options.reasoningEffort,
+            force: forceConfigSync,
             signal: options.signal,
             log: this.#options.log,
             onConfigOptions: (opts) => {
@@ -400,7 +415,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           }
           this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
           this.#options.log?.info(
-            `antigravity-acp: 原位切换会话配置 session=${liveRef.sessionId} model=${options.model}`
+            `antigravity-acp: ${forceConfigSync ? '强制校准' : '原位切换'}会话配置 session=${liveRef.sessionId} model=${options.model}`
             + ` effort=${options.reasoningEffort?.toString() ?? 'default'}（免重放复用）`,
           )
         }
@@ -451,6 +466,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       promptTimeoutMs: purposeTimeoutMs(options.purpose, settings.promptTimeoutMs ?? 1_800_000),
       parkSettleMs: settings.bridgeParkSettleMs ?? 50,
       oneShot: options.purpose !== undefined,
+      allowedBrainRoots: allowedBrainRootsForAccount(account),
       // 回合中收到的 `config_option_update` 反映的是当前会话所选档位（可能被用户覆写或由后台任务触发），
       // 仅用于同步该会话内存快照与模型选项表，绝不覆盖其它对话共享的全局默认思考档位。
       onConfigOptions: (opts) => {
@@ -471,6 +487,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#notifyIdleIfUnused(link)
       },
       onTerminate: (reason, info) => {
+        if (isModelNotFoundErrorText(reason)) {
+          const marked = this.#coordinator.markLinkConfigDirty(link)
+          if (marked > 0) {
+            this.#options.log?.warn(`antigravity-acp: 检测到上游模型缺失错误，已标记同链路 ${marked} 个会话下次复用前强制校准模型`)
+          }
+        }
         const active = this.#turnsBySession.get(sessionId)
         const cancelled = info?.aborted === true && turn.promptStarted
         if (cancelled) {
@@ -499,6 +521,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       },
       onBridgePermission: (tool) => {
         this.#options.log?.info(`antigravity-acp: 私有 MCP 桥放行 tool=${tool}（审批与执行由 DSH 负责）`)
+      },
+      onOffloadedMediaPermission: () => {
+        this.#options.log?.info(`antigravity-acp: 放行原生只读 read_file 查看本会话 offload 图片 session=${sessionId}`)
       },
       onArgumentIssues: (info) => {
         this.#options.log?.warn(`antigravity-acp: 工具参数预检 tool=${info.tool} missing=[${info.missing.join(',')}] unknown=${info.unknownCount}`)
@@ -796,6 +821,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 防止任意一个会话手动选 low/high/xhigh 后污染全局 defaultEffort、牵连其它对话。
       this.#catalog.observeConfigOptions(session.configOptions, { authoritative: options.purpose === undefined })
       this.#catalog.observeAvailableModels(session)
+      const drifted = this.#coordinator.markLinkConfigDirtyIfModelMissing(link, session.configOptions)
+      if (drifted > 0) {
+        this.#options.log?.warn(`antigravity-acp: 观测到上游模型列表收缩，已标记同链路 ${drifted} 个会话下次复用前强制校准模型`)
+      }
       const updated = await applySessionSelection({
         link,
         sessionId: session.sessionId,
@@ -822,6 +851,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         configOptions: updated ?? session.configOptions ?? undefined,
       }
     } catch (error) {
+      if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
+        this.#coordinator.markLinkConfigDirty(link)
+      }
       if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '会话初始化失败')
       if (sessionId && !link.closed) void link.closeSession(sessionId).catch(() => undefined)
       throw error
@@ -864,6 +896,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 恢复旧会话或其后施加单会话档位切换均只学习选项表，不改写全局默认档位。
       this.#catalog.observeConfigOptions(response.configOptions, { authoritative: false })
       this.#catalog.observeAvailableModels(response)
+      this.#coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
       const updated = await applySessionSelection({
         link,
         sessionId: entry.sessionId,
@@ -901,6 +934,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         accountRevision: account?.revision,
       })
     } catch (error) {
+      if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
+        this.#coordinator.markLinkConfigDirty(link)
+      }
       this.#bridge.invalidateScope(bridgeOwner, '恢复失败')
       // 请求被用户取消或仅因本次选定的模型/档位不被接受而失败时，不删除磁盘上仍有效的会话映射。
       if (options.signal?.aborted) {

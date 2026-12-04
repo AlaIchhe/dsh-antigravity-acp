@@ -7,10 +7,12 @@ import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
 import type { BridgeParkedCall } from '../src/bridge/mcp-bridge.js'
 import {
   BRIDGE_ROUTER_TOOL_NAME,
+  BRIDGE_SCHEMA_TOOL_NAME,
   MCP_TOOL_OVERHEAD_BYTES,
   MCP_TOOLS_HARD_BUDGET_BYTES,
   MCP_TOOLS_SAFE_BUDGET_BYTES,
   planExposedTools,
+  renderToolSignature,
   renderToolSignatures,
 } from '../src/session/tool-args.js'
 import { parsePermissionHandoff } from '../src/session/permission.js'
@@ -310,5 +312,113 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
 
     const updated = await client.listTools()
     expect(updated.tools.map((t) => t.name)).toEqual(['read_note', 'office_render'])
+  })
+
+  it('Issue #12: renders JSON Schema constraints in signatures and serves full uncompressed schemas locally via dsh_call_tool(describe) and dsh_tool_schema', async () => {
+    const constrained: ToolSchema = {
+      name: 'memory_image',
+      description: '读取记忆图片。格式：image 必须填完整占位符 [图片 <id> <mime> <宽>×<高> <字节>字节]。',
+      parameters: {
+        type: 'object',
+        properties: {
+          image: {
+            type: 'string',
+            minLength: 8,
+            maxLength: 200,
+            pattern: '^\\[图片 .+\\]$',
+            description: '占位符：必须与上下文一致，例如 [图片 img1 image/png 100×100 123字节]',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 8,
+            description: '最多返回条数',
+          },
+          tags: {
+            type: 'array',
+            items: { type: 'string', format: 'uri' },
+            minItems: 1,
+            maxItems: 5,
+          },
+        },
+        required: ['image'],
+      },
+    }
+
+    const sig = renderToolSignature(constrained)
+    expect(sig).toContain('image: string(len 8..200, /^\\[图片 .+\\]$/)')
+    expect(sig).toContain('limit?: integer(1..8)')
+    expect(sig).toContain('tags?: string(uri)[](1..5)')
+
+    // 1. 溢出路由场景：dsh_call_tool({ name, describe: true }) 本地即时返回完整未压缩 schema，绝不 park
+    const oversized: ToolSchema[] = [
+      constrained,
+      ...Array.from({ length: 149 }, (_, idx) => ({
+        name: `mcp__world__tool_${idx}`,
+        description: `World tool ${idx}: ${'verbose docs '.repeat(20)}`,
+        parameters: {
+          type: 'object',
+          properties: { q: { type: 'string', description: `Query ${idx}: ${'details '.repeat(20)}` } },
+          required: ['q'],
+        },
+      })),
+    ]
+    const bridge = new McpToolBridge()
+    bridges.push(bridge)
+    await bridge.start()
+    bridge.beginRound(oversized, 'conv-schema-router')
+    const parked: BridgeParkedCall[] = []
+    bridge.onParked('conv-schema-router', (call) => parked.push(call))
+    const client = await connectClient(bridge.url!, bridge.tokenFor('conv-schema-router'))
+
+    const descRes = await client.callTool({
+      name: BRIDGE_ROUTER_TOOL_NAME,
+      arguments: { name: 'memory_image', describe: true },
+    })
+    expect(descRes.isError).not.toBe(true)
+    const descText = (descRes.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n')
+    expect(descText).toContain('[图片 <id> <mime> <宽>×<高> <字节>字节]')
+    expect(descText).toContain('"maximum": 8')
+    expect(parked).toHaveLength(0)
+
+    // 缺参报错同步带出缺失参数的原始说明
+    const missingRes = await client.callTool({
+      name: BRIDGE_ROUTER_TOOL_NAME,
+      arguments: { name: 'memory_image', arguments: {} },
+    })
+    expect(missingRes.isError).toBe(true)
+    expect(JSON.stringify(missingRes.content)).toContain('占位符：必须与上下文一致')
+    expect(parked).toHaveLength(0)
+
+    // 2. 水位削峰清空 description 但未触发溢出路由时，自动附带 dsh_tool_schema 本地查表
+    const squeezed: ToolSchema[] = [
+      constrained,
+      ...Array.from({ length: 95 }, (_, idx) => ({
+        name: `direct_tool_${idx}`,
+        description: `Direct tool ${idx}: ${'long description '.repeat(12)}`,
+        parameters: {
+          type: 'object',
+          properties: { x: { type: 'string', description: `Param ${idx}` } },
+        },
+      })),
+    ]
+    const squeezedPlan = planExposedTools(squeezed)
+    expect(squeezedPlan.routedNames).toEqual([])
+    expect(squeezedPlan.exposed.some((t) => t.name === BRIDGE_SCHEMA_TOOL_NAME)).toBe(true)
+    expect(renderToolSignatures(squeezed)).toContain(BRIDGE_SCHEMA_TOOL_NAME)
+
+    bridge.beginRound(squeezed, 'conv-schema-direct')
+    const directParked: BridgeParkedCall[] = []
+    bridge.onParked('conv-schema-direct', (call) => directParked.push(call))
+    const directClient = await connectClient(bridge.url!, bridge.tokenFor('conv-schema-direct'))
+    const inspectRes = await directClient.callTool({
+      name: BRIDGE_SCHEMA_TOOL_NAME,
+      arguments: { names: ['memory_image', 'direct_tool_0'] },
+    })
+    expect(inspectRes.isError).not.toBe(true)
+    const inspectText = JSON.stringify(inspectRes.content)
+    expect(inspectText).toContain('[图片 <id> <mime> <宽>×<高> <字节>字节]')
+    expect(inspectText).toContain('Direct tool 0')
+    expect(directParked).toHaveLength(0)
   })
 })
