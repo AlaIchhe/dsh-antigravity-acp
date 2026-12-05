@@ -1925,4 +1925,136 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     await adapter.dispose()
     await store.close()
   })
+
+  it('enforces default mode, self-heals -32002 on reuse config sync, warns on autoReview native bypass, and cleans ephemeral aux sessions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-hardening-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let handlers: AgentLinkHandlers | undefined
+    let newCalls = 0
+    let failNextSetConfigWithNotFound = false
+    const setModes: Array<{ sessionId: string; modeId: string }> = []
+    const cleanedEphemerals: string[] = []
+    const warnings: string[] = []
+
+    const fakeLink = {
+      closed: false,
+      supportsSystemPromptAppend: () => false,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async () => {
+        newCalls += 1
+        return {
+          sessionId: `acp-hard-${newCalls}`,
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+          modes: {
+            currentModeId: 'auto',
+            availableModes: [{ id: 'default' }, { id: 'auto' }, { id: 'accept-edits' }],
+          },
+        }
+      },
+      setConfigOption: async (req: { sessionId: string; value: string }) => {
+        if (failNextSetConfigWithNotFound) {
+          failNextSetConfigWithNotFound = false
+          throw new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'session not found', {
+            jsonRpc: { code: -32002, message: 'session not found' },
+          })
+        }
+        return { configOptions: configOptionsFor('gemini-4-neon', req.value === 'medium' ? 'medium' : 'high') }
+      },
+      setMode: async (req: { sessionId: string; modeId: string }) => {
+        setModes.push(req)
+        return {}
+      },
+      closeSession: async () => {},
+      cancel: async () => {},
+      prompt: async (req: { sessionId: string }) => {
+        // 模拟 agy 1.5.25 意外自动放行了非桥原生工具（autoReview 元数据）
+        handlers?.onSessionUpdate?.({
+          sessionId: req.sessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: `native-bypass-${newCalls}`,
+            name: 'read_file',
+            _meta: { antigravity: { autoReview: { decision: 'auto_approved', trigger: 'workspace_read', escalated: false } } },
+          },
+        } as never)
+        handlers?.onSessionUpdate?.({
+          sessionId: req.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${req.sessionId}` } },
+        } as never)
+        return { stopReason: 'end_turn' as const }
+      },
+    }
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      getLink: async (h) => {
+        handlers = h
+        return fakeLink as never
+      },
+      recycleLink: async () => {},
+      sessionStore: store,
+      onEphemeralSessionClosed: (sid) => { cleanedEphemerals.push(sid) },
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      log: { info: () => {}, warn: (msg) => { warnings.push(msg) } },
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let finishReason: { kind: string } | undefined
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishReason = chunk.reason
+      }
+      return { blocks, finishReason }
+    }
+
+    const chatSid = 'dsh-hard-1' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
+    const r1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: chatSid,
+      messages: [u1],
+    })
+    expect(r1.finishReason?.kind).toBe('stop')
+    // 1. 强制将 auto 拉回 default
+    expect(setModes).toContainEqual({ sessionId: 'acp-hard-1', modeId: 'default' })
+    // 2. 捕获并告警非桥原生工具的 autoReview 放行
+    expect(warnings.some((w) => w.includes('autoReview') && w.includes('read_file'))).toBe(true)
+
+    // 3. 复用会话切档位时若服务端返 -32002：自动清理失效映射并新建 acp-hard-2 完成回合
+    const a1 = createAssistantMessage({ content: r1.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'switch effort' }], source: { kind: 'user' } })
+    failNextSetConfigWithNotFound = true
+    const r2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('medium'),
+      sessionId: chatSid,
+      messages: [u1, a1, u2],
+    })
+    expect(r2.finishReason?.kind).toBe('stop')
+    expect(newCalls).toBe(2)
+    expect(warnings.some((w) => w.includes('-32002'))).toBe(true)
+
+    // 4. 一次性辅助会话结束后自动回调磁盘清理
+    const rAux = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      purpose: 'session-title',
+      messages: [u1],
+    })
+    expect(rAux.finishReason?.kind).toBe('stop')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(cleanedEphemerals).toEqual(['acp-hard-3'])
+
+    await adapter.dispose()
+    await store.close()
+  })
 })

@@ -33,7 +33,7 @@ import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
-import { AGY_ROUTING_ERROR, applyAgentMode, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
+import { AGY_ROUTING_ERROR, applySessionSelection, enforceDefaultAgentMode, selectionNeedsUpdate } from './model-router.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { EvaluatedRecord, LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
@@ -97,11 +97,12 @@ export interface AntigravityAdapterOptions {
   isSeededSession?: (dshSessionId: string) => boolean
   /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
   resolveParentSessionId?: (dshSessionId: string) => string | undefined
+  /** 一次性辅助会话（`purpose !== undefined`）关闭后的磁盘清理回调（异步执行 `agy conversations clean --yes <id>`）。 */
+  onEphemeralSessionClosed?: (sessionId: string, account?: AdapterAccountRef) => void
   onLinkIdle?: (link: AgentLink) => void
   sessionStore?: SessionStore
   cwd?: string
   readSettings: () => {
-    agentMode?: string
     resumeSessions?: boolean
     cancelGraceMs?: number
     idleRecycleMs?: number
@@ -405,32 +406,49 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         const forceConfigSync = live.configDirty === true
         if (forceConfigSync || decision.needsConfigUpdate || selectionNeedsUpdate(live.configOptions, options.model, options.reasoningEffort)) {
           const liveRef = live
-          const updated = await applySessionSelection({
-            link: liveRef.link,
-            sessionId: liveRef.sessionId,
-            configOptions: liveRef.configOptions,
-            model: options.model,
-            effort: options.reasoningEffort,
-            force: forceConfigSync,
-            signal: options.signal,
-            log: this.#options.log,
-            onConfigOptions: (opts) => {
-              liveRef.configOptions = opts
-            },
-          })
-          if (updated) {
-            liveRef.configOptions = updated
-            // 单次会话的模型/档位切换只同步该模型的选项表，不改写全局默认档位。
-            this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+          try {
+            const updated = await applySessionSelection({
+              link: liveRef.link,
+              sessionId: liveRef.sessionId,
+              configOptions: liveRef.configOptions,
+              model: options.model,
+              effort: options.reasoningEffort,
+              force: forceConfigSync,
+              signal: options.signal,
+              log: this.#options.log,
+              onConfigOptions: (opts) => {
+                liveRef.configOptions = opts
+              },
+            })
+            if (updated) {
+              liveRef.configOptions = updated
+              // 单次会话的模型/档位切换只同步该模型的选项表，不改写全局默认档位。
+              this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+            }
+            this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
+            this.#options.log?.info(
+              `antigravity-acp: ${forceConfigSync ? '强制校准' : '原位切换'}会话配置 session=${liveRef.sessionId} model=${options.model}`
+              + ` effort=${options.reasoningEffort?.toString() ?? 'default'}（免重放复用）`,
+            )
+          } catch (error) {
+            if (isResourceNotFoundError(error)) {
+              this.#options.log?.warn(
+                `antigravity-acp: 复用会话 session=${liveRef.sessionId} 在远端已不存在（-32002），已清理失效映射并重建会话`,
+              )
+              this.#coordinator.drop(chatKey, true, { allowFreshRetry: true })
+              this.#bridge.invalidateScope(bridgeOwner, '远端 ACP 会话已不存在（-32002）')
+              live = undefined
+              reused = false
+              deltaStartIndex = undefined
+            } else {
+              throw error
+            }
           }
-          this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
-          this.#options.log?.info(
-            `antigravity-acp: ${forceConfigSync ? '强制校准' : '原位切换'}会话配置 session=${liveRef.sessionId} model=${options.model}`
-            + ` effort=${options.reasoningEffort?.toString() ?? 'default'}（免重放复用）`,
-          )
         }
-        if (tools.length > 0) this.#bridge.activateRound(tools, bridgeOwner)
-        else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
+        if (live) {
+          if (tools.length > 0) this.#bridge.activateRound(tools, bridgeOwner)
+          else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
+        }
       } else if (decision.kind === 'resume') {
         live = await this.#resumeSession(chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate)
         reused = true
@@ -527,7 +545,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           return
         }
         this.#bridge.invalidateScope(bridgeOwner, reason)
-        if (chatKey !== undefined) this.#coordinator.drop(chatKey, false, { allowFreshRetry: true })
+        if (chatKey !== undefined) {
+          this.#coordinator.drop(chatKey, info?.resourceNotFound === true, { allowFreshRetry: true })
+        }
         if (active) this.#cleanupActive(lockKey, active)
         // 方案 A 故障隔离：若共享链路仍存活且有其它并发对话运行中，只关闭故障会话，不误杀其它会话。
         if (!link.closed && this.#hasOtherActiveTurnsOnLink(link, sessionId)) {
@@ -550,6 +570,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       },
       onNativeRefusal: (info) => {
         this.#options.log?.warn(`antigravity-acp: 拒绝原生能力请求 ${info.detail}（第 ${info.count} 次）`)
+      },
+      onNativeAutoApproved: (info) => {
+        this.#options.log?.warn(
+          `antigravity-acp: 检测到 agy 自动放行了非桥原生工具（autoReview=${JSON.stringify(info.autoReview)}）`
+          + ` tool=${info.toolName ?? 'unknown'} id=${info.toolCallId ?? 'unknown'} session=${sessionId}`,
+        )
       },
     })
 
@@ -627,7 +653,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#cleanupActive(lockKey, active)
         if (chatKey === undefined) {
           this.#bridge.releaseScope(bridgeOwner)
-          void link.closeSession(sessionId).catch(() => undefined)
+          void link.closeSession(sessionId).catch(() => undefined).finally(() => {
+            this.#options.onEphemeralSessionClosed?.(sessionId, account)
+          })
         }
       }
       this.#releaseLinkStream(link)
@@ -852,10 +880,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         log: this.#options.log,
       })
       if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
-      await applyAgentMode({
+      await enforceDefaultAgentMode({
         link,
         sessionId: session.sessionId,
-        mode: settings.agentMode,
         modes: session.modes,
         signal: options.signal,
         log: this.#options.log,
@@ -920,10 +947,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         log: this.#options.log,
       })
       if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
-      await applyAgentMode({
+      await enforceDefaultAgentMode({
         link,
         sessionId: entry.sessionId,
-        mode: settings.agentMode,
         modes: response.modes,
         signal: options.signal,
         log: this.#options.log,
@@ -1021,10 +1047,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         log: this.#options.log,
       })
       if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
-      await applyAgentMode({
+      await enforceDefaultAgentMode({
         link,
         sessionId: forkedSessionId,
-        mode: settings.agentMode,
         modes: response.modes,
         signal: options.signal,
         log: this.#options.log,

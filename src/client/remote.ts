@@ -15,10 +15,13 @@ import type {
   ImportRefreshTokenRequest,
   InstallCliResult,
   ListModelsRequest,
+  MaintainStorageRequest,
   ModelsResult,
   QuotaSnapshot,
   ReadQuotaRequest,
   StartLoginRequest,
+  StorageMaintenanceAction,
+  StorageStatsResult,
   SubmitCallbackRequest,
 } from '../shared/rpc-contract.js'
 
@@ -72,6 +75,8 @@ interface RawRemoteFace {
   activateAccount?(req: AccountIdRequest): Promise<unknown>
   removeAccount?(req: AccountIdRequest): Promise<unknown>
   installCli?(): Promise<unknown>
+  getStorageStats?(): Promise<unknown>
+  maintainStorage?(req: MaintainStorageRequest): Promise<unknown>
 }
 
 export interface AntigravityClientApi {
@@ -100,6 +105,8 @@ export interface AntigravityClientApi {
   activateAccount(id: string): Promise<AccountsResult>
   removeAccount(id: string): Promise<AccountsResult>
   installCli(): Promise<InstallCliResult>
+  getStorageStats(): Promise<StorageStatsResult>
+  maintainStorage(action: StorageMaintenanceAction): Promise<StorageStatsResult>
 }
 
 const REMOTE_KEY = `remote.${REMOTE_SERVICE_NAME}`
@@ -268,5 +275,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       return observeAccounts(res)
     }),
     installCli: () => call<InstallCliResult>((face) => face.installCli?.(), 180_000),
+    getStorageStats: () => call<StorageStatsResult>((face) => face.getStorageStats?.()),
+    maintainStorage: (action) => call<StorageStatsResult>((face) => face.maintainStorage?.({ action }), 130_000),
   }
 }

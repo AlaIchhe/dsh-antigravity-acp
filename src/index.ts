@@ -21,7 +21,7 @@ import { resolveAccountsDir } from './accounts/paths.js'
 import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
 import { installAgyCli } from './runtime/agy-cli-install.js'
-import { agyCliCandidates, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
+import { agyCliCandidates, cleanAgyConversationIds, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
 import { resolveCacheDir } from './runtime/binary.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
@@ -165,12 +165,17 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       if (header?.isSeeded !== true || !header.parentSession) return undefined
       return String(header.parentSession)
     },
+    onEphemeralSessionClosed: (ephemeralSessionId, acc) => {
+      const cliPath = findCli()
+      if (!cliPath) return
+      const homeDir = acc?.dir
+      void cleanAgyConversationIds(cliRun, cliPath, [ephemeralSessionId], homeDir).catch(() => undefined)
+    },
     onLinkIdle: () => {
       void runtime.drainRetired().catch(() => undefined)
     },
     sessionStore,
     readSettings: () => ({
-      agentMode: config.agentMode,
       resumeSessions: config.resumeSessions,
       cancelGraceMs: config.cancelGraceMs,
       idleRecycleMs: config.idleRecycleMs,

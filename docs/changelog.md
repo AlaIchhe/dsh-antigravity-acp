@@ -4,6 +4,22 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.8 · 2026-12-05（移除 `agentMode` 收归 DSH 权限管理、会话磁盘治理、64 字符工具名保护与 `-32002` 自愈）
+
+- **清理与安全：移除用户可控的 `agentMode`，权限管理全权归 DSH**（[src/settings.ts](../src/settings.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/permission.ts](../src/session/permission.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)）：
+  - 删除 `agentMode` 配置项与设置页表单项；新建/恢复/分叉 ACP 会话时若检测到模式偏离 `default`，自动调用 `session/set_mode(default)` 强制拉回，保证所有 DSH MCP 工具自动放行交由 DSH 审批/沙箱/bypass 管控，同时继续硬拦截 `agy` 原生工具；
+  - 消费 `agy 1.5.25` 的 `_meta.antigravity.autoReview` 元数据，一旦观测到非桥原生工具被 `agy` 自动放行即输出告警日志，并在权限诊断结构中附带脱敏 `autoReview` 字段。
+- **新增：CLI 会话磁盘治理与设置页存储维护**（[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/index.ts](../src/index.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)）：
+  - 适配 `agy 1.5.15+` 不再自动裁剪旧对话的变化，新增 `agy conversations list / clean / compact` 封装；
+  - 一次性辅助会话（标题/摘要等）与 `fetchAgyCredits` 产生的临时会话结束后自动异步执行 `agy conversations clean --yes <id>` 清理磁盘 `.db`；
+  - 新增 `getStorageStats` / `maintainStorage` RPC 并在设置页「连接与高级」新增「CLI 会话磁盘存储」卡片，支持查看占用、一键压缩冗余会话与清理 30 天前旧会话（保留最近 50 条）。
+- **加固：MCP 工具名 64 字符上限保护**（[src/session/tool-args.ts](../src/session/tool-args.ts)）：
+  - 在 `planExposedTools()` 前置硬规则：凡短名超过 `41` 字符（加最坏前缀 `mcp_dsh-tools_<8hex>_` 后超过 `agy 1.5.25` 的 64 字符上限）或含非法字符的工具，无论总字节预算是否超限均强制收口至 `dsh_call_tool`，防止外部长名 MCP 工具静默失效。
+- **修复：复用会话 `-32002` 自愈与上游错误/`/credits` 诊断增强**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)）：
+  - 复用会话在 `session/set_config_option` 遇到 `-32002` 时自动清理失效映射并无缝冷重放重建；`session/prompt` 遇 `-32002` 时同步清理磁盘持久化映射并输出清晰指引；
+  - `describeUpstreamErrorNotice` 新增识别 Vertex 模型不可用（`1.5.3`）与新版 HTTP 403 账号/账单拦截通告（`1.5.24`）；`fetchAgyCredits` 同步解析 JSON stdout 中的 `error` 与 `finished_reason`。
+- **断言与验证**：[docs/claims.md](claims.md) 新增真机断言 `#47`（记录 `agy 1.5.25` `disableBuiltInTools` 现状、`autoReview`、`--include-default-customizations=false` A/B 实测及 `agy conversations` 隔离行为）；修复真机测试桩 [tests/fixtures/mcp-probe-server.mjs](../tests/fixtures/mcp-probe-server.mjs) 日志目录缺失；离线与真实 CLI 套件 131/131、真机 `real-usage-accounting` 2/2、`integration-real-agent` 8/8 全部通过。
+
 ## 1.3.7 · 2026-12-05（接入 `agy usage --json` 与 ACP `session/fork` 免重放分叉、修复多步上下文环归零并清理旧版回退）
 
 - **优化：额度查询切换为官方 `agy usage --json`（`agy 1.5.22+`）**（[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)）：

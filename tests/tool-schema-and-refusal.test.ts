@@ -9,13 +9,24 @@ import { describe, expect, it } from 'vitest'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/session/tool-schema.js'
 import {
+  BRIDGE_ROUTER_TOOL_NAME,
+  MCP_TOOL_MAX_SHORT_NAME_LEN,
   MIN_TEXT_BYTES,
   agyTokens,
   cutUtf8Text,
   planExposedTools,
+  requiresRouterForNameSafety,
 } from '../src/session/tool-args.js'
-import { classifyAgyAccountRefusal, extractVerificationUrl, fetchAgyUsage } from '../src/runtime/agy-cli.js'
-import { matchOffloadedMediaRead } from '../src/session/permission.js'
+import {
+  classifyAgyAccountRefusal,
+  cleanAgyConversationIds,
+  extractVerificationUrl,
+  fetchAgyCredits,
+  fetchAgyUsage,
+  maintainAgyConversations,
+  parseAgyConversationsList,
+} from '../src/runtime/agy-cli.js'
+import { extractAutoReviewMeta, matchOffloadedMediaRead } from '../src/session/permission.js'
 import { OFFLOADED_MEDIA_HINT_TEXT, buildToolResultContent } from '../src/session/transcript.js'
 import { PromptTurn, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
 
@@ -482,5 +493,95 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(unauth.status).toBe('error')
     expect(unauth.error?.code).toBe('token-missing')
     expect(unauthCalls).toHaveLength(1)
+  })
+
+  it('force-routes MCP tools exceeding 64-char full name limit or invalid chars to dsh_call_tool even under tiny budgets', () => {
+    const longName = 'mcp__jadx__get_main_application_classes_names' // 45 chars > 41
+    const illegalName = 'bad tool/name'
+    expect(longName.length).toBeGreaterThan(MCP_TOOL_MAX_SHORT_NAME_LEN)
+    expect(requiresRouterForNameSafety(longName)).toBe(true)
+    expect(requiresRouterForNameSafety(illegalName)).toBe(true)
+    expect(requiresRouterForNameSafety('bash')).toBe(false)
+
+    const tools: ToolSchema[] = [
+      { name: 'bash', description: 'run bash', parameters: { type: 'object', properties: {} } },
+      { name: longName, description: 'jadx long tool', parameters: { type: 'object', properties: {} } },
+      { name: illegalName, description: 'weird tool', parameters: { type: 'object', properties: {} } },
+    ]
+    const plan = planExposedTools(tools)
+    expect(plan.routedNames).toEqual([longName, illegalName])
+    expect(plan.exposed.map((t) => t.name)).toEqual(['bash', BRIDGE_ROUTER_TOOL_NAME])
+  })
+
+  it('parses agy conversations list, validates clean IDs, runs compact/clean-old, and auto-cleans /credits ephemeral conversation', async () => {
+    expect(parseAgyConversationsList('No saved conversations found.\n')).toEqual({ count: 0, totalSize: '0 B' })
+    expect(parseAgyConversationsList('Saved conversations: 1107 (total 1.06 GB)\nBackups: 12.5 MB\n')).toEqual({
+      count: 1107,
+      totalSize: '1.06 GB',
+      backupsSize: '12.5 MB',
+    })
+
+    // 拒绝非法/选项注入 ID，仅执行白名单 ID
+    const cleanCalls: string[][] = []
+    expect(await cleanAgyConversationIds(async ({ argv }) => {
+      cleanCalls.push([...argv])
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }, '/usr/local/bin/agy', ['--all', 'bad id', 'da8701b1-d2ab-44e4-b26b-847f6d31a411'])).toBe(true)
+    expect(cleanCalls).toEqual([['/usr/local/bin/agy', 'conversations', 'clean', '--yes', 'da8701b1-d2ab-44e4-b26b-847f6d31a411']])
+
+    // maintainAgyConversations compact 会压缩并清理预压缩备份后刷新统计
+    const maintCalls: string[][] = []
+    const maint = await maintainAgyConversations(async ({ argv }) => {
+      maintCalls.push([...argv])
+      if (argv[2] === 'list') return { exitCode: 0, stdout: 'Saved conversations: 10 (total 20.0 MB)\n', stderr: '' }
+      return { exitCode: 0, stdout: 'Compacted 3 conversation(s)\n', stderr: '' }
+    }, '/usr/local/bin/agy', 'compact')
+    expect(maint.summary).toEqual({ count: 10, totalSize: '20.0 MB' })
+    expect(maintCalls).toEqual([
+      ['/usr/local/bin/agy', 'conversations', 'compact', '--yes'],
+      ['/usr/local/bin/agy', 'conversations', 'compact', '--delete-backups', '--yes'],
+      ['/usr/local/bin/agy', 'conversations', 'list', '--limit', '1'],
+    ])
+
+    // fetchAgyCredits 成功后自动异步清理 conversation_id，且能识别 finished_reason
+    const creditCalls: string[][] = []
+    const okCredits = await fetchAgyCredits(async ({ argv }) => {
+      creditCalls.push([...argv])
+      if (argv[1] === 'conversations') return { exitCode: 0, stdout: '', stderr: '' }
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          conversation_id: 'cred-ephemeral-001',
+          status: 'SUCCESS',
+          command: { name: 'credits', data: { remaining_credits: 250, plan_name: 'Pro' } },
+        }),
+        stderr: '',
+      }
+    }, '/usr/local/bin/agy')
+    expect(okCredits.status).toBe('ok')
+    expect(okCredits.remainingCredits).toBe(250)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(creditCalls).toContainEqual(['/usr/local/bin/agy', 'conversations', 'clean', '--yes', 'cred-ephemeral-001'])
+
+    const timeoutCredits = await fetchAgyCredits(async () => ({
+      exitCode: 3,
+      stdout: JSON.stringify({ status: 'ERROR', finished_reason: 'print_timeout', error: 'timed out' }),
+      stderr: '',
+    }), '/usr/local/bin/agy')
+    expect(timeoutCredits.status).toBe('error')
+    expect(timeoutCredits.error?.message).toContain('print_timeout')
+  })
+
+  it('extracts autoReview metadata and recognizes Vertex 404 & HTTP 403 account/billing notices', () => {
+    expect(extractAutoReviewMeta({
+      antigravity: { autoReview: { decision: 'auto_approved', trigger: 'workspace_read', escalated: false } },
+    })).toEqual({ decision: 'auto_approved', trigger: 'workspace_read', escalated: false })
+
+    expect(
+      describeUpstreamErrorNotice('The requested model was not found, or your project does not have access to it.', false),
+    ).toContain('模型不可用')
+    expect(
+      describeUpstreamErrorNotice('⚠ Your account has been suspended due to billing action. Appeal at https://example.com', false),
+    ).toContain('HTTP 403')
   })
 })

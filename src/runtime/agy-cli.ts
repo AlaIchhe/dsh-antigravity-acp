@@ -415,25 +415,50 @@ export function parseAgyCredits(value: unknown): Pick<CreditsSnapshot, 'remainin
 
 export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir?: string): Promise<CreditsSnapshot> {
   const updatedAt = new Date().toISOString()
+  let ephemeralConversationId: string | undefined
   try {
     const result = await run({
       argv: [cliPath, '--output-format', 'json', '--print', '/credits'],
       timeoutMs: AGY_CLI_TIMEOUT_MS,
       ...(homeDir ? { homeDir } : {}),
     })
+    let payload: unknown
+    try {
+      if (result.stdout.trim()) payload = JSON.parse(result.stdout)
+    } catch {
+      payload = undefined
+    }
+    const envelope = asRecord(payload)
+    ephemeralConversationId = firstString(envelope.conversation_id)
+    const jsonErrorText = firstString(envelope.error) ?? ''
+    const finishedReason = firstString(envelope.finished_reason)
+
     if (result.exitCode !== 0) {
-      const message = redactSensitiveText(result.stderr.slice(-500))
-      if (/no credits? info(?:rmation)? (?:is available|found)/i.test(message)) {
+      const combined = `${jsonErrorText}\n${result.stderr}\n${result.stdout}`
+      const message = redactSensitiveText((jsonErrorText || result.stderr.trim() || result.stdout.trim()).slice(-500))
+      if (/no credits? info(?:rmation)? (?:is available|found)/i.test(combined)) {
         return { status: 'unavailable', updatedAt, error: { code: 'no-credit-info', message: '官方 CLI 未提供此账户的 AI Credits 信息' } }
       }
-      if (/(?:unknown|unsupported|unrecognized|not supported)[^\n]*\/?credits|\/?credits[^\n]*(?:unknown|unsupported|not supported)/i.test(message)) {
+      if (/(?:unknown|unsupported|unrecognized|not supported)[^\n]*\/?credits|\/?credits[^\n]*(?:unknown|unsupported|not supported)/i.test(combined)) {
         return { status: 'unavailable', updatedAt, error: { code: 'unsupported', message: '当前官方 CLI 不支持无头 /credits 查询' } }
       }
-      return { status: 'error', updatedAt, error: { code: 'request-failed', message: `agy /credits 退出码 ${result.exitCode}${message ? `：${message}` : ''}` } }
+      const suffix = finishedReason ? `（finished_reason=${finishedReason}）` : ''
+      return { status: 'error', updatedAt, error: { code: 'request-failed', message: `agy /credits 退出码 ${result.exitCode}${suffix}${message ? `：${message}` : ''}` } }
     }
-    let payload: unknown
-    try { payload = JSON.parse(result.stdout) }
-    catch { throw new AgyCliError('cli-bad-output', 'agy /credits 输出不是合法 JSON') }
+    if (payload === undefined) {
+      throw new AgyCliError('cli-bad-output', 'agy /credits 输出不是合法 JSON')
+    }
+    if (finishedReason && envelope.status !== 'SUCCESS') {
+      const detail = redactSensitiveText(jsonErrorText.slice(-300))
+      return {
+        status: 'error',
+        updatedAt,
+        error: {
+          code: 'request-failed',
+          message: `agy /credits 未正常完成（finished_reason=${finishedReason}）${detail ? `：${detail}` : ''}`,
+        },
+      }
+    }
     return { status: 'ok', updatedAt, ...parseAgyCredits(payload) }
   } catch (error) {
     return {
@@ -444,7 +469,120 @@ export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir?: st
         message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
       },
     }
+  } finally {
+    // `agy --print /credits` 每次执行会落盘一条临时对话，查完即顺手清理避免磁盘堆积。
+    if (ephemeralConversationId) {
+      void cleanAgyConversationIds(run, cliPath, [ephemeralConversationId], homeDir).catch(() => undefined)
+    }
   }
+}
+
+/* ── `agy conversations list / clean / compact` 磁盘治理（1.5.19+） ─── */
+
+const CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{3,127}$/
+const CONVERSATIONS_SUMMARY_RE = /Saved conversations:\s*(\d+)\s*\(total\s+([^)]+)\)/i
+const CONVERSATIONS_BACKUPS_RE = /backups?[^0-9]*([0-9]+(?:\.[0-9]+)?\s*(?:[KMGT]?B))/i
+
+export interface ConversationsStorageSummary {
+  count: number
+  totalSize: string
+  backupsSize?: string
+}
+
+export function parseAgyConversationsList(stdout: string): ConversationsStorageSummary {
+  if (/No saved conversations found/i.test(stdout)) {
+    return { count: 0, totalSize: '0 B' }
+  }
+  const match = CONVERSATIONS_SUMMARY_RE.exec(stdout)
+  if (!match) {
+    throw new AgyCliError('cli-bad-output', 'agy conversations list 输出无法解析')
+  }
+  const count = Number.parseInt(match[1] ?? '0', 10)
+  const totalSize = (match[2] ?? '0 B').trim()
+  const backupsMatch = CONVERSATIONS_BACKUPS_RE.exec(stdout)
+  const backupsSize = backupsMatch?.[1]?.trim()
+  return {
+    count: Number.isSafeInteger(count) && count >= 0 ? count : 0,
+    totalSize,
+    ...(backupsSize ? { backupsSize } : {}),
+  }
+}
+
+export async function fetchAgyConversationsSummary(
+  run: CliRun,
+  cliPath: string,
+  homeDir?: string,
+): Promise<ConversationsStorageSummary> {
+  const result = await run({
+    argv: [cliPath, 'conversations', 'list', '--limit', '1'],
+    timeoutMs: AGY_CLI_TIMEOUT_MS,
+    ...(homeDir ? { homeDir } : {}),
+  })
+  if (result.exitCode !== 0) {
+    const detail = redactSensitiveText((result.stderr.trim() || result.stdout.trim()).slice(-300))
+    throw new AgyCliError('cli-failed', `agy conversations list 失败（退出码 ${result.exitCode}）${detail ? `：${detail}` : ''}`)
+  }
+  return parseAgyConversationsList(result.stdout)
+}
+
+export async function cleanAgyConversationIds(
+  run: CliRun,
+  cliPath: string,
+  ids: readonly string[],
+  homeDir?: string,
+): Promise<boolean> {
+  const safeIds = ids.map((id) => id.trim()).filter((id) => CONVERSATION_ID_RE.test(id))
+  if (safeIds.length === 0) return false
+  const result = await run({
+    argv: [cliPath, 'conversations', 'clean', '--yes', ...safeIds],
+    timeoutMs: AGY_CLI_TIMEOUT_MS,
+    ...(homeDir ? { homeDir } : {}),
+  })
+  return result.exitCode === 0
+}
+
+export type ConversationsMaintenanceAction = 'compact' | 'clean-old'
+
+export async function maintainAgyConversations(
+  run: CliRun,
+  cliPath: string,
+  action: ConversationsMaintenanceAction,
+  homeDir?: string,
+): Promise<{ summary: ConversationsStorageSummary; detail: string }> {
+  const timeoutMs = 120_000
+  if (action === 'compact') {
+    const compacted = await run({
+      argv: [cliPath, 'conversations', 'compact', '--yes'],
+      timeoutMs,
+      ...(homeDir ? { homeDir } : {}),
+    })
+    if (compacted.exitCode !== 0) {
+      const detail = redactSensitiveText((compacted.stderr.trim() || compacted.stdout.trim()).slice(-300))
+      throw new AgyCliError('cli-failed', `压缩会话失败（退出码 ${compacted.exitCode}）${detail ? `：${detail}` : ''}`)
+    }
+    // 压缩完成后顺手清理预压缩备份以实际释放磁盘空间（若无备份也会安全退出 0）。
+    await run({
+      argv: [cliPath, 'conversations', 'compact', '--delete-backups', '--yes'],
+      timeoutMs,
+      ...(homeDir ? { homeDir } : {}),
+    }).catch(() => undefined)
+    const summary = await fetchAgyConversationsSummary(run, cliPath, homeDir)
+    const firstLine = compacted.stdout.trim().split('\n')[0]?.trim() || '已完成闲置会话压缩'
+    return { summary, detail: redactSensitiveText(firstLine.slice(0, 200)) }
+  }
+
+  const cleaned = await run({
+    argv: [cliPath, 'conversations', 'clean', '--older-than', '30d', '--keep-recent', '50', '--yes'],
+    timeoutMs,
+    ...(homeDir ? { homeDir } : {}),
+  })
+  if (cleaned.exitCode !== 0) {
+    const detail = redactSensitiveText((cleaned.stderr.trim() || cleaned.stdout.trim()).slice(-300))
+    throw new AgyCliError('cli-failed', `清理旧会话失败（退出码 ${cleaned.exitCode}）${detail ? `：${detail}` : ''}`)
+  }
+  const summary = await fetchAgyConversationsSummary(run, cliPath, homeDir)
+  const firstLine = cleaned.stdout.trim().split('\n')[0]?.trim() || '已完成旧会话清理'
+  return { summary, detail: redactSensitiveText(firstLine.slice(0, 200)) }
 }
 
 /* ── Subprocess 实现 ───────────────────────────────────────────────── */

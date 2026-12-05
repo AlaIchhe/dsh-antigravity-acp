@@ -15,11 +15,18 @@ import type {
   SessionUpdate,
   StopReason,
 } from '@agentclientprotocol/sdk'
+import { isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import type { BridgeParkedCall, BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
-import { describePermissionRequest, matchOffloadedMediaRead, parsePermissionHandoff } from './permission.js'
-import type { PermissionDiagnostic } from './permission.js'
+import {
+  describePermissionRequest,
+  extractAutoReviewMeta,
+  isBridgeMcpToolCallUpdate,
+  matchOffloadedMediaRead,
+  parsePermissionHandoff,
+} from './permission.js'
+import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
 import { inspectToolArguments, safeKeyNames } from './tool-args.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
 
@@ -57,9 +64,10 @@ export interface PromptTurnOptions {
   allowedBrainRoots?: readonly string[]
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
-  onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean }): void
+  onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
   onNativeRefusal?(info: { kind: 'permission' | 'request'; detail: string; count: number }): void
+  onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
   onBridgePermission?(tool: string): void
   onOffloadedMediaPermission?(path: string): void
@@ -104,7 +112,7 @@ export class PromptTurn {
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
-    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onOffloadedMediaPermission' | 'onArgumentIssues'
+    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onOffloadedMediaPermission' | 'onArgumentIssues'
   >
 
   constructor(sessionId: string, options: PromptTurnOptions) {
@@ -362,10 +370,13 @@ export class PromptTurn {
       this.#finishWith(response)
     } catch (error) {
       this.#markPromptSettled()
+      const resourceNotFound = isResourceNotFoundError(error)
       this.#fail({
         code: readErrorCode(error),
-        message: error instanceof Error ? error.message : String(error),
-      })
+        message: resourceNotFound
+          ? '远端 ACP 会话已不存在或被清理（-32002），请重试以新建会话继续'
+          : (error instanceof Error ? error.message : String(error)),
+      }, false, resourceNotFound)
     }
   }
 
@@ -426,7 +437,7 @@ export class PromptTurn {
     }
   }
 
-  #fail(failure: LlmFailure, clean = false): void {
+  #fail(failure: LlmFailure, clean = false, resourceNotFound = false): void {
     if (this.#failure) return
     this.#failure = failure
     this.finishRound()
@@ -437,6 +448,7 @@ export class PromptTurn {
     this.#callbacks.onTerminate(failure.message, {
       ...(clean ? { clean: true } : {}),
       ...(this.#aborted ? { aborted: true } : {}),
+      ...(resourceNotFound ? { resourceNotFound: true } : {}),
     })
   }
 
@@ -469,6 +481,26 @@ export class PromptTurn {
         const toolCallId = 'toolCallId' in update && typeof update.toolCallId === 'string'
           ? update.toolCallId
           : undefined
+        if (update.sessionUpdate === 'tool_call') {
+          const autoReview = extractAutoReviewMeta((update as { _meta?: unknown })._meta)
+          if (
+            autoReview
+            && !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME)
+            && autoReview.escalated !== true
+            && !/(escalat|ask|deny|reject)/i.test(autoReview.decision ?? '')
+          ) {
+            const toolName = 'name' in update && typeof update.name === 'string'
+              ? update.name
+              : 'title' in update && typeof update.title === 'string'
+                ? update.title
+                : undefined
+            this.#callbacks.onNativeAutoApproved?.({
+              ...(toolCallId ? { toolCallId } : {}),
+              ...(toolName ? { toolName } : {}),
+              autoReview,
+            })
+          }
+        }
         if (toolCallId !== undefined && this.#priorStepToolCallIds.has(toolCallId)) return
         if (toolCallId !== undefined) this.#stepToolCallIds.add(toolCallId)
         this.#stepToolCallSeen = true
@@ -548,6 +580,15 @@ export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean)
   }
   if (/^\s*⚠\s*5-hour usage limit reached\b[^\n]*$/i.test(text)) {
     return '上游返回了「5-hour usage limit reached」，当前模型已触及 5 小时滚动额度上限；请稍后重试或切换其它模型'
+  }
+  if (/^\s*⚠?\s*The requested model was not found,\s*or your project does not have access to it\.?\s*$/i.test(text)) {
+    return '上游返回了模型不可用错误（The requested model was not found, or your project does not have access to it）：当前账号或项目无法访问所选模型，请刷新模型目录或切换其它模型'
+  }
+  const billingOrSuspendedMatch = /^\s*⚠\s+([^\n]*(?:account\s+(?:has been\s+)?(?:suspended|disabled)|billing|terms of service|appeal)[^\n]*)$/im.exec(text)
+  if (billingOrSuspendedMatch !== null) {
+    const rawDetail = billingOrSuspendedMatch[1] ?? ''
+    const detail = rawDetail.length > 200 ? `${rawDetail.slice(0, 200)}…` : rawDetail
+    return `上游返回了账号/账单拦截通告（HTTP 403）：${detail}。请按上游提示核实账号状态或账单设置后重试`
   }
   const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*$/i.exec(text)
   if (executorMatch !== null) {

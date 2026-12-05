@@ -170,25 +170,29 @@ export async function applySessionSelection(input: {
   return latestOptions
 }
 
-export async function applyAgentMode(input: {
+/**
+ * 强制将 ACP 会话锁定在 `default` 模式：
+ * 权限管理全权归 DSH，`agy` 不得工作在 `auto` / `accept-edits` 等会跳过 `session/request_permission`
+ * 直接放行原生工具的模式。仅当 agent 当前模式偏离 `default` 且声明支持 `default` 时发起 `session/set_mode`。
+ */
+export async function enforceDefaultAgentMode(input: {
   link: AgentLink
   sessionId: string
-  mode: string | undefined
-  modes: { availableModes?: readonly { id: string }[] } | null | undefined
+  modes: { currentModeId?: string; availableModes?: readonly { id: string }[] } | null | undefined
   signal?: AbortSignal
   log?: { info(msg: string): void; warn(msg: string, err?: unknown): void }
 }): Promise<void> {
-  const mode = input.mode?.trim() ?? ''
-  if (!mode) return
-  const declared = input.modes?.availableModes?.some((entry) => entry.id === mode) ?? false
+  const current = input.modes?.currentModeId?.trim()
+  if (!current || current === 'default') return
+  const declared = input.modes?.availableModes?.some((entry) => entry.id === 'default') ?? false
   if (!declared) {
-    input.log?.warn(`antigravity-acp: 会话模式 ${mode} 未被 agent 声明，沿用默认模式`)
+    input.log?.warn(`antigravity-acp: 会话当前处于非默认模式 ${current} 且 agent 未声明 default 模式 session=${input.sessionId}`)
     return
   }
   try {
-    await input.link.setMode({ sessionId: input.sessionId, modeId: mode }, { signal: input.signal })
-    input.log?.info(`antigravity-acp: 会话模式已设为 ${mode} session=${input.sessionId}`)
+    await input.link.setMode({ sessionId: input.sessionId, modeId: 'default' }, { signal: input.signal })
+    input.log?.info(`antigravity-acp: 已将 ACP 会话模式由 ${current} 强制锁定为 default（权限由 DSH 统一接管）session=${input.sessionId}`)
   } catch (error) {
-    input.log?.warn(`antigravity-acp: session/set_mode 失败（mode=${mode}）`, error)
+    input.log?.warn(`antigravity-acp: session/set_mode(default) 失败（当前模式=${current}）`, error)
   }
 }

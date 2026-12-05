@@ -11,8 +11,6 @@ import type { Volatile } from '@deepseek-ai/cordis'
 export interface AntigravityHostConfig {
   /** 隐藏的模型 ID 列表（不出现在 DSH 模型选择器中；进行中的会话不受影响）。 */
   hiddenModels?: string[]
-  /** 会话模式（agent 声明的 mode id，如 plan / auto / accept-edits）；留空沿用默认。 */
-  agentMode?: string
   /** 官方 agy CLI 路径；留空依次查 AGY_CLI_BIN、PATH 和默认安装目录。 */
   agyCliPath?: string
   /** 传给 `agy acp` 的额外命令行参数。 */
@@ -39,7 +37,6 @@ export interface AntigravityHostConfig {
 
 export const LIVE_SETTING_KEYS = [
   'hiddenModels',
-  'agentMode',
   'agyCliPath',
   'proxyUrl',
   'resumeSessions',
@@ -66,7 +63,6 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
   return {
     ...config,
     get hiddenModels() { return readSetting(config.hiddenModels) },
-    get agentMode() { return readSetting(config.agentMode) },
     get agyCliPath() { return readSetting(config.agyCliPath) },
     get proxyUrl() { return readSetting(config.proxyUrl) },
     get resumeSessions() { return readSetting(config.resumeSessions) },
@@ -78,7 +74,6 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
 
 export const Config = Schema.object({
   hiddenModels: Schema.array(Schema.string()).default([]).volatile().description('不出现在 DSH 模型选择器中的模型 ID 列表'),
-  agentMode: Schema.string().volatile().description('会话模式（agent 声明的 mode id，如 plan）；留空沿用默认，只影响新建或恢复的会话'),
   agyCliPath: Schema.string().volatile().description('官方 agy CLI 路径；留空依次查 AGY_CLI_BIN、PATH 和默认安装目录'),
   extraArgs: Schema.array(Schema.string()).default([]).description('传给 agy acp 的额外命令行参数'),
   requestTimeoutMs: Schema.natural().default(30_000).description('单个 ACP 请求默认超时（毫秒）'),

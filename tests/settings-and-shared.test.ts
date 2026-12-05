@@ -17,8 +17,10 @@ import {
   matchSettingsNamespace,
   parseAccountIdRequest,
   parseImportRefreshTokenRequest,
+  parseMaintainStorageRequest,
   parseReadQuotaRequest,
   parseStartLoginRequest,
+  parseStorageStatsResult,
   parseSubmitCallbackRequest,
 } from '../src/shared/rpc-contract.js'
 
@@ -41,6 +43,7 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(LIVE_SETTING_KEYS).not.toContain('proxyBypass')
     expect(LIVE_SETTING_KEYS).not.toContain('modelOverrides')
     expect(LIVE_SETTING_KEYS).not.toContain('cliQuotaEnabled')
+    expect(LIVE_SETTING_KEYS).not.toContain('agentMode')
   })
 
   it('canonicalHiddenModels trims, deduplicates and sorts stably', () => {
@@ -78,6 +81,8 @@ describe('v1.0 settings schema & shared contracts', () => {
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/activateAccount`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/removeAccount`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/installCli`,
+      `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/getStorageStats`,
+      `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/maintainStorage`,
     ])
     const arities = Object.fromEntries(
       ANTIGRAVITY_REMOTE_INVOCATIONS.map((d) => [d.method, d.parameters.length]),
@@ -93,6 +98,16 @@ describe('v1.0 settings schema & shared contracts', () => {
       activateAccount: 1,
       removeAccount: 1,
       installCli: 0,
+      getStorageStats: 0,
+      maintainStorage: 1,
+    })
+    expect(parseMaintainStorageRequest({ action: 'compact' })).toEqual({ action: 'compact' })
+    expect(parseMaintainStorageRequest({ action: 'clean-old' })).toEqual({ action: 'clean-old' })
+    expect(() => parseMaintainStorageRequest({ action: 'drop-all' })).toThrow(TypeError)
+    expect(parseStorageStatsResult({ status: 'ok', count: 12, totalSize: '4.2 MB' })).toEqual({
+      status: 'ok',
+      count: 12,
+      totalSize: '4.2 MB',
     })
     expect(parseReadQuotaRequest({ force: true, model: ' gemini-4-neon ' })).toEqual({ force: true, model: 'gemini-4-neon' })
     expect(() => parseReadQuotaRequest({ force: 'yes' })).toThrow(TypeError)

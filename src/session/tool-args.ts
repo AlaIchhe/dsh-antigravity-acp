@@ -184,6 +184,18 @@ export function safeKeyNames(keys: readonly string[], limit = 8): string[] {
  */
 export const BRIDGE_ROUTER_TOOL_NAME = 'dsh_call_tool'
 export const BRIDGE_SCHEMA_TOOL_NAME = 'dsh_tool_schema'
+/** `agy 1.5.25` 强制校验 MCP 工具全名不超过 64 字符且仅含合法标识符字符。 */
+export const MCP_TOOL_MAX_FULL_NAME_LEN = 64
+/** 私有桥最坏前缀 `mcp_dsh-tools_<8位hex>_` 占 23 字符，剩余短名安全上限 41 字符。 */
+export const MCP_BRIDGE_MAX_PREFIX_LEN = 23
+export const MCP_TOOL_MAX_SHORT_NAME_LEN = MCP_TOOL_MAX_FULL_NAME_LEN - MCP_BRIDGE_MAX_PREFIX_LEN
+const MCP_DIRECT_TOOL_NAME_RE = /^[A-Za-z0-9_.-]+$/
+
+/** 判断工具短名加上最坏前缀后是否超长（>64 字符）或含非法字符，须强制收口至 `dsh_call_tool`。 */
+export function requiresRouterForNameSafety(name: string): boolean {
+  return name.length === 0 || name.length > MCP_TOOL_MAX_SHORT_NAME_LEN || !MCP_DIRECT_TOOL_NAME_RE.test(name)
+}
+
 export const MCP_TOOLS_SAFE_BUDGET_BYTES = 40_000
 export const MCP_TOOLS_HARD_BUDGET_BYTES = 46_000
 export const MCP_TOOL_OVERHEAD_BYTES = 340
@@ -599,18 +611,29 @@ export function planExposedTools(
   const sanitized = tools.map((tool) => sanitizeToolSchema(tool))
   const sanitizedBytes = serializedToolsBytes(sanitized)
   const sanitizedChanged = sanitizedBytes !== rawBytes
+  const canUseRouter = allowRouter && !sanitized.some((tool) => tool.name === BRIDGE_ROUTER_TOOL_NAME)
+
+  // 前置硬规则（agy 1.5.25）：凡加最坏前缀后超过 64 字符或含非法字符的工具名，
+  // 无论总字节预算是否超限，均无条件收口至 `dsh_call_tool`，避免被 agy 静默拒载。
+  const forcedRoutedIndices = new Set<number>()
+  if (canUseRouter) {
+    for (let i = 0; i < sanitized.length; i += 1) {
+      if (requiresRouterForNameSafety(sanitized[i]!.name)) forcedRoutedIndices.add(i)
+    }
+  }
 
   const firstPass = compactToBudget(sanitized, safeBudget, overhead)
   const firstExposedBytes = serializedToolsBytes(firstPass.tools)
   const firstEst = firstExposedBytes + firstPass.tools.length * overhead
   const firstTokens = estimatedAgyTokensFor(firstPass.tools, overhead)
 
-  // 未超硬预算、不允许路由、工具过少或 DSH 自身已声明同名工具时，全部一等直出。
+  // 无超长工具名且未超硬预算、不允许路由、工具过少或 DSH 自身已声明同名工具时，全部一等直出。
   if (
-    !allowRouter
-    || (firstEst <= hardBudget && firstTokens <= hardTokens)
-    || sanitized.length <= 2
-    || sanitized.some((tool) => tool.name === BRIDGE_ROUTER_TOOL_NAME)
+    !canUseRouter
+    || (forcedRoutedIndices.size === 0 && (
+      (firstEst <= hardBudget && firstTokens <= hardTokens)
+      || sanitized.length <= 2
+    ))
   ) {
     // 若未激活溢出路由、允许合成辅助工具，且二分水位削峰清空了至少一个工具的 description，
     // 附带极轻的 `dsh_tool_schema` 供模型按需本地查回完整约束，避免直出工具失明。
@@ -650,23 +673,29 @@ export function planExposedTools(
     }
   }
 
-  // 按优先级与体积排序决定收口顺序：先 deferLoading，再 mcp__*，再非核心，最后核心；同级按体积从大到小。
+  // 按优先级与体积排序决定收口顺序：先强制收口（超长/非法字符），再 deferLoading、mcp__*、非核心、核心。
   const sizeByIndex = firstPass.tools.map((tool) => serializedToolBytes(tool))
   const candidates = sanitized
     .map((tool, index) => ({ index, tier: overflowEvictionTier(tool), bytes: sizeByIndex[index]! }))
+    .filter((candidate) => !forcedRoutedIndices.has(candidate.index))
     .sort((a, b) => a.tier - b.tier || b.bytes - a.bytes || a.index - b.index)
 
-  const routedIndices = new Set<number>()
+  const routedIndices = new Set<number>(forcedRoutedIndices)
   let runningEst = firstEst
+  for (const idx of forcedRoutedIndices) {
+    runningEst -= (sizeByIndex[idx] ?? 0) + overhead
+  }
   // 预留路由工具自身的估算字节（含 agy 注入开销）
   const routerReserveBytes = 520 + overhead
-  const minDirectKeep = Math.min(8, sanitized.length - 1)
+  const minDirectKeep = Math.min(8, Math.max(0, sanitized.length - forcedRoutedIndices.size - 1))
 
-  for (const candidate of candidates) {
-    if (runningEst + routerReserveBytes <= safeBudget) break
-    if (sanitized.length - routedIndices.size <= minDirectKeep) break
-    routedIndices.add(candidate.index)
-    runningEst -= candidate.bytes + overhead
+  if (runningEst + routerReserveBytes > hardBudget || (forcedRoutedIndices.size === 0 && (firstEst > hardBudget || firstTokens > hardTokens))) {
+    for (const candidate of candidates) {
+      if (runningEst + routerReserveBytes <= safeBudget) break
+      if (sanitized.length - routedIndices.size <= minDirectKeep) break
+      routedIndices.add(candidate.index)
+      runningEst -= candidate.bytes + overhead
+    }
   }
 
   if (routedIndices.size === 0) {

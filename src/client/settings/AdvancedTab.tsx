@@ -1,14 +1,16 @@
 /**
  * 设置页「连接与高级」标签：可视化编辑全部热更新配置项
- * （proxyUrl、agentMode、agyCliPath、cliCreditsEnabled、resumeSessions、idleRecycleMs、cancelGraceMs）。
+ * （proxyUrl、agyCliPath、cliCreditsEnabled、resumeSessions、idleRecycleMs、cancelGraceMs）
+ * 及官方 CLI 会话磁盘维护（查看占用 / 压缩冗余 / 清理旧会话）。
  */
 import React from 'react'
-import { Field, SwitchRow, TextInput } from 'dsh-provider-ui'
+import { Button, Card, ConfirmButton, Field, Notice, SwitchRow, TextInput } from 'dsh-provider-ui'
+import type { StorageMaintenanceAction, StorageStatsResult } from '../../shared/rpc-contract.js'
 import type { TranslateFn } from '../i18n.js'
+import type { AntigravityClientApi } from '../remote.js'
 
 export interface AdvancedSettingsDraft {
   proxyUrl: string
-  agentMode: string
   agyCliPath: string
   cliCreditsEnabled: boolean
   resumeSessions: boolean
@@ -25,7 +27,6 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
     : '30000'
   return {
     proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
-    agentMode: typeof value?.agentMode === 'string' ? value.agentMode : '',
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
     cliCreditsEnabled: value?.cliCreditsEnabled === true,
     resumeSessions: value?.resumeSessions !== false,
@@ -37,7 +38,6 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
 export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettingsDraft): boolean {
   return (
     a.proxyUrl.trim() === b.proxyUrl.trim()
-    && a.agentMode.trim() === b.agentMode.trim()
     && a.agyCliPath.trim() === b.agyCliPath.trim()
     && a.cliCreditsEnabled === b.cliCreditsEnabled
     && a.resumeSessions === b.resumeSessions
@@ -58,15 +58,79 @@ export function AdvancedTab({
   draft,
   disabled,
   onChange,
+  api,
+  active,
   t,
 }: {
   draft: AdvancedSettingsDraft
   disabled: boolean
   onChange: (next: AdvancedSettingsDraft) => void
+  api?: AntigravityClientApi
+  active?: boolean
   t: TranslateFn
 }) {
   const idleValid = parseBoundedInt(draft.idleRecycleMs, 0, 3_600_000) !== undefined
   const graceValid = parseBoundedInt(draft.cancelGraceMs, 0, 60_000) !== undefined
+  const [storage, setStorage] = React.useState<StorageStatsResult | null>(null)
+  const [storageBusy, setStorageBusy] = React.useState<'idle' | 'loading' | StorageMaintenanceAction>('idle')
+  const storageLoadedRef = React.useRef(false)
+  const aliveRef = React.useRef(true)
+
+  React.useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
+
+  const loadStorage = React.useCallback(async () => {
+    if (!api) return
+    setStorageBusy('loading')
+    try {
+      const next = await api.getStorageStats()
+      if (aliveRef.current) setStorage(next)
+    } catch (error) {
+      if (aliveRef.current) {
+        setStorage({
+          status: 'error',
+          count: 0,
+          totalSize: '0 B',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    } finally {
+      if (aliveRef.current) setStorageBusy('idle')
+    }
+  }, [api])
+
+  const runMaintenance = React.useCallback(async (action: StorageMaintenanceAction) => {
+    if (!api) return
+    setStorageBusy(action)
+    try {
+      const next = await api.maintainStorage(action)
+      if (aliveRef.current) setStorage(next)
+    } catch (error) {
+      if (aliveRef.current) {
+        setStorage({
+          status: 'error',
+          count: 0,
+          totalSize: '0 B',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    } finally {
+      if (aliveRef.current) setStorageBusy('idle')
+    }
+  }, [api])
+
+  React.useEffect(() => {
+    if (!api || !active) return
+    if (!storageLoadedRef.current) {
+      storageLoadedRef.current = true
+      void loadStorage()
+    }
+    return api.subscribeAccountChanged(() => {
+      void loadStorage()
+    })
+  }, [api, active, loadStorage])
 
   return (
     <div style={{ display: 'grid', gap: '12px' }}>
@@ -79,16 +143,6 @@ export function AdvancedTab({
           placeholder={t('advanced.proxyUrl.placeholder')}
           value={draft.proxyUrl}
           onChange={(e) => onChange({ ...draft, proxyUrl: e.target.value })}
-        />
-      </Field>
-
-      <Field label={t('advanced.agentMode.label')} description={t('advanced.agentMode.desc')}>
-        <TextInput
-          type="text"
-          disabled={disabled}
-          placeholder={t('advanced.agentMode.placeholder')}
-          value={draft.agentMode}
-          onChange={(e) => onChange({ ...draft, agentMode: e.target.value })}
         />
       </Field>
 
@@ -153,6 +207,47 @@ export function AdvancedTab({
           />
         </Field>
       </div>
+
+      {api ? (
+        <Card aria-label={t('advanced.storage.title')}>
+          <div style={{ display: 'grid', gap: '8px' }}>
+            <div style={{ fontWeight: 600 }}>{t('advanced.storage.title')}</div>
+            <span className="dpui-muted">{t('advanced.storage.desc')}</span>
+            {storageBusy === 'loading' && !storage ? (
+              <span className="dpui-muted">{t('advanced.storage.loading')}</span>
+            ) : storage?.status === 'error' ? (
+              <Notice kind="error">{storage.message || '读取失败'}</Notice>
+            ) : storage ? (
+              <div style={{ display: 'grid', gap: '4px' }}>
+                <div>
+                  {storage.backupsSize
+                    ? t('advanced.storage.summaryWithBackups', {
+                        count: storage.count,
+                        size: storage.totalSize,
+                        backups: storage.backupsSize,
+                      })
+                    : t('advanced.storage.summary', { count: storage.count, size: storage.totalSize })}
+                </div>
+                {storage.message ? <Notice kind="ok">{storage.message}</Notice> : null}
+              </div>
+            ) : null}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+              <Button disabled={storageBusy !== 'idle'} onClick={() => { void loadStorage() }}>
+                {t('advanced.storage.refresh')}
+              </Button>
+              <Button disabled={storageBusy !== 'idle'} onClick={() => { void runMaintenance('compact') }}>
+                {storageBusy === 'compact' ? t('advanced.storage.compacting') : t('advanced.storage.compact')}
+              </Button>
+              <ConfirmButton
+                label={storageBusy === 'clean-old' ? t('advanced.storage.cleaning') : t('advanced.storage.cleanOld')}
+                confirmLabel={t('advanced.storage.confirmCleanOld')}
+                disabled={storageBusy !== 'idle'}
+                onConfirm={() => { void runMaintenance('clean-old') }}
+              />
+            </div>
+          </div>
+        </Card>
+      ) : null}
     </div>
   )
 }

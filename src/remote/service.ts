@@ -13,6 +13,7 @@ import {
   parseAccountIdRequest,
   parseImportRefreshTokenRequest,
   parseListModelsRequest,
+  parseMaintainStorageRequest,
   parseReadQuotaRequest,
   parseStartLoginRequest,
   parseSubmitCallbackRequest,
@@ -24,13 +25,21 @@ import type {
   ImportRefreshTokenRequest,
   InstallCliResult,
   ListModelsRequest,
+  MaintainStorageRequest,
   ModelsResult,
   QuotaSnapshot,
   ReadQuotaRequest,
   StartLoginRequest,
+  StorageStatsResult,
   SubmitCallbackRequest,
 } from '../shared/rpc-contract.js'
-import { fetchAgyCredits, fetchAgyUsage, QUOTA_CACHE_MS } from '../runtime/agy-cli.js'
+import {
+  fetchAgyConversationsSummary,
+  fetchAgyCredits,
+  fetchAgyUsage,
+  maintainAgyConversations,
+  QUOTA_CACHE_MS,
+} from '../runtime/agy-cli.js'
 import type { CliRun } from '../runtime/agy-cli.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import type { AccountsManager } from '../accounts/manager.js'
@@ -218,6 +227,63 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   async installCli(): Promise<InstallCliResult> {
     return this._options.installCli()
+  }
+
+  /* ── CLI 会话磁盘存储统计与维护 RPC ──────────────────────────────── */
+
+  async getStorageStats(): Promise<StorageStatsResult> {
+    const cli = this._options.resolveCli?.()
+    if (!cli) {
+      return { status: 'error', count: 0, totalSize: '0 B', message: '未找到官方 agy CLI' }
+    }
+    try {
+      const account = this.resolveAccount()
+      const cliHome = account.system ? undefined : account.home
+      const summary = await fetchAgyConversationsSummary(cli.run, cli.cliPath, cliHome)
+      return {
+        status: 'ok',
+        count: summary.count,
+        totalSize: summary.totalSize,
+        ...(summary.backupsSize ? { backupsSize: summary.backupsSize } : {}),
+      }
+    } catch (error) {
+      return {
+        status: 'error',
+        count: 0,
+        totalSize: '0 B',
+        message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+      }
+    }
+  }
+
+  async maintainStorage(request?: MaintainStorageRequest): Promise<StorageStatsResult> {
+    const parsed = parseMaintainStorageRequest(request)
+    const cli = this._options.resolveCli?.()
+    if (!cli) {
+      return { status: 'error', count: 0, totalSize: '0 B', message: '未找到官方 agy CLI' }
+    }
+    try {
+      const account = this.resolveAccount()
+      const cliHome = account.system ? undefined : account.home
+      const outcome = await maintainAgyConversations(cli.run, cli.cliPath, parsed.action, cliHome)
+      this._options.log?.info(
+        `antigravity-acp: 会话存储维护完成（action=${parsed.action}，账号=${account.id}，剩余=${outcome.summary.count}/${outcome.summary.totalSize}）`,
+      )
+      return {
+        status: 'ok',
+        count: outcome.summary.count,
+        totalSize: outcome.summary.totalSize,
+        ...(outcome.summary.backupsSize ? { backupsSize: outcome.summary.backupsSize } : {}),
+        message: outcome.detail,
+      }
+    } catch (error) {
+      return {
+        status: 'error',
+        count: 0,
+        totalSize: '0 B',
+        message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+      }
+    }
   }
 
   /* ── 套餐额度与 AI Credits RPC ───────────────────────────────────── */

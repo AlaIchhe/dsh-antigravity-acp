@@ -282,9 +282,6 @@ export function AntigravitySettingsCard({
     if (advDraft.proxyUrl.trim() !== advBaseline.proxyUrl.trim()) {
       ops.push({ op: 'set', path: ['proxyUrl'], value: advDraft.proxyUrl.trim() })
     }
-    if (advDraft.agentMode.trim() !== advBaseline.agentMode.trim()) {
-      ops.push({ op: 'set', path: ['agentMode'], value: advDraft.agentMode.trim() })
-    }
     if (advDraft.agyCliPath.trim() !== advBaseline.agyCliPath.trim()) {
       ops.push({ op: 'set', path: ['agyCliPath'], value: advDraft.agyCliPath.trim() })
     }
@@ -303,7 +300,6 @@ export function AntigravitySettingsCard({
     if (ops.length === 0) return
     const normalized: AdvancedSettingsDraft = {
       proxyUrl: advDraft.proxyUrl.trim(),
-      agentMode: advDraft.agentMode.trim(),
       agyCliPath: advDraft.agyCliPath.trim(),
       cliCreditsEnabled: advDraft.cliCreditsEnabled,
       resumeSessions: advDraft.resumeSessions,
@@ -367,6 +363,8 @@ export function AntigravitySettingsCard({
                 draft={advDraft}
                 disabled={!writable || saving}
                 onChange={setAdvDraft}
+                api={api}
+                active={tab === 'advanced'}
                 t={t}
               />
               <DirtyBar

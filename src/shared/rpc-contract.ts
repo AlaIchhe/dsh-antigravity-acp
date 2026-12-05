@@ -128,6 +128,20 @@ export interface InstallCliResult {
   message: string
 }
 
+export type StorageMaintenanceAction = 'compact' | 'clean-old'
+
+export interface MaintainStorageRequest {
+  action: StorageMaintenanceAction
+}
+
+export interface StorageStatsResult {
+  status: 'ok' | 'error'
+  count: number
+  totalSize: string
+  backupsSize?: string
+  message?: string
+}
+
 /* ── 请求类型 ──────────────────────────────────────────────────────── */
 
 export interface ReadQuotaRequest {
@@ -267,6 +281,21 @@ export function parseInstallCliResult(value: unknown): InstallCliResult {
   return value as unknown as InstallCliResult
 }
 
+export function parseMaintainStorageRequest(value: unknown): MaintainStorageRequest {
+  if (!isRecord(value) || (value.action !== 'compact' && value.action !== 'clean-old')) {
+    throw new TypeError('Invalid MaintainStorageRequest')
+  }
+  return { action: value.action }
+}
+
+export function parseStorageStatsResult(value: unknown): StorageStatsResult {
+  if (!isRecord(value)) throw new TypeError('Invalid StorageStatsResult')
+  if (value.status !== 'ok' && value.status !== 'error') throw new TypeError('Invalid StorageStatsResult.status')
+  if (typeof value.count !== 'number' || !Number.isFinite(value.count)) throw new TypeError('Invalid StorageStatsResult.count')
+  if (typeof value.totalSize !== 'string') throw new TypeError('Invalid StorageStatsResult.totalSize')
+  return value as unknown as StorageStatsResult
+}
+
 /* ── 共享 Typert Invocation 描述符 ──────────────────────────────────── */
 
 const accountsResultCodec = strictCodec(`${PACKAGE_NAME}#AccountsResult`, parseAccountsResult)
@@ -341,5 +370,15 @@ export const ANTIGRAVITY_REMOTE_INVOCATIONS: readonly InvocationDescriptor[] = [
     'installCli',
     undefined,
     strictCodec(`${PACKAGE_NAME}#InstallCliResult`, parseInstallCliResult),
+  ),
+  directMethod(
+    'getStorageStats',
+    undefined,
+    strictCodec(`${PACKAGE_NAME}#StorageStatsResult`, parseStorageStatsResult),
+  ),
+  directMethod(
+    'maintainStorage',
+    strictCodec(`${PACKAGE_NAME}#MaintainStorageRequest`, parseMaintainStorageRequest),
+    strictCodec(`${PACKAGE_NAME}#StorageStatsResult`, parseStorageStatsResult),
   ),
 ]
