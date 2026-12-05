@@ -68,6 +68,7 @@ export interface LiveSession {
 export type SessionDecision =
   | { kind: 'reuse'; live: LiveSession; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { kind: 'resume'; entry: SessionMapEntry; needsConfigUpdate: boolean; deltaStartIndex?: number }
+  | { kind: 'fork'; parentKey: string; parentEntry: EvaluatedRecord; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { kind: 'reset-fresh'; reason: string }
   | { kind: 'unrecoverable'; reason: string }
 
@@ -206,6 +207,8 @@ export class SessionCoordinator {
     options: GenerateOptions
     hasPriorHistory: boolean
     isSeededSession?: boolean
+    /** 分叉/种子会话的父会话键（`<parentSessionId>::chat`），用于尝试免冷重放 `session/fork`。 */
+    parentKey?: string
     /** 最近一条 assistant 回复明确来自其它 provider（见 `lastAssistantFromOtherProvider`）。 */
     lastAssistantForeign?: boolean
     resumeEnabled: boolean
@@ -219,6 +222,7 @@ export class SessionCoordinator {
       options,
       hasPriorHistory,
       isSeededSession = false,
+      parentKey,
       lastAssistantForeign = false,
       resumeEnabled,
       hasValidBridgeScope,
@@ -300,10 +304,38 @@ export class SessionCoordinator {
       return { kind: 'reset-fresh', reason: '上一轮失效的 ACP 会话已清理，按全新会话重试' }
     }
 
-    // 3. 有历史：尝试从磁盘映射恢复
+    // 3. 有历史：尝试从磁盘映射恢复（分叉会话无自身映射时优先尝试 `session/fork` 父会话）
+    const tryForkFromParent = async (): Promise<SessionDecision | undefined> => {
+      if (!isSeededSession || !parentKey || parentKey === key) return undefined
+      const parentLive = this.#live.get(parentKey)
+      if (
+        parentLive
+        && currentAccountId !== undefined
+        && parentLive.accountId === currentAccountId
+        && currentAccountRevision !== undefined
+        && parentLive.accountRevision !== undefined
+        && parentLive.accountRevision !== currentAccountRevision
+      ) {
+        return undefined
+      }
+      const parentRecord: EvaluatedRecord | undefined = parentLive ?? (await this.#store?.get(parentKey))
+      if (!parentRecord) return undefined
+      const parentCheck = evaluateRecordContinuity(parentRecord, options, this.#cwd, currentAccountId)
+      if (!parentCheck.ok) return undefined
+      return {
+        kind: 'fork',
+        parentKey,
+        parentEntry: parentRecord,
+        needsConfigUpdate: parentCheck.needsConfigUpdate,
+        ...(parentCheck.deltaStartIndex === undefined ? {} : { deltaStartIndex: parentCheck.deltaStartIndex }),
+      }
+    }
+
     if (!resumeEnabled) {
       const existing = await this.#store?.get(key)
       if (isSeededSession && !existing) {
+        const forkDecision = await tryForkFromParent()
+        if (forkDecision) return forkDecision
         return { kind: 'reset-fresh', reason: '分叉会话首次接入 ACP，按新会话开始（历史保留）' }
       }
       this.#store?.delete(key)
@@ -312,6 +344,8 @@ export class SessionCoordinator {
     const entry = await this.#store?.get(key)
     if (!entry) {
       if (isSeededSession) {
+        const forkDecision = await tryForkFromParent()
+        if (forkDecision) return forkDecision
         return { kind: 'reset-fresh', reason: '分叉会话首次接入 ACP，按新会话开始（历史保留）' }
       }
       if (lastAssistantForeign) {
@@ -422,6 +456,49 @@ export class SessionCoordinator {
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
       ...(input.entry.cancelled === true ? { cancelled: true } : {}),
+    }
+    this.#live.set(input.key, live)
+    return live
+  }
+
+  registerForked(input: {
+    key: string
+    sessionId: string
+    parentEntry: EvaluatedRecord
+    link: AgentLink
+    usesTools: boolean
+    route: string
+    routeBase: string
+    routeSystem: string
+    configOptions?: readonly SessionConfigOption[]
+    systemDigest?: string
+    accountId?: string
+    accountRevision?: number
+  }): LiveSession {
+    this.#recoverableFreshResets.delete(input.key)
+    const resolvedAccountId = input.parentEntry.accountId ?? input.accountId
+    const live: LiveSession = {
+      key: input.key,
+      sessionId: input.sessionId,
+      link: input.link,
+      cwd: input.parentEntry.cwd,
+      sentCount: input.parentEntry.sentCount,
+      sentHash: input.parentEntry.sentHash,
+      ...(input.parentEntry.coreSentCount === undefined ? {} : { coreSentCount: input.parentEntry.coreSentCount }),
+      ...(input.parentEntry.coreSentHash === undefined ? {} : { coreSentHash: input.parentEntry.coreSentHash }),
+      ...(input.parentEntry.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...input.parentEntry.sentDeveloperDigests] }),
+      ...(input.parentEntry.outputHash === undefined ? {} : { outputHash: input.parentEntry.outputHash }),
+      route: input.route,
+      routeBase: input.routeBase,
+      routeSystem: input.routeSystem,
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      ...(resolvedAccountId === undefined ? {} : { accountId: resolvedAccountId }),
+      ...(input.accountRevision === undefined ? {} : { accountRevision: input.accountRevision }),
+      usesTools: input.usesTools,
+      ...(input.systemDigest === undefined ? {} : { systemDigest: input.systemDigest }),
+      systemViaMeta: true,
+      ...(input.configOptions ? { configOptions: input.configOptions } : {}),
+      ...(input.parentEntry.cancelled === true ? { cancelled: true } : {}),
     }
     this.#live.set(input.key, live)
     return live

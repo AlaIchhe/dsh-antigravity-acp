@@ -5,6 +5,7 @@ import type { Usage as AcpUsage } from '@agentclientprotocol/sdk'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 
 const FINAL_STEP_PRESSURE_GUARD_RATIO = 1.15
+const FINAL_STEP_PRESSURE_FLOOR_RATIO = 0.5
 const INTERMEDIATE_CACHE_READ_PRIOR = 0.4
 
 interface NormalizedAcpUsage {
@@ -92,18 +93,23 @@ function buildUsage(parts: {
 
 export class TurnUsageAccounting {
   #currentUsed: number | undefined
+  #hasFreshObservation = false
   #emittedSteps = 0
   #emittedInput = 0
   #emittedCacheRead = 0
 
   noteObservedUsed(used: number): void {
     const valid = asNonNegativeInt(used)
-    if (valid !== undefined && valid > 0) this.#currentUsed = valid
+    if (valid !== undefined && valid > 0) {
+      this.#currentUsed = valid
+      this.#hasFreshObservation = true
+    }
   }
 
   emitIntermediateStep(): TokenUsage | undefined {
     const used = this.#currentUsed
-    if (used === undefined || used <= 0) return undefined
+    if (used === undefined || used <= 0 || !this.#hasFreshObservation) return undefined
+    this.#hasFreshObservation = false
     const cacheRead = this.#emittedSteps === 0
       ? 0
       : Math.min(used, Math.round(used * INTERMEDIATE_CACHE_READ_PRIOR))
@@ -131,7 +137,7 @@ export class TurnUsageAccounting {
 
     const fullPrompt = full.inputTokens + full.cacheReadTokens + full.cacheWriteTokens
     const emittedPrompt = this.#emittedInput + this.#emittedCacheRead
-    let remPromptTotal = Math.max(0, fullPrompt - emittedPrompt)
+    const remPromptTotal = Math.max(0, fullPrompt - emittedPrompt)
     const rawRemInput = Math.max(0, full.inputTokens - this.#emittedInput)
     const rawRemCacheRead = Math.max(0, full.cacheReadTokens - this.#emittedCacheRead)
     const rawRemCacheWrite = full.cacheWriteTokens
@@ -140,8 +146,11 @@ export class TurnUsageAccounting {
     const observedUsed = this.#currentUsed
     if (observedUsed !== undefined && observedUsed > 0) {
       const guardCeiling = Math.ceil(observedUsed * FINAL_STEP_PRESSURE_GUARD_RATIO)
-      if (remPromptTotal > guardCeiling) {
-        buckets = scalePromptBuckets(buckets.inputTokens, buckets.cacheReadTokens, buckets.cacheWriteTokens, observedUsed)
+      const guardFloor = Math.floor(observedUsed * FINAL_STEP_PRESSURE_FLOOR_RATIO)
+      if (remPromptTotal > guardCeiling || remPromptTotal < guardFloor) {
+        // 用整轮真实比例锚定到实测上下文水位：既防止 K_acp > K_dsh 时爆上下文环，
+        // 也防止差额归零或过小时把 DSH 的 last-wins 上下文占用环瞬间打回 0%。
+        buckets = scalePromptBuckets(full.inputTokens, full.cacheReadTokens, full.cacheWriteTokens, observedUsed)
       }
     }
 

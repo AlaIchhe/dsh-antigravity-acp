@@ -1,5 +1,5 @@
 /**
- * 官方 `agy` CLI 的只读取数通道：模型清单（`models`）、套餐额度（`-p /usage`）与
+ * 官方 `agy` CLI 的只读取数通道：模型清单（`models`）、套餐额度（`usage --json`）与
  * AI Credits（`-p /credits`）。绝不发对话、绝不写凭据，子进程一律经 ctx.subprocess。
  */
 import { homedir } from 'node:os'
@@ -308,11 +308,14 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
   }
 }
 
+const CLI_USAGE_UNAUTH_RE = /Authentication required|Please visit the URL to log in|Please sign in|not signed in|not logged (?:in|into)|authentication failed/i
+
 export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: string): Promise<QuotaSnapshot> {
   const updatedAt = new Date().toISOString()
   try {
+    // 统一走官方 `agy usage --json`（agy 1.5.22+）：不创建对话记录、不写 conversations/*.db。
     const result = await run({
-      argv: [cliPath, '--output-format', 'json', '--print', '/usage'],
+      argv: [cliPath, 'usage', '--json'],
       timeoutMs: AGY_CLI_TIMEOUT_MS,
       ...(homeDir ? { homeDir } : {}),
     })
@@ -323,7 +326,9 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: stri
       parsedJson = undefined
     }
     const jsonErrorText = typeof asRecord(parsedJson).error === 'string' ? (asRecord(parsedJson).error as string) : ''
-    const refusal = classifyAgyAccountRefusal(jsonErrorText) ?? classifyAgyAccountRefusal(result.stderr)
+    const refusal = classifyAgyAccountRefusal(jsonErrorText)
+      ?? classifyAgyAccountRefusal(result.stderr)
+      ?? classifyAgyAccountRefusal(result.stdout)
     if (refusal) {
       return {
         status: 'error',
@@ -337,8 +342,9 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: stri
       }
     }
     if (result.exitCode !== 0) {
-      const detail = redactSensitiveText((jsonErrorText || result.stderr).slice(-500))
-      const unauth = /Authentication required|Please visit the URL to log in|not logged (?:in|into)|authentication failed/i.test(detail)
+      const rawDetail = jsonErrorText || result.stderr.trim() || result.stdout.trim()
+      const detail = redactSensitiveText(rawDetail.slice(-500))
+      const unauth = CLI_USAGE_UNAUTH_RE.test(detail)
       return {
         status: 'error',
         updatedAt,
@@ -347,12 +353,12 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: stri
           code: unauth ? 'token-missing' : 'request-failed',
           message: unauth
             ? '当前账号未登录或登录已失效，请重新登录 Antigravity 账号'
-            : `agy /usage 退出码 ${result.exitCode}${detail ? `：${detail}` : ''}`,
+            : `agy usage 退出码 ${result.exitCode}${detail ? `：${detail}` : ''}`,
         },
       }
     }
     if (parsedJson === undefined) {
-      throw new AgyCliError('cli-bad-output', 'agy /usage 输出不是合法 JSON')
+      throw new AgyCliError('cli-bad-output', 'agy usage 输出不是合法 JSON')
     }
     return parseAgyUsage(parsedJson, updatedAt)
   } catch (error) {
@@ -370,7 +376,7 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: stri
         },
       }
     }
-    const unauth = /无法完成登录态刷新|Authentication required|未登录/i.test(message)
+    const unauth = /无法完成登录态刷新|Authentication required|Please sign in|not signed in|未登录/i.test(message)
     return {
       status: 'error',
       updatedAt,

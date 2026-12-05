@@ -6,7 +6,7 @@
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AnyMessage } from '@agentclientprotocol/sdk'
-import { AgentLink, AGY_LINK_ERROR, AgentLinkError, agentStreamFromSubprocess, boundedFrameStream, launchAcpAgent, officialAgentEnv } from '../src/protocol/agent-link.js'
+import { ACP_JSONRPC_RESOURCE_NOT_FOUND, AgentLink, AGY_LINK_ERROR, AgentLinkError, agentStreamFromSubprocess, boundedFrameStream, isResourceNotFoundError, launchAcpAgent, officialAgentEnv } from '../src/protocol/agent-link.js'
 import type { Stream } from '@agentclientprotocol/sdk'
 
 /** client 侧 Stream 与 fake agent 侧读写端的交叉连接。 */
@@ -703,5 +703,65 @@ describe('AgentLink 活跃续期超时（onTimerControl）', () => {
     const first = await reader.read()
     expect(first.done).toBe(false)
     await expect(reader.read()).rejects.toMatchObject({ code: AGY_LINK_ERROR.PROTOCOL_VIOLATION })
+  })
+
+  it('supportsForkSession / forkSession 校验能力、转发请求并识别 -32002 资源不存在错误', async () => {
+    const { stream, agentIn, agentOut } = fakePair()
+    const link = new AgentLink({ stream, requestTimeoutMs: 500 })
+    link.start()
+    const seenMethods: string[] = []
+    const responder = (async () => {
+      for (;;) {
+        const { done, value } = await agentIn.read()
+        if (done) break
+        if (!('method' in value) || !('id' in value) || value.id === undefined) continue
+        seenMethods.push(value.method)
+        if (value.method === 'initialize') {
+          await agentOut.write({
+            jsonrpc: '2.0',
+            id: value.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { resume: {}, fork: {} } },
+            },
+          })
+        } else if (value.method === 'session/fork') {
+          const p = value.params as { sessionId: string }
+          if (p.sessionId === 'missing-parent') {
+            await agentOut.write({
+              jsonrpc: '2.0',
+              id: value.id,
+              error: { code: ACP_JSONRPC_RESOURCE_NOT_FOUND, message: 'session not found' },
+            })
+          } else {
+            await agentOut.write({
+              jsonrpc: '2.0',
+              id: value.id,
+              result: { sessionId: 'forked-sess-1', configOptions: [] },
+            })
+          }
+        }
+      }
+    })()
+
+    try {
+      await link.initialize()
+      expect(link.supportsForkSession()).toBe(true)
+      const res = await link.forkSession({ sessionId: 'parent-sess-1', cwd: '/work', mcpServers: [] })
+      expect(res.sessionId).toBe('forked-sess-1')
+      expect(link.sessionId).toBe('forked-sess-1')
+
+      let caught: unknown
+      try {
+        await link.forkSession({ sessionId: 'missing-parent', cwd: '/work', mcpServers: [] })
+      } catch (err) {
+        caught = err
+      }
+      expect(isResourceNotFoundError(caught)).toBe(true)
+      expect(seenMethods).toEqual(['initialize', 'session/fork', 'session/fork'])
+    } finally {
+      await link.close()
+      await responder
+    }
   })
 })

@@ -432,4 +432,55 @@ describe('agy verification URL unescaping & refusal classification', () => {
       rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('fetchAgyUsage invokes `agy usage --json` directly without legacy fallback and classifies stdout sign-in errors', async () => {
+    const calls: string[][] = []
+    const okPayload = JSON.stringify({
+      conversation_id: '',
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [{ name: 'Weekly Limit', remaining_fraction: 0.5 }],
+            },
+          ],
+        },
+      },
+    })
+
+    // 1. 直接走 `agy usage --json`
+    const ok = await fetchAgyUsage(async ({ argv }) => {
+      calls.push([...argv])
+      return { exitCode: 0, stdout: okPayload, stderr: '' }
+    }, '/usr/local/bin/agy')
+    expect(ok.status).toBe('ok')
+    expect(calls).toEqual([['/usr/local/bin/agy', 'usage', '--json']])
+
+    // 2. 不再静默回退旧版 `--print /usage`：命令失败时直接透出错误
+    const errCalls: string[][] = []
+    const failed = await fetchAgyUsage(async ({ argv }) => {
+      errCalls.push([...argv])
+      return { exitCode: 2, stdout: '', stderr: 'unknown command "usage" for "agy"' }
+    }, '/usr/local/bin/agy')
+    expect(failed.status).toBe('error')
+    expect(failed.error?.code).toBe('request-failed')
+    expect(errCalls).toEqual([['/usr/local/bin/agy', 'usage', '--json']])
+
+    // 3. `agy usage --json` 未登录在 stdout 打印 `Please sign in to view account usage.` 时准确判为 token-missing
+    const unauthCalls: string[][] = []
+    const unauth = await fetchAgyUsage(async ({ argv }) => {
+      unauthCalls.push([...argv])
+      return {
+        exitCode: 1,
+        stdout: 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n',
+        stderr: '',
+      }
+    }, '/usr/local/bin/agy')
+    expect(unauth.status).toBe('error')
+    expect(unauth.error?.code).toBe('token-missing')
+    expect(unauthCalls).toHaveLength(1)
+  })
 })

@@ -19,6 +19,8 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
+import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
+import type { AgentLinkHandlers } from '../src/protocol/agent-link.js'
 import { AntigravityAcpAdapter, classifyTurnOutcome } from '../src/session/adapter.js'
 import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
 import { findModelSelector, findThoughtLevelSelector, normalizeEffort } from '../src/session/model-router.js'
@@ -440,6 +442,30 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     expect(describeUpstreamErrorNotice('⚠ RESOURCE_EXHAUSTED (code 429): quota', false)).toContain('HTTP 429')
     expect(describeUpstreamErrorNotice('⚠ RESOURCE_EXHAUSTED (code 429): quota', true)).toBeUndefined()
+    expect(describeUpstreamErrorNotice('⚠ 5-hour usage limit reached', false)).toContain('5 小时滚动额度上限')
+
+    // 同一次 LLM 调用若拆成多批工具派发（无新 usage_update），emitIntermediateStep 不重复累加；
+    // 末步差额若因累积扣减归零或低于实测水位下限，按整轮真实缓存比例锚定到 observedUsed，不把 DSH 上下文环清成 0%。
+    const accMulti = new TurnUsageAccounting()
+    accMulti.noteObservedUsed(266_562)
+    expect(accMulti.emitIntermediateStep()?.totalTokens).toBe(266_562)
+    expect(accMulti.emitIntermediateStep()).toBeUndefined()
+    accMulti.noteObservedUsed(283_846)
+    expect(accMulti.emitIntermediateStep()?.totalTokens).toBe(283_846)
+    const anchored = accMulti.reconcileFinalStep({
+      inputTokens: 180_000,
+      cachedReadTokens: 120_000,
+      cachedWriteTokens: 0,
+      outputTokens: 5_264,
+      thoughtTokens: 4_000,
+      totalTokens: 305_264,
+    })
+    expect(anchored).toBeDefined()
+    expect(anchored!.inputTokens + (anchored!.cacheReadTokens ?? 0) + (anchored!.cacheWriteTokens ?? 0)).toBe(283_846)
+    expect(anchored!.cacheReadTokens).toBeGreaterThan(100_000)
+    expect(anchored!.outputTokens).toBe(5_264)
+    expect(anchored!.reasoningTokens).toBe(4_000)
+    expect(anchored!.totalTokens).toBe(283_846 + 5_264)
 
     const opts = configOptionsFor('gemini-4-neon', 'high')
     expect(findModelSelector(opts)?.currentValue).toBe('gemini-4-neon')
@@ -1752,6 +1778,149 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       { sessionId: 'acp-drift-1', configId: 'model', value: 'gemini-4-neon' },
       { sessionId: 'acp-drift-1', configId: 'thought_level', value: 'high' },
     ])
+
+    await adapter.dispose()
+    await store.close()
+  })
+
+  it('seeded fork session uses ACP session/fork without cold replay and falls back cleanly on -32002 without harming parent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-fork-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let handlers: AgentLinkHandlers | undefined
+    let newCalls = 0
+    let forkCalls = 0
+    let failNextForkWithNotFound = false
+    const prompts: Array<{ sessionId: string; text: string }> = []
+
+    const fakeLink = {
+      closed: false,
+      supportsSystemPromptAppend: () => false,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async () => {
+        newCalls += 1
+        return {
+          sessionId: `acp-new-${newCalls}`,
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+        }
+      },
+      forkSession: async (params: { sessionId: string }) => {
+        forkCalls += 1
+        if (failNextForkWithNotFound) {
+          failNextForkWithNotFound = false
+          throw new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'session not found', {
+            jsonRpc: { code: -32002, message: 'session not found' },
+          })
+        }
+        return {
+          sessionId: `acp-fork-${forkCalls}-from-${params.sessionId}`,
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+        }
+      },
+      setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'high') }),
+      setMode: async () => ({}),
+      closeSession: async () => {},
+      cancel: async () => {},
+      prompt: async (req: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const text = req.prompt.map((b) => b.text ?? '').join('')
+        prompts.push({ sessionId: req.sessionId, text })
+        handlers?.onSessionUpdate?.({
+          sessionId: req.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `reply:${req.sessionId}` } },
+        } as never)
+        return { stopReason: 'end_turn' as const }
+      },
+    }
+
+    const parentSid = 'dsh-parent-fork' as GenerateOptions['sessionId']
+    const childSid1 = 'dsh-child-fork-1' as GenerateOptions['sessionId']
+    const childSid2 = 'dsh-child-fork-2' as GenerateOptions['sessionId']
+    const seededSet = new Set([String(childSid1), String(childSid2)])
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      getLink: async (h) => {
+        handlers = h
+        return fakeLink as never
+      },
+      recycleLink: async () => {},
+      sessionStore: store,
+      isSeededSession: (id) => seededSet.has(id),
+      resolveParentSessionId: (id) => (seededSet.has(id) ? String(parentSid) : undefined),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let finishReason: { kind: string; failure?: { code?: string; message?: string } } | undefined
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishReason = chunk.reason
+      }
+      return { blocks, finishReason }
+    }
+
+    // 1. 父会话跑完 Turn 1
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'parent-secret-alpha' }], source: { kind: 'user' } })
+    const rParent1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: parentSid,
+      messages: [u1],
+    })
+    expect(rParent1.finishReason?.kind).toBe('stop')
+    expect(newCalls).toBe(1)
+    const aParent1 = createAssistantMessage({ content: rParent1.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+
+    // 2. 子会话 1 从父会话末尾分叉：必须命中 ACP session/fork，只发增量 child-q1（绝不冷重放 parent-secret-alpha）
+    const uChild1 = createUserMessage({ content: [{ type: 'text', text: 'child-q1' }], source: { kind: 'user' } })
+    const rChild1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: childSid1,
+      messages: [u1, aParent1, uChild1],
+    })
+    expect(rChild1.finishReason?.kind).toBe('stop')
+    expect(forkCalls).toBe(1)
+    expect(newCalls).toBe(1)
+    expect(prompts[prompts.length - 1]?.sessionId).toBe('acp-fork-1-from-acp-new-1')
+    expect(prompts[prompts.length - 1]?.text).toContain('child-q1')
+    expect(prompts[prompts.length - 1]?.text).not.toContain('parent-secret-alpha')
+
+    // 3. 子会话 2 分叉时遇到服务端 -32002：平滑回退到 newSession 冷重放，且不破坏父会话原映射！
+    failNextForkWithNotFound = true
+    const uChild2 = createUserMessage({ content: [{ type: 'text', text: 'child-q2' }], source: { kind: 'user' } })
+    const rChild2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: childSid2,
+      messages: [u1, aParent1, uChild2],
+    })
+    expect(rChild2.finishReason?.kind).toBe('stop')
+    expect(forkCalls).toBe(2)
+    expect(newCalls).toBe(2)
+    expect(prompts[prompts.length - 1]?.sessionId).toBe('acp-new-2')
+    expect(prompts[prompts.length - 1]?.text).toContain('parent-secret-alpha')
+
+    // 4. 父会话继续 Turn 2 仍原位复用 acp-new-1（未被子会话分叉失败影响）
+    const uParent2 = createUserMessage({ content: [{ type: 'text', text: 'parent-q2' }], source: { kind: 'user' } })
+    const rParent2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: parentSid,
+      messages: [u1, aParent1, uParent2],
+    })
+    expect(rParent2.finishReason?.kind).toBe('stop')
+    expect(prompts[prompts.length - 1]?.sessionId).toBe('acp-new-1')
+    expect(prompts[prompts.length - 1]?.text).not.toContain('parent-secret-alpha')
 
     await adapter.dispose()
     await store.close()

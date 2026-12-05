@@ -26,6 +26,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { AnyRequest, McpServer as AcpMcpServer, RequestPermissionRequest, SessionConfigOption, SessionNotification } from '@agentclientprotocol/sdk'
+import { AGY_LINK_ERROR, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
@@ -34,7 +35,7 @@ import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
 import { AGY_ROUTING_ERROR, applyAgentMode, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
 import { SessionCoordinator } from './session-coordinator.js'
-import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
+import type { EvaluatedRecord, LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
   ContinuationState,
   incrementalMessages,
@@ -94,6 +95,8 @@ export interface AntigravityAdapterOptions {
   resolveAccount?: () => AdapterAccountRef
   /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
   isSeededSession?: (dshSessionId: string) => boolean
+  /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
+  resolveParentSessionId?: (dshSessionId: string) => string | undefined
   onLinkIdle?: (link: AgentLink) => void
   sessionStore?: SessionStore
   cwd?: string
@@ -354,6 +357,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const isSeededSession = options.purpose === undefined && options.sessionId !== undefined
       ? this.#options.isSeededSession?.(String(options.sessionId)) === true
       : false
+    const parentSessionId = isSeededSession && options.sessionId !== undefined
+      ? this.#options.resolveParentSessionId?.(String(options.sessionId))
+      : undefined
+    const parentKey = parentSessionId
+      ? reusableSessionKey({ sessionId: parentSessionId as GenerateOptions['sessionId'], purpose: undefined })
+      : undefined
 
     // 若该对话上一轮刚取消且 agent 尚未确认停止，先等宽限期收尾，
     // 绝不抢在确认前向同一 sessionId 发新 prompt（实测 agent 会直接拒成 wait for it to finish）。
@@ -375,6 +384,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         options,
         hasPriorHistory: priorProviderHistory,
         isSeededSession,
+        ...(parentKey ? { parentKey } : {}),
         lastAssistantForeign: options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, options.provider),
         resumeEnabled: settings.resumeSessions !== false,
         hasValidBridgeScope: (k) => this.#bridge.hasScope(k),
@@ -423,8 +433,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
       } else if (decision.kind === 'resume') {
         live = await this.#resumeSession(chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate)
+        reused = true
+        deltaStartIndex = decision.deltaStartIndex
+      } else if (decision.kind === 'fork') {
+        live = await this.#forkSession(chatKey, bridgeOwner, decision.parentEntry, options, settings, account, decision.needsConfigUpdate)
         reused = live !== undefined
         if (reused) deltaStartIndex = decision.deltaStartIndex
+        else if (priorHistory) {
+          this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
+        }
       } else if (priorHistory) {
         this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
       }
@@ -868,13 +885,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
     account: AdapterAccountRef | undefined,
     needsConfigUpdate = false,
-  ): Promise<LiveSession | undefined> {
+  ): Promise<LiveSession> {
     const link = await this.#options.getLink(this.#handlers, options.signal)
     this.#observeLink(link)
-    if (!link.supportsResumeSession()) {
-      this.#options.log?.info('antigravity-acp: agent 未声明 session/resume，改按新会话继续')
-      return undefined
-    }
 
     const tools = options.tools ?? []
     let mcpServers: AcpMcpServer[] = []
@@ -951,10 +964,111 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         throw error
       }
       this.#coordinator.drop(chatKey, true)
+      const detail = isResourceNotFoundError(error)
+        ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
+        : `session/resume 失败：${error instanceof Error ? error.message : String(error)}`
       throw new LlmError(
-        `无法接上原 ACP 会话（session/resume 失败：${error instanceof Error ? error.message : String(error)}）。请新开会话后再试。`,
+        `无法接上原 ACP 会话（${detail}）。请新开会话后再试。`,
         AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
       )
+    }
+  }
+
+  async #forkSession(
+    chatKey: string,
+    bridgeOwner: string,
+    parentEntry: EvaluatedRecord,
+    options: GenerateOptions,
+    settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
+    account: AdapterAccountRef | undefined,
+    needsConfigUpdate = false,
+  ): Promise<LiveSession | undefined> {
+    const link = await this.#options.getLink(this.#handlers, options.signal)
+    this.#observeLink(link)
+
+    const tools = options.tools ?? []
+    let mcpServers: AcpMcpServer[] = []
+    let bridgeBegun = false
+    let forkedSessionId: string | undefined
+    try {
+      if (tools.length > 0) {
+        this.#bridge.beginRound(tools, bridgeOwner)
+        bridgeBegun = true
+        if (!this.#bridge.listening) await this.#bridge.start()
+        mcpServers = this.#bridge.acpRegistration(bridgeOwner)
+      }
+
+      const timeoutMs = Math.min(settings.promptTimeoutMs ?? 1_800_000, 120_000)
+      const response = await link.forkSession({
+        sessionId: parentEntry.sessionId,
+        cwd: this.#cwd,
+        mcpServers,
+        _meta: { disableBuiltInTools: true },
+      }, { signal: options.signal, timeoutMs })
+      forkedSessionId = response.sessionId
+      throwIfAborted(options.signal)
+
+      this.#catalog.observeConfigOptions(response.configOptions, { authoritative: false })
+      this.#catalog.observeAvailableModels(response)
+      this.#coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
+      const updated = await applySessionSelection({
+        link,
+        sessionId: forkedSessionId,
+        configOptions: response.configOptions,
+        model: options.model,
+        effort: options.reasoningEffort,
+        signal: options.signal,
+        log: this.#options.log,
+      })
+      if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+      await applyAgentMode({
+        link,
+        sessionId: forkedSessionId,
+        mode: settings.agentMode,
+        modes: response.modes,
+        signal: options.signal,
+        log: this.#options.log,
+      })
+
+      this.#options.log?.info(
+        `antigravity-acp: 已免重放分叉 ACP 会话 parent=${parentEntry.sessionId} -> session=${forkedSessionId} sent=${parentEntry.sentCount}`
+        + `${needsConfigUpdate ? `（同步配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}）` : ''}`,
+      )
+      return this.#coordinator.registerForked({
+        key: chatKey,
+        sessionId: forkedSessionId,
+        parentEntry,
+        link,
+        usesTools: tools.length > 0,
+        route: routeFingerprint(options),
+        routeBase: routeBaseFingerprint(options),
+        routeSystem: routeSystemFingerprint(options),
+        configOptions: updated ?? response.configOptions ?? undefined,
+        systemDigest: systemMessagesDigest(options.messages),
+        accountId: account?.id,
+        accountRevision: account?.revision,
+      })
+    } catch (error) {
+      if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
+        this.#coordinator.markLinkConfigDirty(link)
+      }
+      if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '分叉失败')
+      if (forkedSessionId && !link.closed) void link.closeSession(forkedSessionId).catch(() => undefined)
+      if (options.signal?.aborted) throwIfAborted(options.signal)
+      if (
+        error instanceof LlmError
+        && (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED || error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
+      ) {
+        throw error
+      }
+      if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY) {
+        throw new LlmError(error.message, AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY)
+      }
+      const detail = isResourceNotFoundError(error)
+        ? '父 ACP 会话已不存在（-32002）'
+        : (error instanceof Error ? error.message : String(error))
+      this.#options.log?.warn(`antigravity-acp: session/fork 失败，将回退到新会话冷重放（${detail}）`)
+      return undefined
     }
   }
 

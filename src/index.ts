@@ -159,6 +159,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean } } | undefined } | undefined
       return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
     },
+    resolveParentSessionId: (dshSessionId) => {
+      const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean; parentSession?: string } } | undefined } | undefined
+      const header = sessions?.get?.(dshSessionId)?.header
+      if (header?.isSeeded !== true || !header.parentSession) return undefined
+      return String(header.parentSession)
+    },
     onLinkIdle: () => {
       void runtime.drainRetired().catch(() => undefined)
     },

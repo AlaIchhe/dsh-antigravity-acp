@@ -22,6 +22,8 @@ import type {
   AnyResponse,
   CancelNotification,
   ClientCapabilities,
+  ForkSessionRequest,
+  ForkSessionResponse,
   Implementation,
   InitializeRequest,
   InitializeResponse,
@@ -69,6 +71,15 @@ export const AGY_LINK_ERROR = {
   INCOMPATIBLE_PROTOCOL: 'AGY_INCOMPATIBLE_PROTOCOL',
   UNSUPPORTED_CAPABILITY: 'AGY_UNSUPPORTED_CAPABILITY',
 } as const
+
+/** ACP / JSON-RPC 标准资源不存在错误码（`agy 1.5.20+` 对失效或跨应用会话返回 `-32002`）。 */
+export const ACP_JSONRPC_RESOURCE_NOT_FOUND = -32002
+
+export function isResourceNotFoundError(error: unknown): boolean {
+  return error instanceof AgentLinkError
+    && error.code === AGY_LINK_ERROR.AGENT_REFUSED
+    && error.jsonRpc?.code === ACP_JSONRPC_RESOURCE_NOT_FOUND
+}
 
 export class AgentLinkError extends Error {
   /** AGY_* 机器错误码。 */
@@ -602,8 +613,8 @@ export class AgentLink {
    */
   supportsResumeSession(): boolean {
     const caps = this.#initializeResponse?.agentCapabilities as
-      { sessionCapabilities?: { resume?: unknown }; session_capabilities?: { resume?: unknown } } | null | undefined
-    const resume = caps?.sessionCapabilities?.resume ?? caps?.session_capabilities?.resume
+      { sessionCapabilities?: { resume?: unknown } } | null | undefined
+    const resume = caps?.sessionCapabilities?.resume
     return resume !== undefined && resume !== null
   }
 
@@ -615,6 +626,37 @@ export class AgentLink {
     }
     const response = await this.request<ResumeSessionResponse>('session/resume', request, options)
     this.#boundSessionId = request.sessionId
+    return response
+  }
+
+  /**
+   * `sessionCapabilities.fork`：`agy 1.5.23+` 支持标准 ACP `session/fork`，
+   * 可将已有会话直接分叉成新的活跃会话，无需重放历史。
+   */
+  supportsForkSession(): boolean {
+    const caps = this.#initializeResponse?.agentCapabilities as
+      { sessionCapabilities?: { fork?: unknown } } | null | undefined
+    const fork = caps?.sessionCapabilities?.fork
+    return fork !== undefined && fork !== null
+  }
+
+  /** 分叉已有会话（仅当 agent 声明 `sessionCapabilities.fork` 时可用）。 */
+  async forkSession(request: ForkSessionRequest, options?: AgentLinkRequestOptions): Promise<ForkSessionResponse> {
+    this.#requireInitialized('session/fork')
+    if (!this.supportsForkSession()) {
+      throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端未声明 session/fork，无法免重放分叉会话')
+    }
+    const mcpCapabilities = this.#initializeResponse?.agentCapabilities?.mcpCapabilities
+    for (const server of request.mcpServers ?? []) {
+      if ('type' in server && server.type === 'http' && mcpCapabilities?.http === false) {
+        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 HTTP MCP，无法安全接入 DSH 工具')
+      }
+      if ('type' in server && server.type === 'sse' && mcpCapabilities?.sse === false) {
+        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 SSE MCP')
+      }
+    }
+    const response = await this.request<ForkSessionResponse>('session/fork', request, options)
+    this.#boundSessionId = response.sessionId
     return response
   }
 

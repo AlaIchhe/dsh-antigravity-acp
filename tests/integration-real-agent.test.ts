@@ -108,4 +108,25 @@ describe.skipIf(!REAL_ACP_ENABLED)('真机 ACP 集成（AGY_REAL_ACP=1 才运行
     expect(result.stopReason).toBe('end_turn')
     expect(target.texts.join('')).toContain('pong:hello')
   }, 300_000)
+
+  it('session/fork 分叉已有会话后无需重放历史即可继承上下文记忆', async () => {
+    const target = client()
+    const init = await target.initialize()
+    const caps = (init.agentCapabilities as { sessionCapabilities?: { fork?: unknown } } | undefined)?.sessionCapabilities
+    expect(caps?.fork).toBeDefined()
+    const session = await target.newSession()
+    await target.prompt(session.sessionId, '请记住暗号：FORK-CITADEL-6190。仅回复收到。')
+    const forked = await target.request<{ sessionId: string }>('session/fork', {
+      sessionId: session.sessionId,
+      cwd: REAL_ACP_CWD,
+      mcpServers: [],
+      _meta: { disableBuiltInTools: true },
+    }, 60_000)
+    expect(forked.sessionId).toBeTruthy()
+    expect(forked.sessionId).not.toBe(session.sessionId)
+    const beforeLen = target.texts.length
+    const res = await target.prompt(forked.sessionId, '刚才我让你记住的暗号是什么？只回复暗号本身。')
+    expect(res.stopReason).toBe('end_turn')
+    expect(target.texts.slice(beforeLen).join('')).toContain('FORK-CITADEL-6190')
+  }, 180_000)
 })

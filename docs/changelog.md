@@ -4,6 +4,21 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.7 · 2026-12-05（接入 `agy usage --json` 与 ACP `session/fork` 免重放分叉、修复多步上下文环归零并清理旧版回退）
+
+- **优化：额度查询切换为官方 `agy usage --json`（`agy 1.5.22+`）**（[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)）：
+  - 直接调用独立子命令 `agy usage --json`（`conversation_id: ""`，不再为查额度新建对话 `.db`），同步补齐对 stdout `Please sign in to view account usage.` 的 `token-missing` 精准分类；已移除旧版 `--print /usage` 回退分支。
+- **新增：标准 ACP `session/fork` 零冷重放分叉（`agy 1.5.23+`）与协议错误细化**（[src/protocol/agent-link.ts](../src/protocol/agent-link.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/index.ts](../src/index.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+  - `AgentLink` 新增 `supportsForkSession()` / `forkSession()` 与 JSON-RPC `-32002`（资源不存在）识别；
+  - 从 DSH `session.header.parentSession` 定位父会话映射，当分叉/种子会话前缀与父会话严格连续时直接走 `session/fork` 免冷重放继续对话；运行时若父会话已被清理（`-32002`）则自动回退新会话冷重放且不破坏父会话原映射；
+  - `describeUpstreamErrorNotice` 新增识别 `agy 1.5.25` 的 `⚠ 5-hour usage limit reached` 限额提示；`#resumeSession` 对 `-32002` 输出明确诊断。
+- **修复：多步工具回合重复累加用量与末步将 DSH 上下文占用环清回 `0%`**（[src/session/usage-accounting.ts](../src/session/usage-accounting.ts)）：
+  - `TurnUsageAccounting` 仅在收到新的 `usage_update` 时才上报中间步用量，避免同一次模型调用分批派发工具时重复累加账单；
+  - `reconcileFinalStep()` 补齐与 `1.15×` 上限对称的 `0.5×` 下限保护，差额归零或过低时按整轮真实缓存比例锚定至实测 `observedUsed`，不再把 DSH 上下文环打回 `0%`。
+- **清理：移除所有旧版兼容回退**（[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/protocol/agent-link.ts](../src/protocol/agent-link.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 移除 `--print /usage` 旧版回退、旧版 snake_case `session_capabilities` 读取及缺少 `session/resume` / `session/fork` 能力时的静默降级，统一直接显式报 `AGY_UNSUPPORTED_CAPABILITY`。
+- **断言与验证**：[docs/claims.md](claims.md) 新增真机断言 `#44`、`#45`、`#46`；离线与 CLI 测试（13 套件 127/127）、真机 `real-usage-accounting`（2/2）与真机 `integration-real-agent`（8/8，含 `session/fork` 实测）全部通过。
+
 ## 1.3.6 · 2026-12-04（补发带 npm Provenance 溯源证明的正式版）
 
 - **发布修正**：源码与功能同 `1.3.5`，由 GitHub Actions（`.github/workflows/publish.yml`）全自动执行 `npm publish --provenance` 重新发布，补齐 npm SLSA provenance 溯源证明。

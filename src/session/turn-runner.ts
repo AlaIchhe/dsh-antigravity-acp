@@ -546,6 +546,9 @@ export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean)
   if (/^\s*⚠\s*Verification Required\s*$/i.test(text)) {
     return '上游返回了「⚠ Verification Required」，当前 Google 账号需要完成验证后才能继续对话；请在设置页点击刷新额度获取验证链接，或直接在浏览器完成账号验证后重试'
   }
+  if (/^\s*⚠\s*5-hour usage limit reached\b[^\n]*$/i.test(text)) {
+    return '上游返回了「5-hour usage limit reached」，当前模型已触及 5 小时滚动额度上限；请稍后重试或切换其它模型'
+  }
   const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*$/i.exec(text)
   if (executorMatch !== null) {
     const rawDetail = executorMatch[1] ?? ''
