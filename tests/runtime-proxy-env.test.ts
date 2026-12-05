@@ -30,7 +30,6 @@ import {
   createSubprocessCliRun,
   fetchAgyModels,
   foldCliModelFamilies,
-  parseAgyCredits,
   parseAgyModels,
   parseAgyUsage,
 } from '../src/runtime/agy-cli.js'
@@ -190,7 +189,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(resolveAgentArgs(['acp', '--disable-telemetry'])).toEqual(['acp', '--disable-telemetry'])
   })
 
-  it('parses agy CLI models with per-family tiers, usage, and credits cleanly', () => {
+  it('parses agy CLI models with per-family tiers and usage cleanly', () => {
     expect(agyCliCandidates({ PATH: '/usr/local/bin' }, '/home/u', undefined, 'linux')[0]).toBe('/usr/local/bin/agy')
 
     const rawModels = parseAgyModels([
@@ -227,12 +226,6 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(usage.groups[0]?.id).toBe('grp_gemini')
     expect(usage.groups[0]?.models).toEqual(['gemini-4-neon'])
     expect(usage.groups[0]?.buckets[0]?.remainingPct).toBe(75)
-
-    const credits = parseAgyCredits({
-      status: 'SUCCESS',
-      command: { name: 'credits', data: { remaining_credits: 4200, plan_name: 'Pro' } },
-    })
-    expect(credits).toEqual({ remainingCredits: 4200, planName: 'Pro' })
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)('runs real `agy models` and folds real per-family tiers', async () => {

@@ -204,7 +204,6 @@ describe('dist/client.js bundled TSX client', () => {
 
       const service = new AntigravityRemoteService(new Context(), {
         accounts,
-        cliCreditsEnabled: () => false,
         resolveCli: () => (REAL_AGY_BIN ? { run: cliRun, cliPath: REAL_AGY_BIN } : undefined),
         listModels: async (force) => {
           await catalog.refreshCliModels(force)

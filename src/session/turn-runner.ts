@@ -23,7 +23,6 @@ import {
   describePermissionRequest,
   extractAutoReviewMeta,
   isBridgeMcpToolCallUpdate,
-  matchOffloadedMediaRead,
   parsePermissionHandoff,
 } from './permission.js'
 import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
@@ -60,8 +59,6 @@ export interface PromptTurnOptions {
   promptTimeoutMs: number
   parkSettleMs: number
   oneShot?: boolean
-  /** 允许原生 `read_file` 仅读取本会话 offload 图片时的 `brain` 根目录白名单（Issue #13）。 */
-  allowedBrainRoots?: readonly string[]
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
@@ -70,7 +67,6 @@ export interface PromptTurnOptions {
   onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
   onBridgePermission?(tool: string): void
-  onOffloadedMediaPermission?(path: string): void
   onArgumentIssues?(info: { tool: string; missing: string[]; unknown: string[]; unknownCount: number }): void
 }
 
@@ -82,7 +78,6 @@ export class PromptTurn {
   readonly #promptTimeoutMs: number
   readonly #parkSettleMs: number
   readonly #oneShot: boolean
-  readonly #allowedBrainRoots: readonly string[]
   readonly #queue: StreamChunk[] = []
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
@@ -102,7 +97,6 @@ export class PromptTurn {
   #abortCleanup: (() => void) | undefined
   #terminated = false
   #hasOutput = false
-  #hasDeliveredImage = false
   #nativeRefusals = 0
   #stepTextParts: string[] = []
   #stepToolCallSeen = false
@@ -112,7 +106,7 @@ export class PromptTurn {
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
-    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onOffloadedMediaPermission' | 'onArgumentIssues'
+    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onArgumentIssues'
   >
 
   constructor(sessionId: string, options: PromptTurnOptions) {
@@ -123,7 +117,6 @@ export class PromptTurn {
     this.#promptTimeoutMs = options.promptTimeoutMs
     this.#parkSettleMs = options.parkSettleMs
     this.#oneShot = options.oneShot === true
-    this.#allowedBrainRoots = options.allowedBrainRoots ?? []
     this.#callbacks = options
   }
 
@@ -172,19 +165,6 @@ export class PromptTurn {
       this.#permissionIds.add(request.toolCall.toolCallId)
       this.#reportArgumentIssues(handoff)
       this.#callbacks.onBridgePermission?.(handoff.name)
-      return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
-    }
-    const offloadedMediaPath = allowance
-      ? matchOffloadedMediaRead(request, {
-          sessionId: this.sessionId,
-          hasDeliveredImage: this.#hasDeliveredImage,
-          allowedBrainRoots: this.#allowedBrainRoots,
-        })
-      : undefined
-    if (offloadedMediaPath && allowance) {
-      if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
-      this.#permissionIds.add(request.toolCall.toolCallId)
-      this.#callbacks.onOffloadedMediaPermission?.(offloadedMediaPath)
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
     this.#reportPermissionDiagnostic(request)
@@ -263,9 +243,6 @@ export class PromptTurn {
       if (!this.#bridge.hasPending(result.callId)) {
         throw new Error(`${AGY_TURN_ERROR.NO_PENDING_TOOL_CALL}: 本回合没有等待回喂的工具调用 ${result.callId}`)
       }
-    }
-    if (results.some((result) => result.content?.some((block) => block.type === 'image'))) {
-      this.#hasDeliveredImage = true
     }
     await this.#bridge.deliverResults(results)
     this.#promptTimer?.resume()

@@ -74,7 +74,7 @@ function AccountQuotaBlock({
       {!account.ready && !data ? (
         <span className="dpui-field-desc">{t('accounts.notReadyQuotaHint')}</span>
       ) : (
-        <QuotaDetails data={data} showCredits={true} t={t} />
+        <QuotaDetails data={data} t={t} />
       )}
     </div>
   )

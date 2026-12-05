@@ -26,23 +26,23 @@ import {
 
 describe('v1.0 settings schema & shared contracts', () => {
   it('Config exposes slimmed volatile fields and reflects live updates', () => {
-    const parsed = Config({ hiddenModels: ['model-a'], cliCreditsEnabled: false })
+    const parsed = Config({ hiddenModels: ['model-a'], resumeSessions: true })
     const live = liveHostConfig(parsed)
     expect(live.hiddenModels).toEqual(['model-a'])
-    expect(live.cliCreditsEnabled).toBe(false)
     expect(live.resumeSessions).toBe(true)
 
-    const next = Config({ hiddenModels: ['model-b'], cliCreditsEnabled: true })
-    for (const key of ['hiddenModels', 'cliCreditsEnabled'] as const) {
+    const next = Config({ hiddenModels: ['model-b'], resumeSessions: false })
+    for (const key of ['hiddenModels', 'resumeSessions'] as const) {
       if (isVolatile(parsed[key]) && isVolatile(next[key])) {
         updateVolatile(parsed[key], next[key])
       }
     }
     expect(live.hiddenModels).toEqual(['model-b'])
-    expect(live.cliCreditsEnabled).toBe(true)
+    expect(live.resumeSessions).toBe(false)
     expect(LIVE_SETTING_KEYS).not.toContain('proxyBypass')
     expect(LIVE_SETTING_KEYS).not.toContain('modelOverrides')
     expect(LIVE_SETTING_KEYS).not.toContain('cliQuotaEnabled')
+    expect(LIVE_SETTING_KEYS).not.toContain('cliCreditsEnabled')
     expect(LIVE_SETTING_KEYS).not.toContain('agentMode')
   })
 

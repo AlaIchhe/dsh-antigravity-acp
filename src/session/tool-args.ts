@@ -142,10 +142,6 @@ export function renderToolSignatures(
       `- 标有 \`[via ${BRIDGE_ROUTER_TOOL_NAME}]\` 的工具已收口至统一路由工具 \`mcp_dsh-tools_<会话后缀>_${BRIDGE_ROUTER_TOOL_NAME}\`，调用时传入 \`{ "name": "<短名>", "arguments": { ... } }\`；未标注的工具照常直接调用。`,
       `- 若需查看任意工具（含被压缩或已收口工具）未压缩的完整说明与参数约束，调用 \`mcp_dsh-tools_<会话后缀>_${BRIDGE_ROUTER_TOOL_NAME}\` 传入 \`{ "name": "<短名>", "describe": true }\`（桥侧本地即时返回，不执行工具）。`,
     )
-  } else if (plan.exposed.some((tool) => tool.name === BRIDGE_SCHEMA_TOOL_NAME)) {
-    header.push(
-      `- 部分工具描述已按预算压缩；若需查看任意工具未压缩的完整说明与参数约束，调用 \`mcp_dsh-tools_<会话后缀>_${BRIDGE_SCHEMA_TOOL_NAME}\` 传入 \`{ "names": ["<短名>"] }\`（桥侧本地即时返回，不执行工具）。`,
-    )
   }
   return [
     ...header,
@@ -166,24 +162,17 @@ export function safeKeyNames(keys: readonly string[], limit = 8): string[] {
 }
 
 /**
- * `agy 1.5+` 对暴露给模型的 MCP 工具存在双关卡：
- * 1. `SplitEnabledToolsByEagerLazy`：单工具超过 ~691 tokens（~2,073 B）时可能被划入 `Lazy`；
- *    可通过 `_meta: { "antigravity/alwaysLoad": true }` 强制保持在 `Eager`。
- * 2. 全局 `20,000` customization tokens 硬上限（MCP Tools + Skills + Workflows + Subagents 共享），
- *    精确计费公式为 `ceil(utf8Bytes / 3)`，且 `agy` 会为每个 MCP 工具注入约 320–350 B 的
- *    `toolSummary` 参数与前缀开销；超限时按单工具体积从大到小静默丢弃。
+ * `agy 1.5+` 对暴露给模型的 MCP 工具存在全局 `20,000` customization tokens 上限
+ * （`ceil(utf8Bytes / 3)`，且每工具附加 ~340 B 的 `toolSummary` 与前缀开销）以及 64 字符全名上限。
  *
- * 采用「Schema 清洗 + A 层二分水位削峰 + B 层溢出路由」混合自适应策略：
- * - **预处理**：经 `sanitizeToolSchema` 剥离 `$schema`/`title`/`examples`，修复 RE2 正则、缺 `items` 数组与 `$ref`/`allOf`/`const`；
- * - **A（二分水位削峰 / Water-Filling）**：按 `ceil(utf8Bytes / 3)` 精算 token，在保守共享水位（默认 40 KB ≈ 13,333 tok，
- *   为内置 skills 与其它 MCP 预留 ~6,667 tok 余量）内二分求最大可行水位 `L*`：
- *   普通属性 `1×L`、顶层工具描述 `2.5×L`、裸 `object`/联合变体契约属性 `11×L`；截断后 `< 24 B` 的半截碎片直接丢弃。
- * - **B（溢出路由兜底）**：当工具数过多（如 150–300 个）、连 `L = 0` 仍超出硬阈值（46 KB ≈ 15,333 tok）时，
- *   自动将低优先级/长尾工具收口到单一路由工具 `dsh_call_tool(name, arguments)`，死保核心工具始终一等直出，
- *   并在腾出预算后对留下的直出工具重新跑二分水位以恢复清晰描述。
+ * 采用「Schema 清洗 + 固定截断阶梯 + 单一溢出路由 `dsh_call_tool`」策略：
+ * 1. 先经 `sanitizeToolSchema` 完成 RE2 / `items` / `$ref` 兼容性清洗；
+ * 2. 短名超 41 字符（加最坏前缀 >64 字符）或含非法字符的工具无条件收口至 `dsh_call_tool`；
+ * 3. 若总估算超预算，按固定阶梯（240 B → 96 B → 0 B）裁剪描述；
+ * 4. 若仍超出硬阈值，按 `deferLoading → mcp__* → 非核心` 将长尾工具收口至 `dsh_call_tool`，
+ *    并为留下的核心直出工具重新放宽描述阶梯。
  */
 export const BRIDGE_ROUTER_TOOL_NAME = 'dsh_call_tool'
-export const BRIDGE_SCHEMA_TOOL_NAME = 'dsh_tool_schema'
 /** `agy 1.5.25` 强制校验 MCP 工具全名不超过 64 字符且仅含合法标识符字符。 */
 export const MCP_TOOL_MAX_FULL_NAME_LEN = 64
 /** 私有桥最坏前缀 `mcp_dsh-tools_<8位hex>_` 占 23 字符，剩余短名安全上限 41 字符。 */
@@ -205,12 +194,11 @@ export const MCP_TOOL_ALWAYS_LOAD_META: Readonly<Record<string, unknown>> = Obje
   'antigravity/alwaysLoad': true,
 })
 
-const SINGLE_TOOL_HYGIENE_MIN_COUNT = 20
-const SINGLE_TOOL_HYGIENE_MAX_BYTES = 1_800
-const SINGLE_TOOL_HYGIENE_WATER_LEVEL = 96
-const TOOL_DESC_WEIGHT = 2.5
-const CONTRACT_DESC_WEIGHT = 11
-const CONTRACT_HINT_RE = /\b(Variants|Accepts anyOf):|\b(placeholder|exact format|format:|range:)|占位符|格式[:：为是]|取值范围/i
+const COMPACT_STEPS: ReadonlyArray<{ readonly toolDesc: number; readonly propDesc: number }> = [
+  { toolDesc: 360, propDesc: 240 },
+  { toolDesc: 160, propDesc: 96 },
+  { toolDesc: 0, propDesc: 0 },
+]
 
 /** 高频核心工具：溢出路由时最后才考虑折叠，优先保留为一等直出工具。 */
 const CORE_DIRECT_TOOL_NAMES = new Set([
@@ -252,15 +240,6 @@ export function agyTokens(text: string): number {
   return Math.ceil(utf8Bytes(text) / 3)
 }
 
-function isContractSchemaNode(node: Record<string, unknown>): boolean {
-  const desc = typeof node.description === 'string' ? node.description : ''
-  if (CONTRACT_HINT_RE.test(desc)) return true
-  const types = Array.isArray(node.type) ? node.type : [node.type]
-  if (!types.includes('object')) return false
-  const props = asRecord(node.properties)
-  return !props || Object.keys(props).length === 0
-}
-
 /**
  * 按 UTF-8 字节上限安全裁剪描述文本：
  * - 先剥离末尾 `Examples?: ...` 块，能直接塞下则不加省略号；
@@ -297,83 +276,28 @@ export function cutUtf8Text(text: string, maxBytes: number): string | undefined 
   return trimmed.length > 0 ? `${trimmed}…` : undefined
 }
 
-function trimDescription(text: string, maxBytes: number): string | undefined {
-  if (!Number.isFinite(maxBytes)) return text
-  if (utf8Bytes(text) <= maxBytes) return text
-  if (maxBytes < MIN_TEXT_BYTES) return undefined
-  return cutUtf8Text(text, maxBytes)
-}
-
-function walkSchemaWithWaterLevel(node: unknown, waterLevel: number): unknown {
+function walkSchemaWithCap(node: unknown, propCap: number): unknown {
   if (node === null || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map((item) => walkSchemaWithWaterLevel(item, waterLevel))
-  const rec = node as Record<string, unknown>
+  if (Array.isArray(node)) return node.map((item) => walkSchemaWithCap(item, propCap))
   const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(rec)) {
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
     if (key === 'description' && typeof value === 'string') {
-      const cap = waterLevel <= 0
-        ? 0
-        : isContractSchemaNode(rec)
-          ? Math.floor(waterLevel * CONTRACT_DESC_WEIGHT)
-          : Math.floor(waterLevel)
-      const next = cap <= 0 ? undefined : trimDescription(value, cap)
+      const next = propCap <= 0 ? undefined : cutUtf8Text(value, propCap)
       if (next !== undefined) out.description = next
       continue
     }
-    if (
-      (key === 'properties' || key === '$defs' || key === 'definitions' || key === 'patternProperties' || key === 'dependentSchemas')
-      && value !== null
-      && typeof value === 'object'
-      && !Array.isArray(value)
-    ) {
-      const childMap: Record<string, unknown> = {}
-      for (const [childKey, childVal] of Object.entries(value as Record<string, unknown>)) {
-        childMap[childKey] = walkSchemaWithWaterLevel(childVal, waterLevel)
-      }
-      out[key] = childMap
-      continue
-    }
-    out[key] = walkSchemaWithWaterLevel(value, waterLevel)
+    out[key] = walkSchemaWithCap(value, propCap)
   }
   return out
 }
 
-function applyWaterLevelToTool(tool: ToolSchema, waterLevel: number): ToolSchema {
-  if (!Number.isFinite(waterLevel)) return tool
-  const toolCap = waterLevel <= 0 ? 0 : Math.floor(waterLevel * TOOL_DESC_WEIGHT)
-  const nextDesc = toolCap <= 0 ? '' : (trimDescription(tool.description, toolCap) ?? '')
+function trimToolDescriptions(tool: ToolSchema, toolCap: number, propCap: number): ToolSchema {
   return {
     ...(tool.deferLoading ? { deferLoading: true as const } : {}),
     name: tool.name,
-    description: nextDesc,
-    parameters: walkSchemaWithWaterLevel(tool.parameters, waterLevel) as ToolSchema['parameters'],
+    description: toolCap <= 0 ? '' : (cutUtf8Text(tool.description, toolCap) ?? ''),
+    parameters: walkSchemaWithCap(tool.parameters, propCap) as ToolSchema['parameters'],
   }
-}
-
-function maxDescriptionBytesInNode(node: unknown): number {
-  if (node === null || typeof node !== 'object') return 0
-  if (Array.isArray(node)) {
-    let best = 0
-    for (const item of node) best = Math.max(best, maxDescriptionBytesInNode(item))
-    return best
-  }
-  let best = 0
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    if (key === 'description' && typeof value === 'string') {
-      best = Math.max(best, utf8Bytes(value))
-    } else if (value !== null && typeof value === 'object') {
-      best = Math.max(best, maxDescriptionBytesInNode(value))
-    }
-  }
-  return best
-}
-
-function maxDescriptionBytesForTools(tools: readonly ToolSchema[]): number {
-  let best = 0
-  for (const tool of tools) {
-    best = Math.max(best, utf8Bytes(tool.description), maxDescriptionBytesInNode(tool.parameters))
-  }
-  return best
 }
 
 function serializedToolBytes(tool: ToolSchema): number {
@@ -396,51 +320,6 @@ function estimatedAgyTokensFor(tools: readonly ToolSchema[], overhead: number): 
   return tokens
 }
 
-function applySingleToolHygiene(tools: readonly ToolSchema[]): { tools: readonly ToolSchema[]; changed: boolean } {
-  if (tools.length < SINGLE_TOOL_HYGIENE_MIN_COUNT) return { tools, changed: false }
-  let changed = false
-  const next = tools.map((tool) => {
-    if (serializedToolBytes(tool) <= SINGLE_TOOL_HYGIENE_MAX_BYTES) return tool
-    const shrunk = applyWaterLevelToTool(tool, SINGLE_TOOL_HYGIENE_WATER_LEVEL)
-    if (serializedToolBytes(shrunk) < serializedToolBytes(tool)) {
-      changed = true
-      return shrunk
-    }
-    return tool
-  })
-  return { tools: changed ? next : tools, changed }
-}
-
-function binarySearchWaterLevel(
-  baseTools: readonly ToolSchema[],
-  predicate: (tool: ToolSchema) => boolean,
-  fits: (list: readonly ToolSchema[]) => boolean,
-): { tools: readonly ToolSchema[]; fits: boolean } {
-  const targeted = baseTools.filter(predicate)
-  const applyAt = (level: number): readonly ToolSchema[] =>
-    baseTools.map((tool) => (predicate(tool) ? applyWaterLevelToTool(tool, level) : tool))
-
-  const atZero = applyAt(0)
-  if (!fits(atZero)) {
-    return { tools: atZero, fits: false }
-  }
-
-  let lo = 0
-  let hi = Math.max(MIN_TEXT_BYTES, maxDescriptionBytesForTools(targeted))
-  let best = atZero
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2)
-    const candidate = applyAt(mid)
-    if (fits(candidate)) {
-      best = candidate
-      lo = mid
-    } else {
-      hi = mid - 1
-    }
-  }
-  return { tools: best, fits: true }
-}
-
 function compactToBudget(
   tools: readonly ToolSchema[],
   maxBytes: number,
@@ -454,27 +333,14 @@ function compactToBudget(
     && estimatedAgyBytesFor(list, overhead) <= maxBytes
     && serializedToolsBytes(list) <= schemaBudget
 
-  if (fits(tools)) {
-    const hygiene = applySingleToolHygiene(tools)
-    return { tools: hygiene.tools, compacted: hygiene.changed }
-  }
+  if (fits(tools)) return { tools, compacted: false }
 
   let current: readonly ToolSchema[] = tools
-  const hasDeferred = tools.some((tool) => tool.deferLoading === true)
-  if (hasDeferred) {
-    const deferredPass = binarySearchWaterLevel(tools, (tool) => tool.deferLoading === true, fits)
-    current = deferredPass.tools
-    if (deferredPass.fits) {
-      return { tools: current, compacted: true }
-    }
+  for (const step of COMPACT_STEPS) {
+    current = tools.map((tool) => trimToolDescriptions(tool, step.toolDesc, step.propDesc))
+    if (fits(current)) return { tools: current, compacted: true }
   }
-
-  const remainingPass = binarySearchWaterLevel(
-    current,
-    (tool) => !hasDeferred || tool.deferLoading !== true,
-    fits,
-  )
-  return { tools: remainingPass.tools, compacted: true }
+  return { tools: current, compacted: true }
 }
 
 export function buildRouterToolSchema(routedNames: readonly string[]): ToolSchema {
@@ -500,24 +366,6 @@ export function buildRouterToolSchema(routedNames: readonly string[]): ToolSchem
         },
       },
       required: ['name'],
-    },
-  }
-}
-
-export function buildSchemaInspectorToolSchema(): ToolSchema {
-  return {
-    name: BRIDGE_SCHEMA_TOOL_NAME,
-    description: 'Return full uncompressed description and parameter schema for DSH tools whose descriptions were compacted. Local read-only lookup; does not execute the tools.',
-    parameters: {
-      type: 'object',
-      properties: {
-        names: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Exact DSH short tool names (1..10) from <dsh-tool-signatures>.',
-        },
-      },
-      required: ['names'],
     },
   }
 }
@@ -558,19 +406,6 @@ export function formatMissingParameterHints(tool: ToolSchema, missing: readonly 
   return hints.length > 0 ? `\n缺失参数说明：\n${hints.join('\n')}` : ''
 }
 
-function hasEmptiedDescription(
-  originals: readonly ToolSchema[],
-  compacted: readonly ToolSchema[],
-): boolean {
-  const byName = new Map(compacted.map((tool) => [tool.name, tool]))
-  for (const orig of originals) {
-    if (orig.description.trim().length === 0) continue
-    const next = byName.get(orig.name)
-    if (next && next.description.trim().length === 0) return true
-  }
-  return false
-}
-
 /** 计算溢出路由淘汰优先级（返回值越小越先被收口到 `dsh_call_tool`）。 */
 function overflowEvictionTier(tool: ToolSchema): number {
   if (tool.deferLoading === true) return 0
@@ -582,8 +417,8 @@ function overflowEvictionTier(tool: ToolSchema): number {
 /**
  * 规划暴露给 `agy` 的 MCP 工具集：
  * - 先经 `sanitizeToolSchema` 完成兼容性清洗与装饰键剥离；
- * - 常态走二分水位削峰（`1× / 2.5× / 11×` 契约保护），尽量让全部工具以一等工具直出；
- * - 仅当压到 `L = 0` 后估算 `agy` 总占用仍超出 `hardBudgetBytes` 时，将低优先级长尾工具收口到 `dsh_call_tool`。
+ * - 超长/非法字符工具名无条件收口至 `dsh_call_tool`；
+ * - 其余工具走固定阶梯（240 B → 96 B → 0 B）压缩，超出硬预算时将低优先级长尾工具收口到 `dsh_call_tool`。
  */
 export function planExposedTools(
   tools: readonly ToolSchema[],
@@ -627,7 +462,6 @@ export function planExposedTools(
   const firstEst = firstExposedBytes + firstPass.tools.length * overhead
   const firstTokens = estimatedAgyTokensFor(firstPass.tools, overhead)
 
-  // 无超长工具名且未超硬预算、不允许路由、工具过少或 DSH 自身已声明同名工具时，全部一等直出。
   if (
     !canUseRouter
     || (forcedRoutedIndices.size === 0 && (
@@ -635,33 +469,6 @@ export function planExposedTools(
       || sanitized.length <= 2
     ))
   ) {
-    // 若未激活溢出路由、允许合成辅助工具，且二分水位削峰清空了至少一个工具的 description，
-    // 附带极轻的 `dsh_tool_schema` 供模型按需本地查回完整约束，避免直出工具失明。
-    if (
-      allowRouter
-      && hasEmptiedDescription(sanitized, firstPass.tools)
-      && !sanitized.some((tool) => tool.name === BRIDGE_SCHEMA_TOOL_NAME)
-    ) {
-      const schemaTool = buildSchemaInspectorToolSchema()
-      const schemaCost = serializedToolBytes(schemaTool) + overhead
-      const adjustedBudget = Math.max(MCP_TOOLS_MIN_BUDGET_BYTES, safeBudget - schemaCost)
-      const adjustedPass = compactToBudget(sanitized, adjustedBudget, overhead)
-      const withInspector = [...adjustedPass.tools, schemaTool]
-      const withInspectorBytes = serializedToolsBytes(withInspector)
-      const withInspectorEst = withInspectorBytes + withInspector.length * overhead
-      const withInspectorTokens = estimatedAgyTokensFor(withInspector, overhead)
-      if (withInspectorEst <= hardBudget && withInspectorTokens <= hardTokens) {
-        return {
-          exposed: withInspector,
-          routedNames: [],
-          rawBytes,
-          exposedBytes: withInspectorBytes,
-          estimatedAgyBytes: withInspectorEst,
-          estimatedAgyTokens: withInspectorTokens,
-          compacted: true,
-        }
-      }
-    }
     return {
       exposed: firstPass.tools,
       routedNames: [],

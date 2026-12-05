@@ -237,7 +237,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   registerAntigravityRemote(ctx)
   ctx.plugin(AntigravityRemoteService, {
     accounts,
-    cliCreditsEnabled: () => config.cliCreditsEnabled === true,
     resolveCli: () => {
       const cliPath = findCli()
       return cliPath ? { run: cliRun, cliPath } : undefined

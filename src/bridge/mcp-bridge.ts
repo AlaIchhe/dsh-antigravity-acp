@@ -19,7 +19,6 @@ import type { McpServer as AcpMcpServer } from '@agentclientprotocol/sdk'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import {
   BRIDGE_ROUTER_TOOL_NAME,
-  BRIDGE_SCHEMA_TOOL_NAME,
   MCP_TOOL_ALWAYS_LOAD_META,
   formatFullToolSchema,
   formatMissingParameterHints,
@@ -675,18 +674,6 @@ export class McpToolBridge {
         content: [{ type: 'text', text: `${this.#closed ? AGY_BRIDGE_ERROR.CLOSED : AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: ${name}` }],
         isError: true,
       })
-    }
-
-    // 合成只读工具 `dsh_tool_schema`：桥侧本地返回未压缩原始 schema，不转交 DSH、不触发审批。
-    const isSyntheticInspector = name === BRIDGE_SCHEMA_TOOL_NAME
-      && !scope.tools.some((tool) => tool.name === BRIDGE_SCHEMA_TOOL_NAME)
-    if (isSyntheticInspector) {
-      const rawList = Array.isArray(args?.names)
-        ? args.names.filter((item): item is string => typeof item === 'string')
-        : typeof args?.name === 'string'
-          ? [args.name]
-          : []
-      return Promise.resolve(this.#describeToolsLocally(scope, rawList))
     }
 
     let resolvedName = name

@@ -21,7 +21,6 @@ import {
 import type {
   AccountIdRequest,
   AccountsResult,
-  CreditsSnapshot,
   ImportRefreshTokenRequest,
   InstallCliResult,
   ListModelsRequest,
@@ -35,7 +34,6 @@ import type {
 } from '../shared/rpc-contract.js'
 import {
   fetchAgyConversationsSummary,
-  fetchAgyCredits,
   fetchAgyUsage,
   maintainAgyConversations,
   QUOTA_CACHE_MS,
@@ -135,8 +133,6 @@ export interface AntigravityRemoteOptions {
   accounts: AccountsManager
   listModels: (force: boolean) => Promise<ModelsResult>
   installCli: () => Promise<InstallCliResult>
-  /** 可选：是否在查额度时附带运行 `agy --output-format json --print /credits`（默认关闭）。 */
-  cliCreditsEnabled?: () => boolean
   resolveCli?: () => { run: CliRun; cliPath: string } | undefined
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
@@ -145,8 +141,6 @@ interface QuotaCacheEntry {
   revision?: number
   quota?: QuotaSnapshot
   quotaAt?: number
-  credits?: CreditsSnapshot
-  creditsAt?: number
   inflight?: Promise<QuotaSnapshot>
   inflightForced?: boolean
 }
@@ -286,13 +280,12 @@ export class AntigravityRemoteService extends TypertRemoteService {
     }
   }
 
-  /* ── 套餐额度与 AI Credits RPC ───────────────────────────────────── */
+  /* ── 套餐额度 RPC ────────────────────────────────────────────────── */
 
   async readQuota(request?: ReadQuotaRequest): Promise<QuotaSnapshot> {
     const parsed = parseReadQuotaRequest(request)
     const requestedId = parsed?.accountId
     const account = this.resolveAccount(requestedId)
-    const creditsOn = this._options.cliCreditsEnabled?.() === true
     const force = parsed?.force === true
     const entry = this.entryFor(account.id)
 
@@ -305,7 +298,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
       await existing.catch(() => undefined)
     }
 
-    const run = this.fetchQuotaForAccount(account, creditsOn, entry, force)
+    const run = this.fetchQuotaForAccount(account, entry, force)
     entry.inflight = run
     entry.inflightForced = force
     try {
@@ -359,13 +352,12 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   private async fetchQuotaForAccount(
     account: { id: string; home: string; system: boolean; revision: number },
-    creditsOn: boolean,
     entry: QuotaCacheEntry,
     force: boolean,
   ): Promise<QuotaSnapshot> {
     const cli = this._options.resolveCli?.()
     this._options.log?.info(
-      `antigravity-acp: 额度取数（账号=${account.id}，force=${force}，credits=${creditsOn}，cli=${cli ? 'ready' : 'missing'}）`,
+      `antigravity-acp: 额度取数（账号=${account.id}，force=${force}，cli=${cli ? 'ready' : 'missing'}）`,
     )
     try {
       if (!cli) {
@@ -383,53 +375,24 @@ export class AntigravityRemoteService extends TypertRemoteService {
       const sameRevision = entry.revision === account.revision
       const quotaCached = !force && sameRevision && entry.quota !== undefined && entry.quotaAt !== undefined
         && now - entry.quotaAt < QUOTA_CACHE_MS && entry.quota.status === 'ok'
-      const creditsCached = !creditsOn
-        ? true
-        : (!force && sameRevision && entry.credits !== undefined && entry.creditsAt !== undefined
-            && now - entry.creditsAt < QUOTA_CACHE_MS && entry.credits.status !== 'error')
 
-      const disabledCredits: CreditsSnapshot = {
-        status: 'unavailable',
-        updatedAt: new Date(now).toISOString(),
-        error: { code: 'cli-disabled', message: '未开启 cliCreditsEnabled，不查询 AI Credits' },
-      }
-
-      if (quotaCached && creditsCached) {
-        return { ...entry.quota!, credits: creditsOn ? entry.credits : disabledCredits }
+      if (quotaCached) {
+        return entry.quota!
       }
 
       const cliHome = account.system ? undefined : account.home
-      const [freshQuota, freshCredits] = await Promise.all([
-        quotaCached
-          ? Promise.resolve(entry.quota!)
-          : fetchAgyUsage(cli.run, cli.cliPath, cliHome),
-        !creditsOn
-          ? Promise.resolve(disabledCredits)
-          : creditsCached
-            ? Promise.resolve(entry.credits!)
-            : fetchAgyCredits(cli.run, cli.cliPath, cliHome),
-      ])
+      const freshQuota = await fetchAgyUsage(cli.run, cli.cliPath, cliHome)
 
       entry.revision = account.revision
       if (freshQuota.status === 'ok') {
         entry.quota = freshQuota
-        if (!quotaCached) entry.quotaAt = now
+        entry.quotaAt = now
       } else if (!sameRevision || !entry.quota || entry.quota.status !== 'ok') {
         entry.quota = freshQuota
         delete entry.quotaAt
       }
 
-      if (creditsOn) {
-        if (freshCredits.status !== 'error') {
-          entry.credits = freshCredits
-          if (!creditsCached) entry.creditsAt = now
-        } else if (!sameRevision || !entry.credits || entry.credits.status === 'error') {
-          entry.credits = freshCredits
-          delete entry.creditsAt
-        }
-      }
-
-      return { ...freshQuota, credits: freshCredits }
+      return freshQuota
     } catch (error) {
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       this._options.log?.warn(`antigravity-acp: 额度取数失败（账号=${account.id}）：${message}`)

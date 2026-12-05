@@ -59,28 +59,12 @@ export interface QuotaGroup {
   buckets: QuotaBucket[]
 }
 
-export type CreditsErrorCode =
-  | 'cli-disabled'
-  | 'no-credit-info'
-  | 'unsupported'
-  | 'request-failed'
-  | 'bad-response'
-
-export interface CreditsSnapshot {
-  status: 'ok' | 'unavailable' | 'error'
-  updatedAt: string
-  remainingCredits?: number
-  planName?: string
-  error?: { code: CreditsErrorCode; message: string }
-}
-
 export interface QuotaSnapshot {
   status: 'ok' | 'error'
   updatedAt: string
   plan?: string
   groups: QuotaGroup[]
   requestedModel?: string
-  credits?: CreditsSnapshot
   error?: { code: QuotaErrorCode; message: string; verificationUrl?: string }
 }
 

@@ -4,6 +4,19 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.9 · 2026-12-05（架构瘦身：移除 AI Credits 与原生 offload 兜底、简化工具预算并合并会话装配，净删 773 行）
+
+- **清理：彻底移除 AI Credits（`cliCreditsEnabled` / `/credits`）功能**（[src/settings.ts](../src/settings.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)）：
+  - 移除 `cliCreditsEnabled` 配置开关、`parseAgyCredits` / `fetchAgyCredits`、`CreditsSnapshot` 与前端 `CreditsDetails` 展示，额度查询统一仅走无落盘的 `agy usage --json`。
+- **清理：彻底移除原生 `read_file` offload 图片白名单兜底**（[src/session/permission.ts](../src/session/permission.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 删除 `matchOffloadedMediaRead`、`OFFLOADED_MEDIA_HINT_TEXT`、`#hasDeliveredImage` 与 `allowedBrainRootsForAccount`，恢复 **100% 拒绝所有 `agy` 原生工具、零例外**；真机 `agy 1.5.25` 端到端实测确认模型无需原生 `read_file` 即可直接看懂 MCP 返回的图像像素。
+- **瘦身：简化 MCP 工具预算算法并统一为单一路由工具 `dsh_call_tool`**（[src/session/tool-args.ts](../src/session/tool-args.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)）：
+  - 删除与 `dsh_call_tool(describe=true)` 功能重叠的 `dsh_tool_schema`；
+  - 将二分水位削峰引擎与三重权重矩阵替换为 3 档固定描述截断阶梯（`240 B → 96 B → 0 B`），超预算或超 64 字符名的外部 MCP 工具统一收口至 `dsh_call_tool`。
+- **重构：合并 `AntigravityAcpAdapter` 会话装配模板**（[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 抽取 `#prepareBridgeRegistration()` 与 `#syncOpenedSession()` 统一 `#openNewSession` / `#resumeSession` / `#forkSession` 的公共 MCP 桥注册、目录观测、模型/档位选型与默认模式锁定流程。
+- **验证**：离线与真实 CLI/客户端打包测试（13 套件 131/131）、真机 `real-usage-accounting`（2/2）及真机 DSH 适配器 + MCP 桥端到端验证（64 字符长名工具经 `dsh_call_tool` 透明解包 + 无兜底纯视觉读图）全部通过。
+
 ## 1.3.8 · 2026-12-05（移除 `agentMode` 收归 DSH 权限管理、会话磁盘治理、64 字符工具名保护与 `-32002` 自愈）
 
 - **清理与安全：移除用户可控的 `agentMode`，权限管理全权归 DSH**（[src/settings.ts](../src/settings.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/permission.ts](../src/session/permission.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)）：

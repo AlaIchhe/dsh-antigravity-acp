@@ -7,7 +7,6 @@ import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
 import type { BridgeParkedCall } from '../src/bridge/mcp-bridge.js'
 import {
   BRIDGE_ROUTER_TOOL_NAME,
-  BRIDGE_SCHEMA_TOOL_NAME,
   MCP_TOOL_OVERHEAD_BYTES,
   MCP_TOOLS_HARD_BUDGET_BYTES,
   MCP_TOOLS_SAFE_BUDGET_BYTES,
@@ -314,7 +313,7 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     expect(updated.tools.map((t) => t.name)).toEqual(['read_note', 'office_render'])
   })
 
-  it('Issue #12: renders JSON Schema constraints in signatures and serves full uncompressed schemas locally via dsh_call_tool(describe) and dsh_tool_schema', async () => {
+  it('renders JSON Schema constraints in signatures and serves full uncompressed schemas locally via dsh_call_tool(describe)', async () => {
     const constrained: ToolSchema = {
       name: 'memory_image',
       description: '读取记忆图片。格式：image 必须填完整占位符 [图片 <id> <mime> <宽>×<高> <字节>字节]。',
@@ -389,36 +388,5 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     expect(missingRes.isError).toBe(true)
     expect(JSON.stringify(missingRes.content)).toContain('占位符：必须与上下文一致')
     expect(parked).toHaveLength(0)
-
-    // 2. 水位削峰清空 description 但未触发溢出路由时，自动附带 dsh_tool_schema 本地查表
-    const squeezed: ToolSchema[] = [
-      constrained,
-      ...Array.from({ length: 95 }, (_, idx) => ({
-        name: `direct_tool_${idx}`,
-        description: `Direct tool ${idx}: ${'long description '.repeat(12)}`,
-        parameters: {
-          type: 'object',
-          properties: { x: { type: 'string', description: `Param ${idx}` } },
-        },
-      })),
-    ]
-    const squeezedPlan = planExposedTools(squeezed)
-    expect(squeezedPlan.routedNames).toEqual([])
-    expect(squeezedPlan.exposed.some((t) => t.name === BRIDGE_SCHEMA_TOOL_NAME)).toBe(true)
-    expect(renderToolSignatures(squeezed)).toContain(BRIDGE_SCHEMA_TOOL_NAME)
-
-    bridge.beginRound(squeezed, 'conv-schema-direct')
-    const directParked: BridgeParkedCall[] = []
-    bridge.onParked('conv-schema-direct', (call) => directParked.push(call))
-    const directClient = await connectClient(bridge.url!, bridge.tokenFor('conv-schema-direct'))
-    const inspectRes = await directClient.callTool({
-      name: BRIDGE_SCHEMA_TOOL_NAME,
-      arguments: { names: ['memory_image', 'direct_tool_0'] },
-    })
-    expect(inspectRes.isError).not.toBe(true)
-    const inspectText = JSON.stringify(inspectRes.content)
-    expect(inspectText).toContain('[图片 <id> <mime> <宽>×<高> <字节>字节]')
-    expect(inspectText).toContain('Direct tool 0')
-    expect(directParked).toHaveLength(0)
   })
 })

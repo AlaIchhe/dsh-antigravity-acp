@@ -1,11 +1,11 @@
 /**
- * 官方 `agy` CLI 的只读取数通道：模型清单（`models`）、套餐额度（`usage --json`）与
- * AI Credits（`-p /credits`）。绝不发对话、绝不写凭据，子进程一律经 ctx.subprocess。
+ * 官方 `agy` CLI 的只读取数与维护通道：模型清单（`models`）、套餐额度（`usage --json`）与
+ * 会话存储维护（`conversations`）。绝不发对话、绝不写凭据，子进程一律经 ctx.subprocess。
  */
 import { homedir } from 'node:os'
 import { dirname, posix, win32 } from 'node:path'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import type { CreditsSnapshot, QuotaBucket, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
+import type { QuotaBucket, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { buildSubprocessEnv } from './process-env.js'
 import type { ProxySettings } from './proxy.js'
 import { redactSensitiveText } from './redact.js'
@@ -389,90 +389,6 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: stri
             : 'request-failed',
         message,
       },
-    }
-  }
-}
-
-/* ── `agy -p /credits` 解析 ────────────────────────────────────────── */
-
-export function parseAgyCredits(value: unknown): Pick<CreditsSnapshot, 'remainingCredits' | 'planName'> {
-  const envelope = asRecord(value)
-  const command = asRecord(envelope.command)
-  const data = asRecord(command.data)
-  if (envelope.status !== 'SUCCESS' || command.name !== 'credits') {
-    throw new AgyCliError('cli-bad-output', 'agy /credits 未返回成功的本地余额报告')
-  }
-  const remaining = data.remaining_credits
-  if (typeof remaining !== 'number' || !Number.isSafeInteger(remaining) || remaining < 0) {
-    throw new AgyCliError('cli-bad-output', 'agy /credits 缺少有效的 remaining_credits 非负整数')
-  }
-  const planName = firstString(data.plan_name)
-  return {
-    remainingCredits: remaining,
-    ...(planName ? { planName } : {}),
-  }
-}
-
-export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir?: string): Promise<CreditsSnapshot> {
-  const updatedAt = new Date().toISOString()
-  let ephemeralConversationId: string | undefined
-  try {
-    const result = await run({
-      argv: [cliPath, '--output-format', 'json', '--print', '/credits'],
-      timeoutMs: AGY_CLI_TIMEOUT_MS,
-      ...(homeDir ? { homeDir } : {}),
-    })
-    let payload: unknown
-    try {
-      if (result.stdout.trim()) payload = JSON.parse(result.stdout)
-    } catch {
-      payload = undefined
-    }
-    const envelope = asRecord(payload)
-    ephemeralConversationId = firstString(envelope.conversation_id)
-    const jsonErrorText = firstString(envelope.error) ?? ''
-    const finishedReason = firstString(envelope.finished_reason)
-
-    if (result.exitCode !== 0) {
-      const combined = `${jsonErrorText}\n${result.stderr}\n${result.stdout}`
-      const message = redactSensitiveText((jsonErrorText || result.stderr.trim() || result.stdout.trim()).slice(-500))
-      if (/no credits? info(?:rmation)? (?:is available|found)/i.test(combined)) {
-        return { status: 'unavailable', updatedAt, error: { code: 'no-credit-info', message: '官方 CLI 未提供此账户的 AI Credits 信息' } }
-      }
-      if (/(?:unknown|unsupported|unrecognized|not supported)[^\n]*\/?credits|\/?credits[^\n]*(?:unknown|unsupported|not supported)/i.test(combined)) {
-        return { status: 'unavailable', updatedAt, error: { code: 'unsupported', message: '当前官方 CLI 不支持无头 /credits 查询' } }
-      }
-      const suffix = finishedReason ? `（finished_reason=${finishedReason}）` : ''
-      return { status: 'error', updatedAt, error: { code: 'request-failed', message: `agy /credits 退出码 ${result.exitCode}${suffix}${message ? `：${message}` : ''}` } }
-    }
-    if (payload === undefined) {
-      throw new AgyCliError('cli-bad-output', 'agy /credits 输出不是合法 JSON')
-    }
-    if (finishedReason && envelope.status !== 'SUCCESS') {
-      const detail = redactSensitiveText(jsonErrorText.slice(-300))
-      return {
-        status: 'error',
-        updatedAt,
-        error: {
-          code: 'request-failed',
-          message: `agy /credits 未正常完成（finished_reason=${finishedReason}）${detail ? `：${detail}` : ''}`,
-        },
-      }
-    }
-    return { status: 'ok', updatedAt, ...parseAgyCredits(payload) }
-  } catch (error) {
-    return {
-      status: 'error',
-      updatedAt,
-      error: {
-        code: error instanceof AgyCliError && error.code === 'cli-bad-output' ? 'bad-response' : 'request-failed',
-        message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
-      },
-    }
-  } finally {
-    // `agy --print /credits` 每次执行会落盘一条临时对话，查完即顺手清理避免磁盘堆积。
-    if (ephemeralConversationId) {
-      void cleanAgyConversationIds(run, cliPath, [ephemeralConversationId], homeDir).catch(() => undefined)
     }
   }
 }

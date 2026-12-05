@@ -1,6 +1,6 @@
 /**
  * 设置页「连接与高级」标签：可视化编辑全部热更新配置项
- * （proxyUrl、agyCliPath、cliCreditsEnabled、resumeSessions、idleRecycleMs、cancelGraceMs）
+ * （proxyUrl、agyCliPath、resumeSessions、idleRecycleMs、cancelGraceMs）
  * 及官方 CLI 会话磁盘维护（查看占用 / 压缩冗余 / 清理旧会话）。
  */
 import React from 'react'
@@ -12,7 +12,6 @@ import type { AntigravityClientApi } from '../remote.js'
 export interface AdvancedSettingsDraft {
   proxyUrl: string
   agyCliPath: string
-  cliCreditsEnabled: boolean
   resumeSessions: boolean
   idleRecycleMs: string
   cancelGraceMs: string
@@ -28,7 +27,6 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
   return {
     proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
-    cliCreditsEnabled: value?.cliCreditsEnabled === true,
     resumeSessions: value?.resumeSessions !== false,
     idleRecycleMs: idleRaw,
     cancelGraceMs: graceRaw,
@@ -39,7 +37,6 @@ export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettin
   return (
     a.proxyUrl.trim() === b.proxyUrl.trim()
     && a.agyCliPath.trim() === b.agyCliPath.trim()
-    && a.cliCreditsEnabled === b.cliCreditsEnabled
     && a.resumeSessions === b.resumeSessions
     && a.idleRecycleMs.trim() === b.idleRecycleMs.trim()
     && a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
@@ -155,14 +152,6 @@ export function AdvancedTab({
           onChange={(e) => onChange({ ...draft, agyCliPath: e.target.value })}
         />
       </Field>
-
-      <SwitchRow
-        label={t('advanced.cliCreditsEnabled.label')}
-        description={t('advanced.cliCreditsEnabled.desc')}
-        checked={draft.cliCreditsEnabled}
-        disabled={disabled}
-        onChange={(checked) => onChange({ ...draft, cliCreditsEnabled: checked })}
-      />
 
       <SwitchRow
         label={t('advanced.resumeSessions.label')}

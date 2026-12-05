@@ -237,7 +237,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
-    'drives official agy CLI quota (/usage), optional /credits, real agy models, and caching without HTTP fallback',
+    'drives official agy CLI quota (usage --json), real agy models, and caching without HTTP fallback',
     async () => {
       const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-acc-'))
       const cacheDir = mkdtempSync(join(tmpdir(), 'agy-rem-cache-'))
@@ -248,7 +248,6 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       const { runtime, killAll } = createRealSubprocessRuntime()
       const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
 
-      let creditsEnabled = false
       let exposeCli = false
 
       const catalog = new CatalogStore({
@@ -258,7 +257,6 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
       const svc = new AntigravityRemoteService(new Context(), {
         accounts,
-        cliCreditsEnabled: () => creditsEnabled,
         resolveCli: () => (exposeCli && REAL_AGY_BIN ? { run: cliRun, cliPath: REAL_AGY_BIN } : undefined),
         listModels: async (force) => {
           await catalog.refreshCliModels(force)
@@ -274,26 +272,18 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         expect(failed.status).toBe('error')
         expect(failed.error?.code).toBe('cli-missing')
 
-        // 2. 开启真实 agy CLI（默认 cliCreditsEnabled=false）→ 仅运行 `agy --output-format json --print /usage` 并缓存
+        // 2. 开启真实 agy CLI → 运行 `agy usage --json` 并缓存
         exposeCli = true
         const ok1 = await svc.readQuota({ model: 'gemini-4-neon' })
-        expect(ok1.status, `真实 agy /usage 失败: ${ok1.error?.message ?? ''}`).toBe('ok')
+        expect(ok1.status, `真实 agy usage 失败: ${ok1.error?.message ?? ''}`).toBe('ok')
         expect(ok1.requestedModel).toBe('gemini-4-neon')
         expect(ok1.groups.length).toBeGreaterThan(0)
-        expect(ok1.credits?.error?.code).toBe('cli-disabled')
 
         const ok2 = await svc.readQuota({ model: 'gemini-4-neon' })
         expect(ok2.status).toBe('ok')
         expect(ok2.updatedAt).toBe(ok1.updatedAt) // 命中内存缓存
 
-        // 3. 开启 cliCreditsEnabled → 强制刷新同时获取 AI Credits
-        creditsEnabled = true
-        const withCredits = await svc.readQuota({ force: true })
-        expect(withCredits.status, `真实 agy /usage+/credits 失败: ${withCredits.error?.message ?? ''}`).toBe('ok')
-        expect(withCredits.groups.length).toBeGreaterThan(0)
-        expect(withCredits.credits?.error?.code).not.toBe('cli-disabled')
-
-        // 4. listModels 走真实 `agy models`，且按模型暴露精确档位
+        // 3. listModels 走真实 `agy models`，且按模型暴露精确档位
         const modelsRes = await svc.listModels({ force: true })
         expect(modelsRes.status).toBe('ok')
         expect(modelsRes.models.some((m) => m.id === 'gemini-4-neon')).toBe(true)

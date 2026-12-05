@@ -14,7 +14,7 @@ import {
 } from '../shared/model-groups.js'
 import type { GroupedQuotaEntry, QuotaGroupMatch } from '../shared/model-groups.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
-import type { CreditsSnapshot, QuotaBucket, QuotaSnapshot } from '../shared/rpc-contract.js'
+import type { QuotaBucket, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { createStaticTranslator, useClientTranslator } from './i18n.js'
 import type { ClientLocaleServiceLike, TranslateFn } from './i18n.js'
 import type { AntigravityClientApi } from './remote.js'
@@ -68,37 +68,6 @@ export function groupedQuotas(
   return groupQuotaEntries(data, t('quota.otherGroup'))
 }
 
-export function CreditsDetails({
-  credits,
-  pending,
-  t = DEFAULT_T,
-}: {
-  credits?: CreditsSnapshot
-  pending: boolean
-  t?: TranslateFn
-}) {
-  if (credits?.error?.code === 'cli-disabled') return null
-  const valid = credits?.status === 'ok' && typeof credits.remainingCredits === 'number' && Number.isSafeInteger(credits.remainingCredits) && credits.remainingCredits >= 0
-  const label = valid
-    ? credits.remainingCredits!.toLocaleString()
-    : pending
-      ? t('quota.loading')
-      : credits?.status === 'error'
-        ? t('quota.queryFailed')
-        : t('quota.notProvided')
-  return (
-    <section
-      aria-label={t('quota.creditsAria')}
-      style={{ padding: '8px 0 0', borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16))' }}
-    >
-      <KeyValueRow label={<strong>{t('quota.creditsLabel')}</strong>} value={label} />
-      {!valid && credits?.error?.message ? (
-        <div className="dpui-field-desc" style={{ marginTop: '2px' }}>{credits.error.message}</div>
-      ) : null}
-    </section>
-  )
-}
-
 /**
  * SWR 合并额度更新：新快照成功时完整替换；刷新失败但已有上次成功数据时，保留原有额度分组与进度条，
  * 仅附带错误提示，避免偶发抖动把界面清空成空白报错。
@@ -116,11 +85,9 @@ export function mergeQuotaUpdate(prev: QuotaSnapshot | null, next: QuotaSnapshot
 
 export function QuotaDetails({
   data,
-  showCredits = true,
   t = DEFAULT_T,
 }: {
   data: QuotaSnapshot | null
-  showCredits?: boolean
   t?: TranslateFn
 }) {
   const groups = groupedQuotas(data, t)
@@ -180,7 +147,6 @@ export function QuotaDetails({
       ) : data?.status !== 'error' ? (
         <span className="dpui-field-desc">{data ? t('quota.noData') : t('quota.loadingQuota')}</span>
       ) : null}
-      {showCredits ? <CreditsDetails credits={data?.credits} pending={!data} t={t} /> : null}
     </div>
   )
 }
@@ -298,7 +264,7 @@ export function AgYQuotaPill({
       refreshingLabel={t('accounts.refreshing')}
       closeLabel={t('quota.close')}
     >
-      <QuotaDetails data={data} showCredits={true} t={t} />
+      <QuotaDetails data={data} t={t} />
     </ComposerQuotaPill>
   )
 }
