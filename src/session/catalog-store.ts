@@ -131,6 +131,7 @@ export class CatalogStore {
   #imageSupported: boolean | undefined
   #cacheLoaded = false
   #cacheLoading: Promise<void> | undefined
+  #cliRefreshing: Promise<void> | undefined
   #writes: Promise<void> = Promise.resolve()
   readonly #options: CatalogStoreOptions
 
@@ -297,12 +298,27 @@ export class CatalogStore {
     await this.#writes
   }
 
-  /** 刷新 CLI 只读清单（用于补齐 ACP 尚未观测到的模型以及每个家族的实际思考档位）。 */
+  /**
+   * 刷新 CLI 只读清单（用于补齐 ACP 尚未观测到的模型以及每个家族的实际思考档位）。
+   *
+   * 单飞：DSH 构建模型目录时会对每个模型并发调用 `resolveModel`，而首次刷新期间
+   * `#cliModels` 仍为空，若不共享在途 Promise，每个调用方都会各自拉起一个
+   * `agy models` 子进程（数百 MiB 级的原生二进制），在启动瞬间并发几十个。
+   */
   async refreshCliModels(force = false): Promise<void> {
     if (!this.#options.loadCliModels) return
     if (!force && this.#cliModels.size > 0) return
+    this.#cliRefreshing ??= this.#loadCliModels(force).finally(() => {
+      this.#cliRefreshing = undefined
+    })
+    await this.#cliRefreshing
+  }
+
+  async #loadCliModels(force: boolean): Promise<void> {
+    const loadCliModels = this.#options.loadCliModels
+    if (!loadCliModels) return
     try {
-      const rows = await this.#options.loadCliModels(force)
+      const rows = await loadCliModels(force)
       const next = new Map<string, CatalogModelEntry>()
       const nextTiers = new Map<string, readonly string[]>()
       for (const row of rows) {

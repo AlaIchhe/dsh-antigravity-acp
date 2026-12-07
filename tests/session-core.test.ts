@@ -390,6 +390,43 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-hydrogen')).reasoning?.defaultEffort?.toString()).toBe('xhigh')
   })
 
+  it('CatalogStore coalesces concurrent first-time model resolutions into a single agy models run', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
+    dirs.push(cacheDir)
+
+    let runs = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const store = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => {
+        runs += 1
+        await gate
+        return [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+          { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', tiers: ['low', 'medium', 'high'] },
+        ]
+      },
+    })
+
+    // DSH 的 buildModelCatalog 会对目录里每个模型并发 resolveModel
+    const pending = Array.from({ length: 32 }, () => store.resolveModel('antigravity-acp', 'gemini-4-neon'))
+    release()
+    await Promise.all(pending)
+    expect(runs).toBe(1)
+    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).reasoning?.efforts.length).toBe(3)
+    expect(runs).toBe(1)
+
+    // 并发 force 刷新同样只跑一次；完成后可再次刷新
+    release = () => {}
+    await Promise.all([store.refreshCliModels(true), store.refreshCliModels(true)])
+    expect(runs).toBe(2)
+    await store.refreshCliModels(true)
+    expect(runs).toBe(3)
+  })
+
   it('CatalogStore returns conservative fallback contextWindow before observation without polluting cache, and prefers observed values', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-ctx-'))
     dirs.push(cacheDir)
