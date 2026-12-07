@@ -91,11 +91,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   )
 
   const notifyCatalogChanged = (): void => {
-    try {
-      (ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit('llm/models-updated', AGY_PROVIDER_ID)
-    } catch {
-      // 无监听方时忽略。
-    }
+    ;(ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit('llm/models-updated', AGY_PROVIDER_ID)
   }
 
   let runtimeRef: AcpRuntimeManager | undefined
@@ -150,11 +146,21 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   })
   runtimeRef = runtime
 
+  const accountTierNames = new Map<string, string>()
+  const unsubAccountTiers = accounts.subscribe((event) => {
+    if (event.kind === 'remove' || event.kind === 'login') {
+      accountTierNames.delete(event.accountId)
+    }
+  })
+
   const adapter = new AntigravityAcpAdapter({
     catalog,
     getLink: (handlers, signal) => runtime.getLink(handlers, signal),
     recycleLink: (link) => runtime.recycle(link),
     resolveAccount: () => accounts.active(),
+    onTierObserved: (tierName, acc) => {
+      if (acc?.id) accountTierNames.set(acc.id, tierName)
+    },
     isSeededSession: (dshSessionId) => {
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean } } | undefined } | undefined
       return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
@@ -237,6 +243,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   registerAntigravityRemote(ctx)
   ctx.plugin(AntigravityRemoteService, {
     accounts,
+    readPlanName: (accountId) => accountTierNames.get(accountId),
     resolveCli: () => {
       const cliPath = findCli()
       return cliPath ? { run: cliRun, cliPath } : undefined
@@ -284,7 +291,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // 卸载清理闭环（逆序释放）。
   ctx.effect(function* () {
-    yield () => unregisterAdapter()
+    yield () => {
+      unsubAccountTiers()
+      accountTierNames.clear()
+      unregisterAdapter()
+    }
     yield async () => {
       try { await adapter.dispose() }
       finally {

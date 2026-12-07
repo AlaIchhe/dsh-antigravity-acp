@@ -51,9 +51,10 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     expect(hasIsolatedStoreFile(dir)).toBe(false)
     expect(hasVerifiedIsolatedSignIn(dir)).toBe(false)
 
-    // 已知非凭据启动文件不得误判为已登录
+    // 非凭据文件（含 agy 新增缓存文件）均不得误判为已登录
     writeFileSync(join(dir, '.gemini', 'antigravity-cli', 'installation_id'), 'uuid-1')
     writeFileSync(join(dir, '.gemini', 'antigravity-cli', 'cli.log'), 'hello')
+    writeFileSync(join(dir, '.gemini', 'antigravity-cli', 'mcp_oauth_tokens.json'), '{}')
     expect(hasIsolatedStoreFile(dir)).toBe(false)
 
     const before = snapshotIsolatedStoreFiles(dir)

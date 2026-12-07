@@ -257,44 +257,36 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
   if (root.status !== 'SUCCESS' || command.name !== 'usage') {
     throw new AgyCliError('cli-bad-output', 'agy /usage 未返回成功的本地额度报告')
   }
-  const plan = firstString(data.plan_name) ?? firstString(data.planName) ?? firstString(data.tier)
-  const rawGroups = Array.isArray(data.groups) ? data.groups : Array.isArray(data.quota_groups) ? data.quota_groups : []
+  const plan = firstString(data.plan_name)
+  const rawGroups = Array.isArray(data.groups) ? data.groups : []
   const groups: QuotaGroup[] = rawGroups.map((item) => {
     const g = asRecord(item)
     const rawBuckets = Array.isArray(g.buckets) ? g.buckets : []
     const buckets: QuotaBucket[] = rawBuckets.map((entry) => {
       const b = asRecord(entry)
-      const fraction = typeof b.remaining_fraction === 'number'
+      const fraction = typeof b.remaining_fraction === 'number' && b.remaining_fraction >= 0 && b.remaining_fraction <= 1
         ? b.remaining_fraction
-        : typeof b.remainingFraction === 'number'
-          ? b.remainingFraction
-          : undefined
-      const pct = typeof b.remaining_pct === 'number'
-        ? b.remaining_pct
-        : typeof b.remainingPct === 'number'
-          ? b.remainingPct
-          : fraction !== undefined && fraction >= 0 && fraction <= 1
-            ? Math.round(fraction * 10000) / 100
-            : undefined
+        : undefined
+      const pct = fraction !== undefined ? Math.round(fraction * 10000) / 100 : undefined
       const desc = firstString(b.description)
       const win = firstString(b.window)
-      const reset = firstString(b.reset_time) ?? firstString(b.resetTime)
+      const reset = firstString(b.reset_time)
       return {
-        name: firstString(b.display_name) ?? firstString(b.displayName) ?? firstString(b.name) ?? '额度',
+        name: firstString(b.display_name) ?? firstString(b.name) ?? '额度',
         ...(desc ? { description: desc } : {}),
         ...(win ? { window: win } : {}),
-        ...(fraction !== undefined && fraction >= 0 && fraction <= 1 ? { remainingFraction: fraction } : {}),
+        ...(fraction !== undefined ? { remainingFraction: fraction } : {}),
         ...(pct !== undefined ? { remainingPct: pct } : {}),
         ...(reset ? { resetTime: reset } : {}),
         disabled: b.disabled === true,
       }
     })
-    const id = firstString(g.group_id) ?? firstString(g.groupId) ?? firstString(g.id)
+    const id = firstString(g.group_id) ?? firstString(g.id)
     const desc = firstString(g.description)
-    const models = stringArray(g.models) ?? stringArray(g.model_ids) ?? stringArray(g.modelIds)
+    const models = stringArray(g.models) ?? stringArray(g.model_ids)
     return {
       ...(id ? { id } : {}),
-      name: firstString(g.display_name) ?? firstString(g.displayName) ?? firstString(g.name) ?? '额度',
+      name: firstString(g.display_name) ?? firstString(g.name) ?? '额度',
       ...(desc ? { description: desc } : {}),
       ...(models ? { models } : {}),
       buckets,

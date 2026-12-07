@@ -130,11 +130,13 @@ export interface McpToolBridgeOptions {
   port?: number
   token?: string
   onToolsListed?: (diag: ToolsListedDiagnostic) => void
+  onError?: (context: string, error: unknown) => void
 }
 
 export class McpToolBridge {
   readonly #requestedPort: number
   readonly #onToolsListed: ((diag: ToolsListedDiagnostic) => void) | undefined
+  readonly #onError: ((context: string, error: unknown) => void) | undefined
   readonly #scopes = new Map<string, BridgeScope>()
   readonly #callOwners = new Map<string, string>()
   #http: Server | undefined
@@ -147,6 +149,7 @@ export class McpToolBridge {
   constructor(options: McpToolBridgeOptions = {}) {
     this.#requestedPort = options.port ?? 0
     this.#onToolsListed = options.onToolsListed
+    this.#onError = options.onError
     this.#getOrCreateScope(DEFAULT_SCOPE_OWNER, options.token)
   }
 
@@ -316,7 +319,8 @@ export class McpToolBridge {
     if (this.#starting) return this.#starting
     const run = (async () => {
       const http = createServer((req: IncomingMessage, res: ServerResponse) => {
-        this.#handleHttp(req, res).catch(() => {
+        this.#handleHttp(req, res).catch((error) => {
+          this.#onError?.('HTTP 请求处理异常', error)
           if (!res.headersSent) res.statusCode = 500
           if (!res.writableEnded) res.end()
         })
@@ -378,8 +382,7 @@ export class McpToolBridge {
       scope.tools = []
       scope.exposedPlan = EMPTY_PLAN
     }
-    await Promise.all(channels.map((channel) => channel.transport.close().catch(() => undefined)))
-    await Promise.all(channels.map((channel) => channel.server.close().catch(() => undefined)))
+    await Promise.all(channels.map((channel) => this.#closeChannelQuietly(channel)))
     this.#address = undefined
     this.#bound = false
   }
@@ -436,12 +439,18 @@ export class McpToolBridge {
     }
   }
 
+  #closeChannelQuietly(channel: HttpChannel): Promise<void> {
+    return Promise.all([
+      channel.transport.close().catch(() => undefined),
+      channel.server.close().catch(() => undefined),
+    ]).then(() => undefined)
+  }
+
   #closeScopeChannels(scope: BridgeScope): void {
     const channels = [...scope.sessions.values()]
     scope.sessions.clear()
     for (const channel of channels) {
-      void channel.transport.close().catch(() => undefined)
-      void channel.server.close().catch(() => undefined)
+      void this.#closeChannelQuietly(channel)
     }
   }
 
@@ -480,7 +489,8 @@ export class McpToolBridge {
     }
     try {
       await channel.transport.handleRequest(req, res)
-    } catch {
+    } catch (error) {
+      this.#onError?.('MCP transport 处理失败', error)
       if (!res.headersSent) {
         res.statusCode = 500
         res.end()

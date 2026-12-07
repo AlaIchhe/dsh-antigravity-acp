@@ -201,7 +201,8 @@ export class AccountsManager {
         const outcome = await this.authDriver!.probeAccountStatus({})
         this.systemProbedReady = outcome.signedIn || hasIsolatedStoreFile(this.homeDir)
         if (outcome.email) this.systemEmail = outcome.email
-      } catch {
+      } catch (error) {
+        this.log?.warn?.('antigravity-acp: 系统账号登录态探测失败', error)
         this.systemProbedReady = hasIsolatedStoreFile(this.homeDir)
       } finally {
         this.systemCheckedAt = this.now()
@@ -300,7 +301,7 @@ export class AccountsManager {
     try {
       session = await driver.startInteractiveLogin({ accountDir: workDir, timeoutMs: this.loginTimeoutMs })
     } catch (error) {
-      if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+      void this.removePathQuietly(target.staging)
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       this.setAuth({ phase: 'failed', message, accountId: target.id })
       throw new Error(message)
@@ -436,7 +437,7 @@ export class AccountsManager {
       this.emitChange({ kind: 'login', accountId: target.id })
       return { snapshot: this.snapshot(), message: doneMessage }
     } catch (error) {
-      void rm(staging, { recursive: true, force: true }).catch(() => undefined)
+      void this.removePathQuietly(staging)
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       if (!this.disposed) {
         this.setAuth({ phase: 'failed', message, accountId: target.id })
@@ -454,7 +455,7 @@ export class AccountsManager {
     active.cancelled = true
     this.login = undefined
     active.session.cancel()
-    if (active.target.staging) void rm(active.target.staging, { recursive: true, force: true }).catch(() => undefined)
+    void this.removePathQuietly(active.target.staging)
     this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: active.target.id })
     return { snapshot: this.snapshot(), message: '已取消登录' }
   }
@@ -481,9 +482,7 @@ export class AccountsManager {
       active.cancelled = true
       this.login = undefined
       active.session.cancel()
-      if (active.target.staging) {
-        await rm(active.target.staging, { recursive: true, force: true }).catch(() => undefined)
-      }
+      await this.removePathQuietly(active.target.staging)
       this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id })
     }
     const [removed] = this.file.accounts.splice(index, 1)
@@ -492,9 +491,7 @@ export class AccountsManager {
     }
     this.persist()
     this.revisions.delete(id)
-    if (removed?.dir) {
-      await rm(removed.dir, { recursive: true, force: true }).catch(() => undefined)
-    }
+    await this.removePathQuietly(removed?.dir)
     this.emitChange({ kind: 'remove', accountId: id })
     return { snapshot: this.snapshot(), message: `已删除账号「${removed?.alias ?? id}」` }
   }
@@ -507,11 +504,16 @@ export class AccountsManager {
     if (active) {
       active.cancelled = true
       active.session.cancel()
-      if (active.target.staging) await rm(active.target.staging, { recursive: true, force: true }).catch(() => undefined)
+      await this.removePathQuietly(active.target.staging)
     }
   }
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
+
+  private removePathQuietly(path: string | undefined): Promise<void> {
+    if (!path) return Promise.resolve()
+    return rm(path, { recursive: true, force: true }).catch(() => undefined)
+  }
 
   private requireAuthDriver(): AgyAuthDriver {
     if (!this.authDriver) {
@@ -525,7 +527,7 @@ export class AccountsManager {
     try {
       const outcome = await active.session.result
       if (active.cancelled || this.login !== active || this.disposed) {
-        if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+        void this.removePathQuietly(target.staging)
         return
       }
 
@@ -546,7 +548,7 @@ export class AccountsManager {
       }
 
       if (active.cancelled || this.login !== active || this.disposed) {
-        if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+        void this.removePathQuietly(target.staging)
         return
       }
 
@@ -556,7 +558,7 @@ export class AccountsManager {
         this.syncFromDisk()
         if (!this.file.accounts.some((row) => row.id === target.id)) {
           if (this.login === active) this.login = undefined
-          if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+          void this.removePathQuietly(target.staging)
           this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: target.id })
           return
         }
@@ -566,7 +568,7 @@ export class AccountsManager {
       await this.replaceAccountDir(target.staging as string, finalHome)
 
       if (active.cancelled || this.login !== active || this.disposed) {
-        if (target.kind === 'add') void rm(finalHome, { recursive: true, force: true }).catch(() => undefined)
+        if (target.kind === 'add') void this.removePathQuietly(finalHome)
         return
       }
 
@@ -581,7 +583,7 @@ export class AccountsManager {
         const record = this.file.accounts.find((row) => row.id === target.id)
         if (!record) {
           this.login = undefined
-          void rm(finalHome, { recursive: true, force: true }).catch(() => undefined)
+          void this.removePathQuietly(finalHome)
           this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: target.id })
           return
         }
@@ -598,7 +600,7 @@ export class AccountsManager {
       this.emitChange({ kind: 'login', accountId: target.id })
     } catch (error) {
       if (this.login === active) this.login = undefined
-      if (target.staging) void rm(target.staging, { recursive: true, force: true }).catch(() => undefined)
+      void this.removePathQuietly(target.staging)
       if (active.cancelled || this.disposed) return
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       this.setAuth({ phase: 'failed', message, accountId: target.id })
@@ -665,8 +667,9 @@ export class AccountsManager {
       this.file = latest
       this.lastDiskSig = sig
       for (const row of latest.accounts) this.knownIds.add(row.id)
-    } catch {
-      // 保留内存快照，避免瞬时读盘失败打断运行。
+    } catch (error) {
+      // 保留内存快照，避免瞬时读盘失败打断运行，同时留痕排查损坏或权限异常。
+      this.log?.warn?.('antigravity-acp: 同步账号配置失败，继续沿用内存快照', error)
     }
   }
 
@@ -709,7 +712,7 @@ export class AccountsManager {
       await rename(backup, targetHome).catch(() => undefined)
       throw error
     }
-    await rm(backup, { recursive: true, force: true }).catch(() => undefined)
+    await this.removePathQuietly(backup)
   }
 
   private cleanupStagingDirs(): void {

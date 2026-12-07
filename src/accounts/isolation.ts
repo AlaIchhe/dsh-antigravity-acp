@@ -10,7 +10,7 @@
  * - 唯一写凭据入口仅限显式「导入 Refresh Token」：仅写入不含 `client_id` / `client_secret`
  *   的过期种子文件，后续换发与校验全部交由官方 `agy` 自身完成。
  */
-import { lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeAtomicJson } from '../storage/atomic-json.js'
 
@@ -18,22 +18,6 @@ export const APP_DATA_DIR_NAME = 'antigravity-cli'
 export const CLI_TOKEN_FILENAME = 'antigravity-oauth-token'
 export const CLI_TOKEN_SUBPATH = ['.gemini', APP_DATA_DIR_NAME, CLI_TOKEN_FILENAME] as const
 export const ISOLATION_UNVERIFIED_FILENAME = '.dsh-isolation-unverified'
-
-/** `agy` 或操作系统在未登录时就可能写入 `appDataDir` 的非凭据文件（实测 `agy 1.5.18–1.5.21`）。 */
-const NON_STORE_APPDATA_NAMES = new Set([
-  'installation_id',
-  'jetski_state.pbtxt',
-  'last_check.timestamp',
-  'cli.log',
-  'conversation_summaries.db',
-  'conversation_summaries.db-wal',
-  'conversation_summaries.db-shm',
-  'conversation_summaries.db-journal',
-  'jetbox_summaries_proto.pb',
-  '.ds_store',
-  'thumbs.db',
-  'desktop.ini',
-])
 
 const MAX_EMAIL_LEN = 254
 const EMAIL_SHAPE = /^[^\s@<>"',;:]+@[^\s@<>"',;:]+\.[^\s@<>"',;:]+$/
@@ -90,37 +74,24 @@ export function clearIsolationUnverified(accountDir: string): void {
   rmSync(isolationUnverifiedFileOf(accountDir), { force: true })
 }
 
-function isNonStoreAppDataName(name: string): boolean {
-  const lower = name.toLowerCase()
-  return NON_STORE_APPDATA_NAMES.has(lower)
-    || lower.endsWith('.log')
-    || lower.startsWith('.dsh-')
-    || lower.includes('.broken-')
-}
-
 /**
- * 仅通过目录元数据（`readdirSync` + `lstatSync`，绝不打开或读取文件内容）
- * 快照 `<accountDir>/.gemini/antigravity-cli` 下由 `agy` 写入的非空凭据存储文件。
+ * 仅通过文件元数据（`lstatSync`，绝不打开或读取文件内容）
+ * 快照 `<accountDir>/.gemini/antigravity-cli/antigravity-oauth-token` 的非空状态。
  */
 export function snapshotIsolatedStoreFiles(accountDir: string): Map<string, StoreFileStat> {
   const files = new Map<string, StoreFileStat>()
-  const dir = appDataDirOf(accountDir)
-  let names: string[]
   try {
-    names = readdirSync(dir)
-  } catch {
-    return files
-  }
-  for (const name of names) {
-    if (isNonStoreAppDataName(name)) continue
-    try {
-      const stat = lstatSync(join(dir, name))
-      if (stat.isFile() && stat.size > 0) {
-        files.set(name, { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino })
-      }
-    } catch {
-      // 文件已消失或不可访问
+    const stat = lstatSync(join(accountDir, ...CLI_TOKEN_SUBPATH))
+    if (stat.isFile() && stat.size > 0) {
+      files.set(CLI_TOKEN_FILENAME, {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        ino: stat.ino,
+      })
     }
+  } catch {
+    // 凭据文件尚不存在或不可访问
   }
   return files
 }

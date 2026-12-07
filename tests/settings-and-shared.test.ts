@@ -185,6 +185,6 @@ describe('v1.0 settings schema & shared contracts', () => {
 
     expect(matchSettingsNamespace([{ ns: 'include:llm-antigravity-acp', revision: 2 }])?.ns).toBe('include:llm-antigravity-acp')
     expect(matchSettingsNamespace([{ ns: 'llm-antigravity-acp', revision: 1 }])?.ns).toBe('llm-antigravity-acp')
-    expect(matchSettingsNamespace([{ ns: 'custom:row', plugin: PACKAGE_NAME, revision: 3 }])?.ns).toBe('custom:row')
+    expect(matchSettingsNamespace([{ ns: 'custom:row', revision: 3 }])).toBeUndefined()
   })
 })

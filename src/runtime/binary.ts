@@ -27,10 +27,33 @@ export class AgyBinaryError extends Error {
   }
 }
 
-/** 构造 `agy acp` 启动参数；若 `extraArgs` 首位已是 `acp` 则不重复拼接。 */
+const DEFAULT_ACP_FLAGS = [
+  '--disable-telemetry',
+  '--include-default-customizations=false',
+] as const
+
+function hasFlag(args: readonly string[], names: readonly string[]): boolean {
+  return args.some((arg) => names.some((name) => arg === name || arg.startsWith(`${name}=`)))
+}
+
+/**
+ * 构造 `agy acp` 启动参数：
+ * - 若 `extraArgs` 首位已是 `acp` 则不重复拼接；
+ * - 默认追加 `--disable-telemetry` 与 `--include-default-customizations=false`
+ *   （关闭后台遥测与 Antigravity 内置 skill/定制注入，释放 customization 预算并避免提示词冲突）；
+ * - 若用户在 `extraArgs` 中已显式指定同名 flag，则尊重用户配置不覆盖。
+ */
 export function resolveAgentArgs(extraArgs?: readonly string[]): string[] {
   const extra = extraArgs ?? []
-  return extra[0] === 'acp' ? [...extra] : ['acp', ...extra]
+  const base = extra[0] === 'acp' ? [...extra] : ['acp', ...extra]
+  const out = [...base]
+  if (!hasFlag(base, ['--disable-telemetry', '--disable_telemetry'])) {
+    out.push(DEFAULT_ACP_FLAGS[0])
+  }
+  if (!hasFlag(base, ['--include-default-customizations'])) {
+    out.push(DEFAULT_ACP_FLAGS[1])
+  }
+  return out
 }
 
 /** 数据缓存目录（模型目录缓存、会话映射等非可执行文件）。 */

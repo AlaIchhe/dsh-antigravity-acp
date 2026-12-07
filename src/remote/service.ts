@@ -134,6 +134,8 @@ export interface AntigravityRemoteOptions {
   listModels: (force: boolean) => Promise<ModelsResult>
   installCli: () => Promise<InstallCliResult>
   resolveCli?: () => { run: CliRun; cliPath: string } | undefined
+  /** 从活跃 ACP `session/new` 的 `_meta.antigravity.tier.name` 补齐 `agy usage --json` 缺失的套餐名。 */
+  readPlanName?: (accountId: string) => string | undefined
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
 
@@ -347,7 +349,11 @@ export class AntigravityRemoteService extends TypertRemoteService {
     if (requestedId === undefined && this._options.accounts.active().id !== accountId) {
       return this.readQuota(request)
     }
-    return request?.model ? { ...result, requestedModel: request.model } : result
+    const plan = result.status === 'ok' && !result.plan
+      ? this._options.readPlanName?.(accountId)
+      : undefined
+    const withPlan = plan ? { ...result, plan } : result
+    return request?.model ? { ...withPlan, requestedModel: request.model } : withPlan
   }
 
   private async fetchQuotaForAccount(

@@ -789,11 +789,26 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       arguments: '{}',
     })
 
-    // 旧版 wrapped MCP 格式（含哈希 serverName）仍兼容
-    const wrappedReq = {
+    // 无 name 字段但 title 为标准桥前缀时也可识别
+    expect(parsePermissionHandoff({
       sessionId: 'sess-1',
       toolCall: {
         toolCallId: 'call-3',
+        kind: 'other' as const,
+        title: 'Run mcp_dsh-tools_ee5cdb32_glob',
+        rawInput: { pattern: '**/*.md' },
+      },
+      options,
+    }, ctx)).toEqual({
+      name: 'glob',
+      arguments: JSON.stringify({ pattern: '**/*.md' }),
+    })
+
+    // 已清理旧版 wrapped MCP（is_mcp_tool_call / call_mcp_tool）后必须拒绝
+    expect(parsePermissionHandoff({
+      sessionId: 'sess-1',
+      toolCall: {
+        toolCallId: 'call-3b',
         name: 'call_mcp_tool',
         kind: 'other' as const,
         title: 'Run glob?',
@@ -801,11 +816,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
         rawInput: { arguments: { pattern: '**/*.md' } },
       },
       options,
-    }
-    expect(parsePermissionHandoff(wrappedReq, ctx)).toEqual({
-      name: 'glob',
-      arguments: JSON.stringify({ pattern: '**/*.md' }),
-    })
+    }, ctx)).toBeUndefined()
 
     // 必须继续拒绝：原生工具、未知 MCP server、未声明的工具名、错误会话
     expect(parsePermissionHandoff({

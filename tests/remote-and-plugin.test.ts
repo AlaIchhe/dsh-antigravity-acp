@@ -255,8 +255,11 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         loadCliModels: () => fetchAgyModels(cliRun, REAL_AGY_BIN!, realAccount.dir),
       })
 
+      let observedTierName: string | undefined
+
       const svc = new AntigravityRemoteService(new Context(), {
         accounts,
+        readPlanName: () => observedTierName,
         resolveCli: () => (exposeCli && REAL_AGY_BIN ? { run: cliRun, cliPath: REAL_AGY_BIN } : undefined),
         listModels: async (force) => {
           await catalog.refreshCliModels(force)
@@ -282,6 +285,13 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         const ok2 = await svc.readQuota({ model: 'gemini-4-neon' })
         expect(ok2.status).toBe('ok')
         expect(ok2.updatedAt).toBe(ok1.updatedAt) // 命中内存缓存
+
+        // 2b. 观察到 ACP session/new _meta.antigravity.tier.name 后，即使命中额度缓存也应补齐 plan 字段
+        observedTierName = 'Google AI Pro'
+        const okWithPlan = await svc.readQuota({ model: 'gemini-4-neon' })
+        expect(okWithPlan.status).toBe('ok')
+        expect(okWithPlan.updatedAt).toBe(ok1.updatedAt)
+        expect(okWithPlan.plan).toBe('Google AI Pro')
 
         // 3. listModels 走真实 `agy models`，且按模型暴露精确档位
         const modelsRes = await svc.listModels({ force: true })

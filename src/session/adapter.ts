@@ -88,6 +88,8 @@ export interface AntigravityAdapterOptions {
   resolveParentSessionId?: (dshSessionId: string) => string | undefined
   /** 一次性辅助会话（`purpose !== undefined`）关闭后的磁盘清理回调（异步执行 `agy conversations clean --yes <id>`）。 */
   onEphemeralSessionClosed?: (sessionId: string, account?: AdapterAccountRef) => void
+  /** 从 `session/new` 响应的 `_meta.antigravity.tier.name` 观察到当前账号订阅套餐名时的回调。 */
+  onTierObserved?: (tierName: string, account?: AdapterAccountRef) => void
   onLinkIdle?: (link: AgentLink) => void
   sessionStore?: SessionStore
   cwd?: string
@@ -156,6 +158,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           )
         }
       },
+      onError: (context, error) => {
+        this.#options.log?.warn(`antigravity-acp: MCP 桥 ${context}`, error)
+      },
     })
     this.#coordinator = new SessionCoordinator(this.#cwd, options.sessionStore)
     this.#handlers = {
@@ -213,6 +218,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   async discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
     if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
     this.#clearIdleTimer()
+    const account = this.#options.resolveAccount?.()
     const link = await this.#options.getLink(this.#handlers, signal)
     this.#observeLink(link)
     this.#retainLinkStream(link)
@@ -223,6 +229,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         mcpServers: [],
         _meta: { disableBuiltInTools: true },
       }, { signal })
+      this.#observeSessionTier(session._meta, account)
       try {
         // 探针会话只为读模型清单：它的 currentValue 是 agent 自己的默认档位，
         // 不是用户的思考强度选择，绝不能写进 defaultEffort。
@@ -230,7 +237,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#catalog.observeAvailableModels(session)
         return await this.#catalog.listVisibleModels(AGY_PROVIDER_ID)
       } finally {
-        void link.closeSession(session.sessionId).catch(() => undefined)
+        void this.#closeSessionQuietly(link, session.sessionId)
       }
     } finally {
       this.#releaseLinkStream(link)
@@ -248,8 +255,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const key = `${dshSessionId}::chat`
     const live = this.#coordinator.drop(key, options?.deletePersisted === true)
     this.#bridge.releaseScope(key)
-    if (live && !live.link.closed) {
-      void live.link.closeSession(live.sessionId).catch(() => undefined)
+    if (live) {
+      void this.#closeSessionQuietly(live.link, live.sessionId)
     }
   }
 
@@ -463,7 +470,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       sessionId = live.sessionId
       systemViaMeta = live.systemViaMeta
     } else {
-      const prepared = await this.#openNewSession(bridgeOwner, options, settings)
+      const prepared = await this.#openNewSession(bridgeOwner, options, settings, account)
       link = prepared.link
       sessionId = prepared.sessionId
       systemViaMeta = prepared.systemViaMeta
@@ -505,7 +512,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           const own = this.#coordinator.findBySessionId(settledTurn.sessionId)
           if (own?.cancelled) this.#coordinator.persist(own)
         } else if (settledTurn.terminated && (link.closed || !this.isLinkBusy(link))) {
-          void this.#options.recycleLink(link).catch(() => undefined)
+          void this.#recycleLinkQuietly(link)
         }
         this.#notifyIdleIfUnused(link)
       },
@@ -539,9 +546,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         if (active) this.#cleanupActive(lockKey, active)
         // 方案 A 故障隔离：若共享链路仍存活且有其它并发对话运行中，只关闭故障会话，不误杀其它会话。
         if (!link.closed && this.#hasOtherActiveTurnsOnLink(link, sessionId)) {
-          void link.closeSession(sessionId).catch(() => undefined)
+          void this.#closeSessionQuietly(link, sessionId)
         } else {
-          void this.#options.recycleLink(link).catch(() => undefined)
+          void this.#recycleLinkQuietly(link)
         }
       },
       onBridgePermission: (tool) => {
@@ -591,7 +598,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
       this.#cleanupActive(lockKey, active)
       this.#releaseLinkStream(link)
-      if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
+      void this.#closeSessionQuietly(link, sessionId)
       if (chatKey !== undefined && live) this.#coordinator.drop(chatKey, !reused)
       throw error
     }
@@ -628,7 +635,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           })
           if (outcome === 'failed') {
             this.#bridge.invalidateScope(bridgeOwner, '回合失败，清理失效 ACP 会话')
-            if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
+            void this.#closeSessionQuietly(link, sessionId)
           }
         }
         yield chunk
@@ -638,7 +645,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#cleanupActive(lockKey, active)
         if (chatKey === undefined) {
           this.#bridge.releaseScope(bridgeOwner)
-          void link.closeSession(sessionId).catch(() => undefined).finally(() => {
+          void this.#closeSessionQuietly(link, sessionId).finally(() => {
             this.#options.onEphemeralSessionClosed?.(sessionId, account)
           })
         }
@@ -717,7 +724,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           })
           if (outcome === 'failed') {
             this.#bridge.invalidateScope(turn.bridgeOwner, '工具续轮失败，清理失效 ACP 会话')
-            if (!link.closed) void link.closeSession(turn.sessionId).catch(() => undefined)
+            void this.#closeSessionQuietly(link, turn.sessionId)
           }
         }
         yield chunk
@@ -755,9 +762,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const forceReclaim = async (): Promise<void> => {
       dropLiveOnTimeout()
       if (!link.closed && this.#hasOtherActiveTurnsOnLink(link, sessionId)) {
-        await link.closeSession(sessionId).catch(() => undefined)
+        await this.#closeSessionQuietly(link, sessionId)
       } else {
-        await this.#options.recycleLink(link).catch(() => undefined)
+        await this.#recycleLinkQuietly(link)
       }
     }
 
@@ -858,6 +865,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     bridgeOwner: string,
     options: GenerateOptions,
     _settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
+    account: AdapterAccountRef | undefined,
   ): Promise<{
     link: AgentLink
     sessionId: string
@@ -887,6 +895,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         },
       }, { signal: options.signal })
       sessionId = session.sessionId
+      this.#observeSessionTier(session._meta, account)
       throwIfAborted(options.signal)
 
       const configOptions = await this.#syncOpenedSession({
@@ -902,7 +911,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#coordinator.markLinkConfigDirty(link)
       }
       if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '会话初始化失败')
-      if (sessionId && !link.closed) void link.closeSession(sessionId).catch(() => undefined)
+      void this.#closeSessionQuietly(link, sessionId)
       throw error
     }
   }
@@ -1040,22 +1049,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#coordinator.markLinkConfigDirty(link)
       }
       if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '分叉失败')
-      if (forkedSessionId && !link.closed) void link.closeSession(forkedSessionId).catch(() => undefined)
+      void this.#closeSessionQuietly(link, forkedSessionId)
       if (options.signal?.aborted) throwIfAborted(options.signal)
-      if (
-        error instanceof LlmError
-        && (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED || error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
-      ) {
-        throw error
+      if (isResourceNotFoundError(error)) {
+        this.#options.log?.warn('antigravity-acp: session/fork 父 ACP 会话已不存在（-32002），将回退到新会话冷重放')
+        return undefined
       }
       if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY) {
         throw new LlmError(error.message, AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY)
       }
-      const detail = isResourceNotFoundError(error)
-        ? '父 ACP 会话已不存在（-32002）'
-        : (error instanceof Error ? error.message : String(error))
-      this.#options.log?.warn(`antigravity-acp: session/fork 失败，将回退到新会话冷重放（${detail}）`)
-      return undefined
+      throw error
     }
   }
 
@@ -1159,6 +1162,20 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
+  #observeSessionTier(meta: unknown, account: AdapterAccountRef | undefined): void {
+    const tierName = extractAntigravityTierName(meta)
+    if (tierName) this.#options.onTierObserved?.(tierName, account)
+  }
+
+  #closeSessionQuietly(link: AgentLink, sessionId: string | undefined): Promise<void> {
+    if (!sessionId || link.closed) return Promise.resolve()
+    return link.closeSession(sessionId).catch(() => undefined)
+  }
+
+  #recycleLinkQuietly(link: AgentLink): Promise<void> {
+    return this.#options.recycleLink(link).catch(() => undefined)
+  }
+
   #clearIdleTimer(): void {
     if (this.#idleTimer) {
       clearTimeout(this.#idleTimer)
@@ -1176,10 +1193,21 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#idleTimer = undefined
       if (this.#disposed || this.busy || this.#currentLink !== link) return
       this.#coordinator.evictForLink(link)
-      void this.#options.recycleLink(link).catch(() => undefined)
+      void this.#recycleLinkQuietly(link)
     }, idleMs)
     this.#idleTimer.unref?.()
   }
+}
+
+/** 提取 `agy 1.5.25+` `session/new` 响应中 `_meta.antigravity.tier.name` 套餐名。 */
+export function extractAntigravityTierName(meta: unknown): string | undefined {
+  if (!meta || typeof meta !== 'object') return undefined
+  const antigravity = (meta as { antigravity?: unknown }).antigravity
+  if (!antigravity || typeof antigravity !== 'object') return undefined
+  const tier = (antigravity as { tier?: unknown }).tier
+  if (!tier || typeof tier !== 'object') return undefined
+  const name = (tier as { name?: unknown }).name
+  return typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined
 }
 
 async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {

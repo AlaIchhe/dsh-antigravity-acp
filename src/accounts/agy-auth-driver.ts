@@ -99,6 +99,8 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
       const argv = [
         cliPath,
         'acp',
+        '--disable-telemetry',
+        '--include-default-customizations=false',
         ...isolationArgsForAccount(accountDir),
         '--log-file',
         logFile,
@@ -126,20 +128,13 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
       })
       link.start()
       await link.initialize({ clientCapabilities: AGY_CLIENT_CAPABILITIES })
-      try {
-        await link.request('session/list', { cwd: tmpDir })
-        const email = readLogEmail(logFile)
-        return { signedIn: true, ...(email ? { email } : {}) }
-      } catch (error) {
-        if (isSignInRequiredError(error)) {
-          return { signedIn: false }
-        }
-        return {
-          signedIn: false,
-          error: redactSensitiveText(error instanceof Error ? error.message : String(error)),
-        }
-      }
+      await link.request('session/list', { cwd: tmpDir })
+      const email = readLogEmail(logFile)
+      return { signedIn: true, ...(email ? { email } : {}) }
     } catch (error) {
+      if (isSignInRequiredError(error)) {
+        return { signedIn: false }
+      }
       return {
         signedIn: false,
         error: redactSensitiveText(error instanceof Error ? error.message : String(error)),
@@ -165,6 +160,8 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
       cliPath,
       'acp',
       '--login',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
       ...isolationArgsForAccount(accountDir),
       '--log-file',
       logFile,

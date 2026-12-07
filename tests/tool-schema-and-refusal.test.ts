@@ -22,6 +22,7 @@ import {
   maintainAgyConversations,
   parseAgyConversationsList,
 } from '../src/runtime/agy-cli.js'
+import { extractAntigravityTierName } from '../src/session/adapter.js'
 import { extractAutoReviewMeta } from '../src/session/permission.js'
 import { buildToolResultContent } from '../src/session/transcript.js'
 import { PromptTurn, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
@@ -440,10 +441,15 @@ describe('agy verification URL unescaping & refusal classification', () => {
     ])
   })
 
-  it('extracts autoReview metadata and recognizes Vertex 404 & HTTP 403 account/billing notices', () => {
+  it('extracts autoReview & tier metadata and recognizes Vertex 404 & HTTP 403 account/billing notices', () => {
     expect(extractAutoReviewMeta({
       antigravity: { autoReview: { decision: 'auto_approved', trigger: 'workspace_read', escalated: false } },
     })).toEqual({ decision: 'auto_approved', trigger: 'workspace_read', escalated: false })
+    expect(extractAntigravityTierName({
+      antigravity: { tier: { name: 'Google AI Pro', id: 'g1-pro-tier' } },
+    })).toBe('Google AI Pro')
+    expect(extractAntigravityTierName({ antigravity: { tier: { name: '   ' } } })).toBeUndefined()
+    expect(extractAntigravityTierName(undefined)).toBeUndefined()
 
     expect(
       describeUpstreamErrorNotice('The requested model was not found, or your project does not have access to it.', false),

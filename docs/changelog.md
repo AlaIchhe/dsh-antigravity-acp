@@ -4,6 +4,23 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.10 · 2026-12-07（契约收紧、防御性代码清理与 `agy 1.5.25` 运行时优化）
+
+- **优化：关闭 `agy acp` 默认内置定制、遥测与内嵌 ripgrep 解压**（[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)、[src/runtime/process-env.ts](../src/runtime/process-env.ts)）：
+  - `resolveAgentArgs()` 及登录/探测子进程默认追加 `--disable-telemetry` 与 `--include-default-customizations=false`（尊重用户在 `extraArgs` 中的显式覆盖），避免 Antigravity 内置技能挤占 20k customization 预算与污染系统提示；
+  - `buildSubprocessEnv()` 默认注入 `ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP=true`，跳过无用的内嵌 ripgrep 冷启动解压，并放宽 `AGY_CLI_DISABLE_AUTO_UPDATE` 为全平台生效、移除无效的 `GEMINI_CLI_HOME`。
+- **新增：按账号缓存 ACP `_meta.antigravity.tier.name` 补齐额度面板套餐名**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/index.ts](../src/index.ts)、[src/remote/service.ts](../src/remote/service.ts)）：
+  - 在 `discoverModels()` 与 `#openNewSession()` 中提取 `session/new` 响应的 `_meta.antigravity.tier.name`，并在 `AntigravityRemoteService.finalizeQuota()` 中补齐 `agy usage --json` 缺失的 `plan` 字段（命中额度缓存亦生效，账号重登/删除或插件卸载时自动清理）。
+- **优化：额度药丸后台标签页暂停轮询与撞名原生工具提示**（[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/session/transcript.ts](../src/session/transcript.ts)）：
+  - `AgYQuotaPill` 在 `document.visibilityState === 'hidden'` 时跳过定时轮询，切回前台且超出轮询周期时经 `visibilitychange` 自动补刷；
+  - `<dsh-tool-policy>` 补全 `search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow` 等易与 DSH 等价 MCP 工具撞名的原生工具禁用提示。
+- **清理：收紧多处契约并清理多余防御性代码与 `catch` 样板**（[src/accounts/isolation.ts](../src/accounts/isolation.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/session/permission.ts](../src/session/permission.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/client/i18n.ts](../src/client/i18n.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/index.ts](../src/index.ts)）：
+  - `isolation.ts` 用精确 `lstatSync(antigravity-oauth-token)` 替代 13 项 `NON_STORE_APPDATA_NAMES` 目录黑名单；
+  - `parseAgyUsage` 收紧为 `snake_case` 契约，`permission.ts` 清理旧版 `is_mcp_tool_call` 包装分支与猜测字段表，`matchSettingsNamespace` 与 `client/i18n.ts` 对齐 DSH 官方契约；
+  - `enforceDefaultAgentMode` 改为 Fail-Fast，`#forkSession` 收窄为仅 `-32002` 回退冷重放，删减多余 `catch` 并补齐 `syncFromDisk` / `refreshSystemReady` / MCP HTTP 桥的错误告警日志，同时收口重复的异步清理 helper；
+  - [package.json](../package.json) 新增 `test:fast` 与 `test:real` 脚本方便本地分层验证。
+- **验证**：`npm run typecheck`、`npm run build`、`npm run test:fast`（13 套件 131/131，含实机 CLI 与 `dist/client.js`）及 `tests/real-session-core.test.ts`（7/7）全部通过。
+
 ## 1.3.9 · 2026-12-05（架构瘦身：移除 AI Credits 与原生 offload 兜底、简化工具预算并合并会话装配，净删 773 行）
 
 - **清理：彻底移除 AI Credits（`cliCreditsEnabled` / `/credits`）功能**（[src/settings.ts](../src/settings.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)）：

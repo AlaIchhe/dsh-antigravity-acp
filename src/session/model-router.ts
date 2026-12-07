@@ -189,10 +189,6 @@ export async function enforceDefaultAgentMode(input: {
     input.log?.warn(`antigravity-acp: 会话当前处于非默认模式 ${current} 且 agent 未声明 default 模式 session=${input.sessionId}`)
     return
   }
-  try {
-    await input.link.setMode({ sessionId: input.sessionId, modeId: 'default' }, { signal: input.signal })
-    input.log?.info(`antigravity-acp: 已将 ACP 会话模式由 ${current} 强制锁定为 default（权限由 DSH 统一接管）session=${input.sessionId}`)
-  } catch (error) {
-    input.log?.warn(`antigravity-acp: session/set_mode(default) 失败（当前模式=${current}）`, error)
-  }
+  await input.link.setMode({ sessionId: input.sessionId, modeId: 'default' }, { signal: input.signal })
+  input.log?.info(`antigravity-acp: 已将 ACP 会话模式由 ${current} 强制锁定为 default（权限由 DSH 统一接管）session=${input.sessionId}`)
 }

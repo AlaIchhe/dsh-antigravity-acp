@@ -7,11 +7,10 @@ import React from 'react'
 export const CLIENT_LOCALE_NS = 'dsh-bundle-antigravity-acp'
 
 export interface ClientLocaleServiceLike {
-  getLocale?(): { active?: string; revision?: number }
-  getSnapshot?(): { active?: string; revision?: number }
-  subscribe?(fn: () => void): () => void
-  register?(ns: string, locale: string, dict: Record<string, string>): () => void
-  bind?(ns: string): (key: string, params?: Record<string, string | number>) => string
+  getSnapshot(): { active: string; revision: number }
+  subscribe(fn: () => void): () => void
+  register(ns: string, locale: string, dict: Record<string, string>): () => void
+  bind(ns: string): (key: string, params?: Record<string, string | number>) => string
 }
 
 export const CLIENT_LOCALE_ZH: Record<string, string> = {
@@ -251,35 +250,35 @@ export function createStaticTranslator(lang: 'zh' | 'en' = 'zh'): TranslateFn {
 }
 
 export function registerClientLocales(locale: ClientLocaleServiceLike | undefined): () => void {
-  if (!locale || typeof locale.register !== 'function') return () => undefined
+  if (!locale) return () => undefined
   const disposers: Array<() => void> = []
-  try {
-    disposers.push(locale.register(CLIENT_LOCALE_NS, 'zh', CLIENT_LOCALE_ZH))
-  } catch { /* 忽略重复或不支持的注册 */ }
-  try {
-    disposers.push(locale.register(CLIENT_LOCALE_NS, 'en', CLIENT_LOCALE_EN))
-  } catch { /* 忽略重复或不支持的注册 */ }
-  return () => {
-    for (const dispose of disposers) {
-      try { dispose() } catch { /* ignore */ }
+  for (const [lang, dict] of [['zh', CLIENT_LOCALE_ZH], ['en', CLIENT_LOCALE_EN]] as const) {
+    try {
+      disposers.push(locale.register(CLIENT_LOCALE_NS, lang, dict))
+    } catch {
+      // HMR 热重载旧实例尚未释放时忽略重复注册冲突
     }
+  }
+  return () => {
+    for (const dispose of disposers) dispose()
   }
 }
 
 function resolveLangFromService(locale: ClientLocaleServiceLike | undefined): 'zh' | 'en' {
-  const active = locale?.getSnapshot?.()?.active ?? locale?.getLocale?.()?.active
+  const active = locale?.getSnapshot().active
   if (!active) return 'zh'
   return active.toLowerCase().startsWith('en') ? 'en' : 'zh'
 }
 
 export function useClientTranslator(locale?: ClientLocaleServiceLike): TranslateFn {
   const subscribe = React.useCallback(
-    (onStoreChange: () => void) => (typeof locale?.subscribe === 'function' ? locale.subscribe(onStoreChange) : () => undefined),
+    (onStoreChange: () => void) => (locale ? locale.subscribe(onStoreChange) : () => undefined),
     [locale],
   )
   const getSnapshot = React.useCallback(() => {
-    const snap = locale?.getSnapshot?.() ?? locale?.getLocale?.()
-    return `${snap?.active ?? 'zh'}:${snap?.revision ?? 0}`
+    if (!locale) return 'zh:0'
+    const snap = locale.getSnapshot()
+    return `${snap.active}:${snap.revision}`
   }, [locale])
 
   React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
@@ -287,15 +286,11 @@ export function useClientTranslator(locale?: ClientLocaleServiceLike): Translate
   return React.useMemo(() => {
     const lang = resolveLangFromService(locale)
     const fallback = createStaticTranslator(lang)
-    const bound = typeof locale?.bind === 'function' ? locale.bind(CLIENT_LOCALE_NS) : undefined
+    const bound = locale?.bind(CLIENT_LOCALE_NS)
     return (key, params) => {
       if (bound) {
-        try {
-          const translated = bound(key, params)
-          if (translated && translated !== key) return formatTemplate(translated, params)
-        } catch {
-          // 回退内置词典
-        }
+        const translated = bound(key, params)
+        if (translated && translated !== key) return formatTemplate(translated, params)
       }
       return fallback(key, params)
     }

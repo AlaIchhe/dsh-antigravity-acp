@@ -481,7 +481,8 @@ describe('launchAcpAgent', () => {
       parent: { HOME: 'D:\\Users\\x', USERPROFILE: 'D:\\Users\\x', SystemRoot: 'C:\\Windows' },
     })
     expect(env.HOME).toBe('D:\\accounts\\acc_1')
-    expect(env.GEMINI_CLI_HOME).toBe(join('D:\\accounts\\acc_1', '.gemini'))
+    expect(env.ANTIGRAVITY_GEMINI_DIR).toBe(join('D:\\accounts\\acc_1', '.gemini'))
+    expect(env.GEMINI_CLI_HOME).toBeUndefined()
     // 平台相关的 USERPROFILE / DBUS 覆盖在 isolated-home 单测里按平台断言。
     expect(env.SystemRoot).toBe('C:\\Windows')
   })

@@ -111,11 +111,15 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       binaryDir: '/opt/agy',
       tmpDir: '/tmp/run1',
       homeDir: '/accounts/acc1',
+      disableAutoUpdate: true,
       proxy: { url: 'http://127.0.0.1:7890' },
       parent: { PATH: '/usr/bin', DSH_SECRET: 'must-not-leak', HTTPS_PROXY: 'http://old:8080' },
       platform: 'linux',
     })
     expect(env.DSH_SECRET).toBeUndefined()
+    expect(env.GEMINI_CLI_HOME).toBeUndefined()
+    expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+    expect(env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP).toBe('true')
     expect(env.HOME).toBe('/accounts/acc1')
     expect(env.TMPDIR).toBe('/tmp/run1')
     expect(env.PATH?.startsWith('/opt/agy:')).toBe(true)
@@ -183,10 +187,15 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       ensureAgentBinary({ cliPath: join(dir, 'missing-agy'), env: { PATH: pathBinDir }, home: dir }),
     ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.BINARY_MISSING })
 
-    // 统一 agy CLI 启动参数自动补 acp 且不重复
-    expect(resolveAgentArgs()).toEqual(['acp'])
-    expect(resolveAgentArgs(['--disable-telemetry'])).toEqual(['acp', '--disable-telemetry'])
-    expect(resolveAgentArgs(['acp', '--disable-telemetry'])).toEqual(['acp', '--disable-telemetry'])
+    // 统一 agy CLI 启动参数自动补 acp、关闭遥测与默认定制，且尊重用户显式覆盖
+    expect(resolveAgentArgs()).toEqual(['acp', '--disable-telemetry', '--include-default-customizations=false'])
+    expect(resolveAgentArgs(['--disable-telemetry'])).toEqual(['acp', '--disable-telemetry', '--include-default-customizations=false'])
+    expect(resolveAgentArgs(['acp', '--disable-telemetry'])).toEqual(['acp', '--disable-telemetry', '--include-default-customizations=false'])
+    expect(resolveAgentArgs(['--include-default-customizations=true'])).toEqual([
+      'acp',
+      '--include-default-customizations=true',
+      '--disable-telemetry',
+    ])
   })
 
   it('parses agy CLI models with per-family tiers and usage cleanly', () => {

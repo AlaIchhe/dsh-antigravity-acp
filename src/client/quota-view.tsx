@@ -177,9 +177,11 @@ export function AgYQuotaPill({
   React.useEffect(() => {
     if (!isAcp) return
     let alive = true
+    let lastAttemptAt = 0
     const cached = api.getCachedCurrentQuota()
     if (cached) setData(cached)
     const load = async (force: boolean) => {
+      lastAttemptAt = Date.now()
       if (alive && force) setRefreshing(true)
       try {
         const value = await api.readCurrentQuota({ force })
@@ -198,6 +200,8 @@ export function AgYQuotaPill({
         if (alive && force) setRefreshing(false)
       }
     }
+    const isPageHidden = (): boolean =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden'
     loadRef.current = load
     void load(false)
     const offQuota = api.subscribeCurrentQuota((next) => { if (alive) setData(next) })
@@ -206,13 +210,26 @@ export function AgYQuotaPill({
       if (alive) setData(api.getCachedCurrentQuota())
       void load(false)
     })
-    const timer = setInterval(() => { void load(false) }, POLL_INTERVAL_MS)
+    const timer = setInterval(() => {
+      if (!isPageHidden()) void load(false)
+    }, POLL_INTERVAL_MS)
+    const onVisibilityChange = () => {
+      if (!isPageHidden() && Date.now() - lastAttemptAt >= POLL_INTERVAL_MS) {
+        void load(false)
+      }
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
     return () => {
       alive = false
       loadRef.current = undefined
       offQuota()
       offAccount()
       clearInterval(timer)
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
     }
   }, [api, isAcp])
 
