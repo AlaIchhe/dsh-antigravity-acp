@@ -131,6 +131,8 @@ export class CatalogStore {
   #imageSupported: boolean | undefined
   #cacheLoaded = false
   #cacheLoading: Promise<void> | undefined
+  #cliRefreshing: Promise<void> | undefined
+  #cliEpoch = 0
   #writes: Promise<void> = Promise.resolve()
   readonly #options: CatalogStoreOptions
 
@@ -149,6 +151,8 @@ export class CatalogStore {
   }
 
   clearCliModels(): void {
+    this.#cliEpoch += 1
+    this.#cliRefreshing = undefined
     if (this.#cliModels.size === 0 && this.#cliFamilyTiers.size === 0) return
     this.#cliModels.clear()
     this.#cliFamilyTiers.clear()
@@ -297,12 +301,44 @@ export class CatalogStore {
     await this.#writes
   }
 
-  /** 刷新 CLI 只读清单（用于补齐 ACP 尚未观测到的模型以及每个家族的实际思考档位）。 */
+  /**
+   * 刷新 CLI 只读清单（用于补齐 ACP 尚未观测到的模型以及每个家族的实际思考档位）。
+   *
+   * 单飞：DSH 构建模型目录时会对每个模型并发调用 `resolveModel`，而首次刷新期间
+   * `#cliModels` 仍为空，若不共享在途 Promise，每个调用方都会各自拉起一个
+   * `agy models` 子进程（数百 MiB 级的原生二进制），在启动瞬间并发几十个。
+   *
+   * 世代守卫：`clearCliModels()`（切账号 / 改 `agyCliPath`）会递增 `#cliEpoch` 并分离
+   * 在途指针，确保旧刷新返回时既不脏写回状态，也不误清掉新刷新的在途句柄。
+   */
   async refreshCliModels(force = false): Promise<void> {
     if (!this.#options.loadCliModels) return
     if (!force && this.#cliModels.size > 0) return
+    let inflight = this.#cliRefreshing
+    if (!inflight) {
+      const epoch = this.#cliEpoch
+      let run!: Promise<void>
+      run = (async () => {
+        let changed = false
+        try {
+          changed = await this.#loadCliModels(force, epoch)
+        } finally {
+          if (this.#cliRefreshing === run) this.#cliRefreshing = undefined
+        }
+        if (changed && epoch === this.#cliEpoch) this.#options.onCatalogChanged?.()
+      })()
+      this.#cliRefreshing = run
+      inflight = run
+    }
+    await inflight
+  }
+
+  async #loadCliModels(force: boolean, epoch: number): Promise<boolean> {
+    const loadCliModels = this.#options.loadCliModels
+    if (!loadCliModels) return false
     try {
-      const rows = await this.#options.loadCliModels(force)
+      const rows = await loadCliModels(force)
+      if (epoch !== this.#cliEpoch) return false
       const next = new Map<string, CatalogModelEntry>()
       const nextTiers = new Map<string, readonly string[]>()
       for (const row of rows) {
@@ -313,11 +349,12 @@ export class CatalogStore {
       if (!sameModelMap(this.#cliModels, next) || tiersChanged) {
         this.#cliModels = next
         this.#cliFamilyTiers = nextTiers
-        this.#options.onCatalogChanged?.()
+        return true
       }
     } catch {
       // CLI 补齐失败不阻断目录读取。
     }
+    return false
   }
 
   /** 给 DSH 模型选择器的列表（已过滤 `hiddenModels`）。 */

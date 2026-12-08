@@ -390,6 +390,138 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-hydrogen')).reasoning?.defaultEffort?.toString()).toBe('xhigh')
   })
 
+  it('CatalogStore coalesces concurrent first-time model resolutions into a single agy models run', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
+    dirs.push(cacheDir)
+
+    const makeGate = () => {
+      let resolve!: () => void
+      const promise = new Promise<void>((res) => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+
+    let runs = 0
+    let entered = makeGate()
+    let gate: ReturnType<typeof makeGate> | undefined = makeGate()
+    const store = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => {
+        runs += 1
+        entered.resolve()
+        if (gate) await gate.promise
+        return [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+          { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', tiers: ['low', 'medium', 'high'] },
+        ]
+      },
+    })
+
+    // DSH 的 buildModelCatalog 会对目录里每个模型并发 resolveModel
+    const pending = Array.from({ length: 32 }, () => store.resolveModel('antigravity-acp', 'gemini-4-neon'))
+    await entered.promise
+    expect(runs).toBe(1)
+    gate.resolve()
+    await Promise.all(pending)
+    expect(runs).toBe(1)
+    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).reasoning?.efforts.length).toBe(3)
+    expect(runs).toBe(1)
+
+    // 并发 force 刷新同样只跑一次；完成后可再次刷新
+    entered = makeGate()
+    gate = makeGate()
+    const forced = Promise.all([store.refreshCliModels(true), store.refreshCliModels(true)])
+    await entered.promise
+    expect(runs).toBe(2)
+    gate.resolve()
+    await forced
+    expect(runs).toBe(2)
+
+    entered = makeGate()
+    gate = undefined
+    await store.refreshCliModels(true)
+    expect(runs).toBe(3)
+  })
+
+  it('CatalogStore clears in-flight refresh on failure and discards stale results across clearCliModels()', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-race-'))
+    dirs.push(cacheDir)
+
+    type CliRow = { id: string; name: string; tiers: string[] }
+    const makeGate = () => {
+      let resolve!: () => void
+      const promise = new Promise<void>((res) => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+    const makeDeferred = <T>() => {
+      let resolve!: (value: T) => void
+      let reject!: (reason?: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    let runs = 0
+    let changedCount = 0
+    const gates = [makeDeferred<CliRow[]>(), makeDeferred<CliRow[]>(), makeDeferred<CliRow[]>()]
+    const entered = [makeGate(), makeGate(), makeGate()]
+
+    const store = new CatalogStore({
+      cacheDir,
+      onCatalogChanged: () => { changedCount += 1 },
+      loadCliModels: async () => {
+        const idx = runs
+        runs += 1
+        entered[idx]!.resolve()
+        return await gates[idx]!.promise
+      },
+    })
+
+    // 1. 首次并发刷新失败后应清空在途状态，不阻断后续重试
+    const failedBatch = Promise.all([
+      store.resolveModel('antigravity-acp', 'model-a'),
+      store.resolveModel('antigravity-acp', 'model-a'),
+    ])
+    await entered[0]!.promise
+    expect(runs).toBe(1)
+    gates[0]!.reject(new Error('agy cli unavailable'))
+    await failedBatch
+    expect(runs).toBe(1)
+    expect(changedCount).toBe(0)
+
+    // 2. 在途刷新期间切账号/改路径触发 clearCliModels()：应立即允许新一轮加载，
+    //    旧结果晚到时必须丢弃，且不得清掉新刷新的在途句柄
+    const staleRun = store.resolveModel('antigravity-acp', 'model-a')
+    await entered[1]!.promise
+    expect(runs).toBe(2)
+
+    store.clearCliModels()
+
+    const freshRun1 = store.resolveModel('antigravity-acp', 'model-b')
+    await entered[2]!.promise
+    expect(runs).toBe(3)
+
+    // 旧刷新先返回：应被世代守卫丢弃，不写状态、不触发 onCatalogChanged
+    gates[1]!.resolve([{ id: 'model-a', name: 'Stale A', tiers: ['low', 'medium', 'high', 'xhigh'] }])
+    await staleRun
+    expect(changedCount).toBe(0)
+
+    // 旧刷新退出后，新刷新仍处于单飞状态，后续并发调用应复用第 3 次而非拉起第 4 次
+    const freshRun2 = store.resolveModel('antigravity-acp', 'model-b')
+    gates[2]!.resolve([{ id: 'model-b', name: 'Fresh B', tiers: ['low', 'high'] }])
+    const [resolved1, resolved2] = await Promise.all([freshRun1, freshRun2])
+    expect(runs).toBe(3)
+    expect(changedCount).toBe(1)
+    expect(resolved1.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
+    expect(resolved2.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
+    expect((await store.listAllModels('antigravity-acp')).map((m) => m.id)).toEqual(['model-b'])
+  })
+
   it('CatalogStore returns conservative fallback contextWindow before observation without polluting cache, and prefers observed values', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-ctx-'))
     dirs.push(cacheDir)
