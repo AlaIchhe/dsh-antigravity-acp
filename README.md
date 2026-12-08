@@ -5,9 +5,6 @@
 在 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 里接入 Google 官方 **Antigravity ACP agent**（v1.0）：
 用 DSH 的界面选模型、调思考强度、管理多账号与额度，工具调用仍经私有 loopback MCP 桥回到 DSH 审批和执行。
 
-> 基于 [KouzakiUmi/dsh-antigravity-acp](https://github.com/KouzakiUmi/dsh-antigravity-acp)（MIT）的独立分支，
-> 2026-11-17 起由 `AlaIchhe` 维护；
-> 原作者如认为本分支不妥，提 [issue](https://github.com/AlaIchhe/dsh-antigravity-acp/issues) 即可，我会归档该仓库。
 
 ## 核心能力（v1.0）
 
