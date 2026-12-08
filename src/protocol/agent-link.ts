@@ -568,24 +568,7 @@ export class AgentLink {
   /** 创建会话并保存会话 id。 */
   async newSession(request: NewSessionRequest, options?: AgentLinkRequestOptions): Promise<NewSessionResponse> {
     this.#requireInitialized('session/new')
-    /*
-     * 只按**明确否定**拒绝。ACP v1 没有要求 agent 必须声明 `mcpCapabilities`，
-     * 而官方 `agy acp`（Antigravity CLI 1.5.x）正是这种情况：它的 initialize 不
-     * 带这个字段，却会在 session/new 里正常接受 http mcpServers——实测它拿到注册
-     * 后立刻对桥做 server/discover → initialize → tools/list。
-     * 把「未声明」当「不支持」会让官方 CLI 这条路径完全不可用（官方文档推荐用
-     * `agy acp` 接入编辑器，独立 ACP server 的节奏与版本都落后于 CLI）。
-     * 端口在这里仍保留：服务端一旦**声明** http:false，就不再发 session/new。
-     */
-    const mcpCapabilities = this.#initializeResponse?.agentCapabilities?.mcpCapabilities
-    for (const server of request.mcpServers) {
-      if ('type' in server && server.type === 'http' && mcpCapabilities?.http === false) {
-        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 HTTP MCP，无法安全接入 DSH 工具')
-      }
-      if ('type' in server && server.type === 'sse' && mcpCapabilities?.sse === false) {
-        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 SSE MCP')
-      }
-    }
+    this.#assertMcpCapabilities(request.mcpServers)
     const response = await this.request<NewSessionResponse>('session/new', request, options)
     this.#boundSessionId = response.sessionId
     return response
@@ -625,6 +608,7 @@ export class AgentLink {
     if (!this.supportsResumeSession()) {
       throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端未声明 session/resume，无法轻量恢复会话')
     }
+    this.#assertMcpCapabilities(request.mcpServers)
     const response = await this.request<ResumeSessionResponse>('session/resume', request, options)
     this.#boundSessionId = request.sessionId
     return response
@@ -647,15 +631,7 @@ export class AgentLink {
     if (!this.supportsForkSession()) {
       throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端未声明 session/fork，无法免重放分叉会话')
     }
-    const mcpCapabilities = this.#initializeResponse?.agentCapabilities?.mcpCapabilities
-    for (const server of request.mcpServers ?? []) {
-      if ('type' in server && server.type === 'http' && mcpCapabilities?.http === false) {
-        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 HTTP MCP，无法安全接入 DSH 工具')
-      }
-      if ('type' in server && server.type === 'sse' && mcpCapabilities?.sse === false) {
-        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 SSE MCP')
-      }
-    }
+    this.#assertMcpCapabilities(request.mcpServers)
     const response = await this.request<ForkSessionResponse>('session/fork', request, options)
     this.#boundSessionId = response.sessionId
     return response
@@ -698,6 +674,25 @@ export class AgentLink {
   #requireInitialized(operation: string): void {
     if (!this.#initialized) {
       throw new AgentLinkError(AGY_LINK_ERROR.NOT_INITIALIZED, `调用 ${operation} 前必须先完成 initialize`)
+    }
+  }
+
+  /**
+   * 校验客户端拟挂载的 HTTP / SSE MCP Server 是否被对端明确拒绝。
+   *
+   * 只按**明确否定**（`false`）拒绝：`agy 1.5.26+` 在默认单进程模式的 `initialize` 中已正式声明
+   * `mcpCapabilities.http: true`，但 `agy 1.5.21–1.5.25` 省略该字段仍支持 HTTP MCP；
+   * 把「未声明」当「不支持」会破坏旧版兼容性，仅在服务端明确返回 `http: false` / `sse: false` 时拦截。
+   */
+  #assertMcpCapabilities(mcpServers: NewSessionRequest['mcpServers'] | undefined): void {
+    const mcpCapabilities = this.#initializeResponse?.agentCapabilities?.mcpCapabilities
+    for (const server of mcpServers ?? []) {
+      if ('type' in server && server.type === 'http' && mcpCapabilities?.http === false) {
+        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 HTTP MCP，无法安全接入 DSH 工具')
+      }
+      if ('type' in server && server.type === 'sse' && mcpCapabilities?.sse === false) {
+        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 SSE MCP')
+      }
     }
   }
 

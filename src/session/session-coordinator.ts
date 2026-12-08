@@ -646,9 +646,16 @@ export class SessionCoordinator {
 
   persist(live: LiveSession): void {
     if (!this.#store) return
+    const entry = this.snapshotEntry(live)
+    if (!entry) return
+    this.#store.set(live.key, entry)
+  }
+
+  /** 将内存活会话快照为可持久化 / 可跨进程 `session/resume` 接续的映射条目。 */
+  snapshotEntry(live: LiveSession): SessionMapEntry | undefined {
     const hash = live.outputHash ?? (live.cancelled === true ? outputHash([]) : undefined)
-    if (hash === undefined) return
-    this.#store.set(live.key, {
+    if (hash === undefined) return undefined
+    return {
       sessionId: live.sessionId,
       cwd: live.cwd,
       sentCount: live.sentCount,
@@ -668,7 +675,7 @@ export class SessionCoordinator {
         ? { lastContextTokens: live.lastContextTokens }
         : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
-    })
+    }
   }
 
   /** 丢弃内存句柄；`deletePersisted=true` 时同步删磁盘映射。 */

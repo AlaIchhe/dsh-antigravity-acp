@@ -65,6 +65,7 @@ export interface CatalogStoreOptions {
   canReadImages?: () => boolean
   loadCliModels?: (force?: boolean) => Promise<readonly CliModelEntry[]>
   onCatalogChanged?: () => void
+  log?: { info?(message: string): void; warn(message: string, error?: unknown): void }
 }
 
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -133,6 +134,8 @@ export class CatalogStore {
   #cacheLoading: Promise<void> | undefined
   #cliRefreshing: Promise<void> | undefined
   #cliEpoch = 0
+  /** 检测到 ACP 模型目录收缩或磁盘缓存疑似残缺时置位，促使 `listAllModels` 触发 CLI 补齐。 */
+  #catalogShrinkDetected = false
   #writes: Promise<void> = Promise.resolve()
   readonly #options: CatalogStoreOptions
 
@@ -179,7 +182,7 @@ export class CatalogStore {
    */
   observeConfigOptions(
     configOptions: readonly SessionConfigOption[] | null | undefined,
-    options?: { readonly authoritative?: boolean; readonly modelId?: string },
+    options?: { readonly authoritative?: boolean; readonly modelId?: string; readonly allowShrink?: boolean },
   ): boolean {
     if (!configOptions?.length) return false
     const authoritative = options?.authoritative !== false
@@ -197,9 +200,29 @@ export class CatalogStore {
           ...(prevWindow === undefined ? {} : { contextWindow: prevWindow }),
         })
       }
-      if (!sameModelMap(this.#acpModels, next)) {
-        this.#acpModels = next
-        changed = true
+      const missingIds: string[] = []
+      for (const id of this.#acpModels.keys()) {
+        if (!next.has(id)) missingIds.push(id)
+      }
+      if (missingIds.length > 0 && options?.allowShrink !== true) {
+        // 防止上游常驻 ACP 进程瞬时拉取残缺目录后覆盖整表并持久化到 `catalog.json`（Issue #15）：
+        // 被动 ACP 观测发生收缩时保留既有条目，仅合并新增或更新已有条目元数据。
+        this.#catalogShrinkDetected = true
+        this.#options.log?.warn(
+          `antigravity-acp: 观测到 ACP 模型目录收缩（${this.#acpModels.size} → ${next.size}，缺失 ${missingIds.join(', ')}），`
+          + '已保留既有目录缓存并拒绝降级覆盖',
+        )
+        const merged = new Map(this.#acpModels)
+        for (const [id, entry] of next) merged.set(id, entry)
+        if (!sameModelMap(this.#acpModels, merged)) {
+          this.#acpModels = merged
+          changed = true
+        }
+      } else {
+        if (!sameModelMap(this.#acpModels, next)) {
+          this.#acpModels = next
+          changed = true
+        }
       }
     }
 
@@ -250,7 +273,10 @@ export class CatalogStore {
    *（含带 `-low/-medium/-high/-xhigh` 后缀的完整模型组合），直接折叠得到各家族精确的
    * `thought_level` 档位清单，无需额外部署或调用 `agy models` CLI 子进程。
    */
-  observeAvailableModels(source: SessionModelsContainer | unknown): boolean {
+  observeAvailableModels(
+    source: SessionModelsContainer | unknown,
+    options?: { readonly allowShrink?: boolean },
+  ): boolean {
     if (!source || typeof source !== 'object') return false
     const container = source as SessionModelsContainer
     const rawList = Array.isArray(container.availableModels)
@@ -286,8 +312,11 @@ export class CatalogStore {
       }
     }
 
-    const tiersChanged = !sameTiersMap(this.#acpFamilyTiers, nextTiers)
-    if (tiersChanged) this.#acpFamilyTiers = nextTiers
+    const effectiveTiers = options?.allowShrink === true
+      ? nextTiers
+      : new Map<string, readonly string[]>([...this.#acpFamilyTiers, ...nextTiers])
+    const tiersChanged = !sameTiersMap(this.#acpFamilyTiers, effectiveTiers)
+    if (tiersChanged) this.#acpFamilyTiers = effectiveTiers
     if (modelsChanged || tiersChanged) {
       this.#enqueueSave()
       this.#options.onCatalogChanged?.()
@@ -349,12 +378,45 @@ export class CatalogStore {
       if (!sameModelMap(this.#cliModels, next) || tiersChanged) {
         this.#cliModels = next
         this.#cliFamilyTiers = nextTiers
+        if (next.size > 0) this.#catalogShrinkDetected = false
+        if (force && next.size > 0) {
+          await this.#pruneRetiredAcpEntriesAgainstCli(next)
+        }
         return true
+      }
+      if (next.size > 0) {
+        this.#catalogShrinkDetected = false
+        if (force) {
+          return await this.#pruneRetiredAcpEntriesAgainstCli(next)
+        }
       }
     } catch {
       // CLI 补齐失败不阻断目录读取。
     }
     return false
+  }
+
+  /**
+   * 用户显式强制刷新（`agy models` 返回非空权威清单）时，收敛真正已下线的历史 ACP 缓存条目，
+   * 避免防收缩保护把官方已退役的模型永久钉死在 `catalog.json` 中。
+   */
+  async #pruneRetiredAcpEntriesAgainstCli(cliModels: ReadonlyMap<string, CatalogModelEntry>): Promise<boolean> {
+    await this.#ensureCacheLoaded()
+    let pruned = false
+    for (const id of [...this.#acpModels.keys()]) {
+      if (!cliModels.has(id)) {
+        this.#acpModels.delete(id)
+        pruned = true
+      }
+    }
+    for (const id of [...this.#acpFamilyTiers.keys()]) {
+      if (!cliModels.has(id)) {
+        this.#acpFamilyTiers.delete(id)
+        pruned = true
+      }
+    }
+    if (pruned) this.#enqueueSave()
+    return pruned
   }
 
   /** 给 DSH 模型选择器的列表（已过滤 `hiddenModels`）。 */
@@ -367,7 +429,7 @@ export class CatalogStore {
   /** 给设置页展示的完整模型列表（不含隐藏过滤，以便重新启用）。 */
   async listAllModels(provider = PROVIDER_ID): Promise<LlmModelInfo[]> {
     await this.#ensureCacheLoaded()
-    if (this.#acpModels.size === 0 && this.#cliModels.size === 0) {
+    if ((this.#acpModels.size === 0 || this.#catalogShrinkDetected) && this.#cliModels.size === 0) {
       await this.refreshCliModels(false)
     }
     const merged = new Map<string, CatalogModelEntry>()
@@ -541,6 +603,24 @@ export class CatalogStore {
             if (!modelId || this.#acpFamilyTiers.has(modelId) || !Array.isArray(tiers)) continue
             const cleaned = tiers.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
             this.#acpFamilyTiers.set(modelId, cleaned)
+          }
+        }
+        // 若旧版磁盘缓存曾被残缺目录污染（`models` 收缩但 `modelThoughtLevels` / `acpFamilyTiers` 仍残留缺失模型），
+        // 标记收缩态，促使 `listAllModels` 自动拉一次 `agy models` 补齐，无需人工删 `catalog.json`。
+        if (this.#acpModels.size > 0) {
+          for (const modelId of this.#modelThoughtLevels.keys()) {
+            if (!this.#acpModels.has(modelId)) {
+              this.#catalogShrinkDetected = true
+              break
+            }
+          }
+          if (!this.#catalogShrinkDetected) {
+            for (const modelId of this.#acpFamilyTiers.keys()) {
+              if (!this.#acpModels.has(modelId)) {
+                this.#catalogShrinkDetected = true
+                break
+              }
+            }
           }
         }
       } catch {

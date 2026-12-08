@@ -134,6 +134,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       return fetchAgyModels(cliRun, cliPath, account.dir)
     },
     onCatalogChanged: notifyCatalogChanged,
+    log,
   })
   catalogRef = catalog
 
@@ -162,6 +163,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     catalog,
     getLink: (handlers, signal) => runtime.getLink(handlers, signal),
     recycleLink: (link) => runtime.recycle(link),
+    retireLink: (link) => runtime.retireLink(link),
     resolveAccount: () => accounts.active(),
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)

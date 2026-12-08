@@ -182,6 +182,19 @@ export class AcpRuntimeManager {
     }
   }
 
+  /**
+   * 优雅退位指定链路（如检测到常驻 ACP 进程模型目录残缺时）：
+   * - 仅当 `link` 仍是当前活跃链路时将其移入 `#retired`，不中断同一进程上其它在途并发对话；
+   * - 对同一污染链路的并发调用天然幂等，后续 `getLink()` 共享单飞冷启新进程；
+   * - 空闲时立即经 `drainRetired()` 回收，繁忙时待其它回合结束由 `onLinkIdle` 回收。
+   */
+  async retireLink(link: AgentLink): Promise<boolean> {
+    if (this.#current?.link !== link) return false
+    this.#retireCurrent()
+    await this.drainRetired()
+    return true
+  }
+
   /** 排空已退位且不再繁忙的旧账号链路（在回合结束或切账号时触发）。 */
   async drainRetired(): Promise<void> {
     const targets: ManagedRuntime[] = []

@@ -221,13 +221,57 @@ describe('AgentLink v1 能力协商', () => {
     const methods: string[] = []
     pumpAgent(pair, async (message, reply) => {
       methods.push(message.method!)
-      await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: false } } } })
+      await reply({
+        jsonrpc: '2.0',
+        id: message.id!,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            mcpCapabilities: { http: false, sse: false },
+            sessionCapabilities: { resume: {}, fork: {} },
+          },
+        },
+      })
     })
     const link = new AgentLink({ stream: pair.stream })
     link.start()
     await link.initialize()
     await expect(link.newSession({ cwd: '/tmp', mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+    await expect(link.resumeSession({ sessionId: 's1', cwd: '/tmp', mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+    await expect(link.forkSession({ sessionId: 's1', cwd: '/tmp', mcpServers: [{ type: 'sse', name: 'tools', url: 'http://127.0.0.1:1/sse', headers: [] }] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
     expect(methods).toEqual(['initialize'])
+    await link.close()
+  })
+
+  it('服务端显式声明 mcpCapabilities.http=true（agy 1.5.26+）时放行 new/resume/fork HTTP MCP', async () => {
+    const pair = fakePair()
+    const methods: string[] = []
+    pumpAgent(pair, async (message, reply) => {
+      methods.push(message.method!)
+      if (message.method === 'initialize') {
+        await reply({
+          jsonrpc: '2.0',
+          id: message.id!,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: {
+              mcpCapabilities: { http: true },
+              sessionCapabilities: { resume: {}, fork: {} },
+            },
+          },
+        })
+        return
+      }
+      await reply({ jsonrpc: '2.0', id: message.id!, result: { sessionId: `${message.method}-ok` } })
+    })
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    await link.initialize()
+    const httpServer = [{ type: 'http' as const, name: 'dsh-tools', url: 'http://127.0.0.1:1/mcp', headers: [] }]
+    await expect(link.newSession({ cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({ sessionId: 'session/new-ok' })
+    await expect(link.resumeSession({ sessionId: 's1', cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({ sessionId: 'session/resume-ok' })
+    await expect(link.forkSession({ sessionId: 's1', cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({ sessionId: 'session/fork-ok' })
+    expect(methods).toEqual(['initialize', 'session/new', 'session/resume', 'session/fork'])
     await link.close()
   })
 })
