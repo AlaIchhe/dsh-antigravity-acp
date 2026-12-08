@@ -143,6 +143,7 @@ export class AcpRuntimeManager {
         } else {
           // 启动期间账号或代理又切换了：先登记为 retired，让本次调用方用完后自然排空回收。
           this.#retired.set(managed.link, managed)
+          if (inflight.waiters === 0) void this.drainRetired()
         }
         return managed
       },

@@ -178,16 +178,18 @@ export function AgYQuotaPill({
     if (!isAcp) return
     let alive = true
     let lastAttemptAt = 0
+    let loadSeq = 0
     const cached = api.getCachedCurrentQuota()
     if (cached) setData(cached)
     const load = async (force: boolean) => {
+      const seq = ++loadSeq
       lastAttemptAt = Date.now()
       if (alive && force) setRefreshing(true)
       try {
         const value = await api.readCurrentQuota({ force })
-        if (alive) setData((prev) => mergeQuotaUpdate(prev, value))
+        if (alive && seq === loadSeq) setData((prev) => mergeQuotaUpdate(prev, value))
       } catch (error) {
-        if (alive) {
+        if (alive && seq === loadSeq) {
           const failure: QuotaSnapshot = {
             status: 'error',
             updatedAt: new Date().toISOString(),
@@ -197,7 +199,7 @@ export function AgYQuotaPill({
           setData((prev) => mergeQuotaUpdate(prev, failure))
         }
       } finally {
-        if (alive && force) setRefreshing(false)
+        if (alive && force && seq === loadSeq) setRefreshing(false)
       }
     }
     const isPageHidden = (): boolean =>
@@ -206,6 +208,8 @@ export function AgYQuotaPill({
     void load(false)
     const offQuota = api.subscribeCurrentQuota((next) => { if (alive) setData(next) })
     const offAccount = api.subscribeAccountChanged(() => {
+      loadSeq += 1
+      if (alive) setRefreshing(false)
       // 无论新账号有无缓存都要先同步（无缓存时置 null），防止切到未登录账号时药丸继续串显旧账号额度。
       if (alive) setData(api.getCachedCurrentQuota())
       void load(false)

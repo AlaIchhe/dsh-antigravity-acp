@@ -71,6 +71,7 @@ export function AdvancedTab({
   const [storage, setStorage] = React.useState<StorageStatsResult | null>(null)
   const [storageBusy, setStorageBusy] = React.useState<'idle' | 'loading' | StorageMaintenanceAction>('idle')
   const storageLoadedRef = React.useRef(false)
+  const storageReqRef = React.useRef(0)
   const aliveRef = React.useRef(true)
 
   React.useEffect(() => {
@@ -80,12 +81,13 @@ export function AdvancedTab({
 
   const loadStorage = React.useCallback(async () => {
     if (!api) return
+    const reqId = ++storageReqRef.current
     setStorageBusy('loading')
     try {
       const next = await api.getStorageStats()
-      if (aliveRef.current) setStorage(next)
+      if (aliveRef.current && reqId === storageReqRef.current) setStorage(next)
     } catch (error) {
-      if (aliveRef.current) {
+      if (aliveRef.current && reqId === storageReqRef.current) {
         setStorage({
           status: 'error',
           count: 0,
@@ -94,18 +96,19 @@ export function AdvancedTab({
         })
       }
     } finally {
-      if (aliveRef.current) setStorageBusy('idle')
+      if (aliveRef.current && reqId === storageReqRef.current) setStorageBusy('idle')
     }
   }, [api])
 
   const runMaintenance = React.useCallback(async (action: StorageMaintenanceAction) => {
     if (!api) return
+    const reqId = ++storageReqRef.current
     setStorageBusy(action)
     try {
       const next = await api.maintainStorage(action)
-      if (aliveRef.current) setStorage(next)
+      if (aliveRef.current && reqId === storageReqRef.current) setStorage(next)
     } catch (error) {
-      if (aliveRef.current) {
+      if (aliveRef.current && reqId === storageReqRef.current) {
         setStorage({
           status: 'error',
           count: 0,
@@ -114,7 +117,7 @@ export function AdvancedTab({
         })
       }
     } finally {
-      if (aliveRef.current) setStorageBusy('idle')
+      if (aliveRef.current && reqId === storageReqRef.current) setStorageBusy('idle')
     }
   }, [api])
 

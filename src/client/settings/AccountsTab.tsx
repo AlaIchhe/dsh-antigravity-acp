@@ -100,6 +100,8 @@ export function AccountsTab({
   const [installingCli, setInstallingCli] = React.useState(false)
   const aliveRef = React.useRef(true)
   const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const accountsReqRef = React.useRef(0)
+  const pollInflightRef = React.useRef(false)
 
   React.useEffect(() => {
     aliveRef.current = true
@@ -110,14 +112,17 @@ export function AccountsTab({
   }, [])
 
   const refresh = React.useCallback(async () => {
+    const reqId = ++accountsReqRef.current
     try {
       const result = await api.listAccounts()
-      if (aliveRef.current) {
+      if (aliveRef.current && reqId === accountsReqRef.current) {
         setState(result)
         setNotice((prev) => (prev?.kind === 'error' ? null : prev))
       }
     } catch (error) {
-      if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      if (aliveRef.current && reqId === accountsReqRef.current) {
+        setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      }
     }
   }, [api])
 
@@ -131,8 +136,11 @@ export function AccountsTab({
   React.useEffect(() => {
     if (authPhase !== 'preparing' && authPhase !== 'waiting' && authPhase !== 'exchanging') return
     const timer = setInterval(() => {
+      if (pollInflightRef.current) return
+      pollInflightRef.current = true
+      const reqId = ++accountsReqRef.current
       void api.listAccounts().then((next) => {
-        if (!aliveRef.current) return
+        if (!aliveRef.current || reqId !== accountsReqRef.current) return
         setState(next)
         if (next.auth.phase === 'done') {
           setNotice({ kind: 'ok', text: next.auth.message ?? t('accounts.loginSuccess') })
@@ -141,7 +149,9 @@ export function AccountsTab({
         } else if (next.auth.phase === 'failed') {
           setNotice({ kind: 'error', text: next.auth.message ?? t('accounts.loginFailed') })
         }
-      }).catch(() => undefined)
+      }).catch(() => undefined).finally(() => {
+        pollInflightRef.current = false
+      })
     }, 1_500)
     return () => clearInterval(timer)
   }, [api, authPhase, t])
@@ -154,6 +164,7 @@ export function AccountsTab({
     try {
       const next = await fn()
       if (!aliveRef.current) return
+      accountsReqRef.current += 1
       setState(next)
       if (next.auth.phase === 'done') setCallbackUrl('')
       if (next.message) setNotice({ kind: 'ok', text: next.message })

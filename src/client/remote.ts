@@ -142,8 +142,21 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   let currentQuotaCache: QuotaSnapshot | null = null
   const accountQuotaCache = new Map<string, QuotaSnapshot>()
   let activeAccountIdCache: string | null = null
+  let globalQuotaEpoch = 0
+  let currentQuotaEpoch = 0
+  const accountQuotaEpochs = new Map<string, number>()
   const inflightCurrent = new Map<string, Promise<QuotaSnapshot>>()
   const inflightAccount = new Map<string, Promise<QuotaSnapshot>>()
+  let inflightListAccounts: Promise<AccountsResult> | undefined
+
+  const accountEpochFor = (accountId: string): number => accountQuotaEpochs.get(accountId) ?? 0
+
+  const clearInflightForAccount = (accountId: string): void => {
+    const prefix = `${accountId}:`
+    for (const key of inflightAccount.keys()) {
+      if (key.startsWith(prefix)) inflightAccount.delete(key)
+    }
+  }
 
   const emitCurrentQuota = (snapshot: QuotaSnapshot) => {
     currentQuotaCache = snapshot
@@ -162,6 +175,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     const prevActive = activeAccountIdCache
     activeAccountIdCache = result.activeAccountId
     if (prevActive !== null && result.activeAccountId !== prevActive) {
+      currentQuotaEpoch += 1
       inflightCurrent.clear()
       const cachedForNext = accountQuotaCache.get(result.activeAccountId)
       if (cachedForNext && cachedForNext.status === 'ok') {
@@ -191,11 +205,17 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const existing = inflightCurrent.get(inflightKey)
       if (existing) return existing
       const activeAtStart = activeAccountIdCache
+      const startGlobalEpoch = globalQuotaEpoch
+      const startCurrentEpoch = currentQuotaEpoch
+      const startAccountEpoch = activeAtStart ? accountEpochFor(activeAtStart) : 0
       const task = (async () => {
         const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.(req))
-        if (snapshot.status === 'ok' && (activeAtStart === null || activeAtStart === activeAccountIdCache)) {
+        const stillCurrent = startGlobalEpoch === globalQuotaEpoch
+          && startCurrentEpoch === currentQuotaEpoch
+          && (activeAtStart === null || activeAtStart === activeAccountIdCache)
+        if (snapshot.status === 'ok' && stillCurrent) {
           emitCurrentQuota(snapshot)
-          if (activeAtStart) {
+          if (activeAtStart && accountEpochFor(activeAtStart) === startAccountEpoch) {
             emitAccountQuota(activeAtStart, snapshot)
           }
         }
@@ -210,9 +230,13 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const inflightKey = `${accountId}:${force ? '1' : '0'}`
       const existing = inflightAccount.get(inflightKey)
       if (existing) return existing
+      const startGlobalEpoch = globalQuotaEpoch
+      const startAccountEpoch = accountEpochFor(accountId)
       const task = (async () => {
         const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.({ accountId, force }))
-        if (snapshot.status === 'ok') {
+        const stillValid = startGlobalEpoch === globalQuotaEpoch
+          && accountEpochFor(accountId) === startAccountEpoch
+        if (snapshot.status === 'ok' && stillValid) {
           emitAccountQuota(accountId, snapshot)
           if (activeAccountIdCache === accountId) {
             emitCurrentQuota(snapshot)
@@ -251,7 +275,10 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       }
     },
     notifyAccountChanged(options) {
+      inflightListAccounts = undefined
       if (options?.invalidate) {
+        globalQuotaEpoch += 1
+        currentQuotaEpoch += 1
         currentQuotaCache = null
         accountQuotaCache.clear()
         inflightCurrent.clear()
@@ -264,16 +291,48 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       return () => { accountListeners.delete(listener) }
     },
     listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
-    listAccounts: () => call<AccountsResult>((face) => face.listAccounts?.()).then(observeAccounts),
-    startAccountLogin: (req) => call<AccountsResult>((face) => face.startAccountLogin?.(req)).then(observeAccounts),
-    importAccountRefreshToken: (req) => call<AccountsResult>((face) => face.importAccountRefreshToken?.(req)).then(observeAccounts),
-    submitAccountCallback: (callbackUrl) => call<AccountsResult>((face) => face.submitAccountCallback?.({ callbackUrl })).then(observeAccounts),
-    cancelAccountLogin: () => call<AccountsResult>((face) => face.cancelAccountLogin?.()).then(observeAccounts),
-    activateAccount: (id) => call<AccountsResult>((face) => face.activateAccount?.({ id })).then(observeAccounts),
-    removeAccount: (id) => call<AccountsResult>((face) => face.removeAccount?.({ id })).then((res) => {
+    listAccounts() {
+      if (inflightListAccounts) return inflightListAccounts
+      const task = call<AccountsResult>((face) => face.listAccounts?.())
+        .then(observeAccounts)
+        .finally(() => {
+          if (inflightListAccounts === task) inflightListAccounts = undefined
+        })
+      inflightListAccounts = task
+      return task
+    },
+    startAccountLogin: (req) => {
+      inflightListAccounts = undefined
+      return call<AccountsResult>((face) => face.startAccountLogin?.(req)).then(observeAccounts)
+    },
+    importAccountRefreshToken: (req) => {
+      inflightListAccounts = undefined
+      return call<AccountsResult>((face) => face.importAccountRefreshToken?.(req)).then(observeAccounts)
+    },
+    submitAccountCallback: (callbackUrl) => {
+      inflightListAccounts = undefined
+      return call<AccountsResult>((face) => face.submitAccountCallback?.({ callbackUrl })).then(observeAccounts)
+    },
+    cancelAccountLogin: () => {
+      inflightListAccounts = undefined
+      return call<AccountsResult>((face) => face.cancelAccountLogin?.()).then(observeAccounts)
+    },
+    activateAccount: (id) => {
+      inflightListAccounts = undefined
+      return call<AccountsResult>((face) => face.activateAccount?.({ id })).then(observeAccounts)
+    },
+    removeAccount: (id) => {
+      inflightListAccounts = undefined
+      accountQuotaEpochs.set(id, accountEpochFor(id) + 1)
       accountQuotaCache.delete(id)
-      return observeAccounts(res)
-    }),
+      clearInflightForAccount(id)
+      return call<AccountsResult>((face) => face.removeAccount?.({ id })).then((res) => {
+        accountQuotaEpochs.set(id, accountEpochFor(id) + 1)
+        accountQuotaCache.delete(id)
+        clearInflightForAccount(id)
+        return observeAccounts(res)
+      })
+    },
     installCli: () => call<InstallCliResult>((face) => face.installCli?.(), 180_000),
     getStorageStats: () => call<StorageStatsResult>((face) => face.getStorageStats?.()),
     maintainStorage: (action) => call<StorageStatsResult>((face) => face.maintainStorage?.({ action }), 130_000),

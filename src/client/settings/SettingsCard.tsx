@@ -67,6 +67,7 @@ export function AntigravitySettingsCard({
   const baselineRef = React.useRef<string[]>([])
   const desiredHiddenRef = React.useRef<string[]>([])
   const hiddenFlushingRef = React.useRef(false)
+  const modelsReqRef = React.useRef(0)
   const advBaselineRef = React.useRef<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
   const matchedNsRef = React.useRef<string | null>(null)
   const revisionRef = React.useRef<number | null>(null)
@@ -118,10 +119,11 @@ export function AntigravitySettingsCard({
   }, [remote, t])
 
   const loadModels = React.useCallback(async (force = false) => {
+    const reqId = ++modelsReqRef.current
     setRefreshingModels(true)
     try {
       const result = await api.listModels(force)
-      if (!alive.current) return
+      if (!alive.current || reqId !== modelsReqRef.current) return
       setModels(result.models)
       if (result.status === 'error' && result.message) {
         setModelsError(result.message)
@@ -129,9 +131,11 @@ export function AntigravitySettingsCard({
         setModelsError(null)
       }
     } catch (error) {
-      if (alive.current) setModelsError(error instanceof Error ? error.message : String(error))
+      if (alive.current && reqId === modelsReqRef.current) {
+        setModelsError(error instanceof Error ? error.message : String(error))
+      }
     } finally {
-      if (alive.current) setRefreshingModels(false)
+      if (alive.current && reqId === modelsReqRef.current) setRefreshingModels(false)
     }
   }, [api])
 

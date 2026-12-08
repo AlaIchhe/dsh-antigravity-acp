@@ -4,6 +4,25 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.11 · 2026-12-08（全面单飞与并发竞态加固：消除 `agy` 进程风暴、链路引用泄漏与客户端失效脏写回）
+
+- **修复：`CatalogStore.refreshCliModels()` 单飞与 `clearCliModels()` 世代守卫（#14）**（[src/session/catalog-store.ts](../src/session/catalog-store.ts)）：
+  - 共享在途 `#cliRefreshing` Promise，避免 DSH `buildModelCatalog` 对目录中每个模型并发 `resolveModel` 时瞬间拉起数十个 318 MB `agy models` 子进程（瞬时峰值内存 10 GiB+）；
+  - 新增 `#cliEpoch` 世代号与引用比对清理，切账号或修改 `agyCliPath` 触发 `clearCliModels()` 时立即分离并丢弃旧刷新结果，避免脏写回或误清掉新刷新的单飞句柄。
+- **修复：`AccountsManager.startLogin()` 同步占位锁与中途取消/卸载保护**（[src/accounts/manager.ts](../src/accounts/manager.ts)）：
+  - 在 `await driver.startInteractiveLogin(...)` 前同步登记 `startingLogin`，阻止并发 `startLogin` / `importRefreshToken` 双开 `agy acp --login` 并孤立子进程；
+  - `cancelLogin()` / `remove()` / `dispose()` 均联动中止 `startingLogin`，启动或 `openBrowser` 返回后复核取消/卸载状态，防止孤儿进程泄漏或把 `cancelled` 写回 `waiting`。
+- **修复：`AntigravityAcpAdapter.discoverModels()` 中止泄漏 `#streamsByLink` 与并发单飞**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)）：
+  - 将 `throwIfAborted` 移入 `try / finally`，消除在 `getLink()` 返回瞬间中止导致 `#streamsByLink` 永久残留、旧 ACP 进程无法被 `drainRetired()` 回收的泄漏；
+  - 按 `(accountId, revision)` 为 `discoverModels()` 增加单飞与等待者引用计数；`prepareCall()` 冷探针与 `AcpRuntimeManager.#launch` 在退位链路空闲时及时触发 `drainRetired()`。
+- **优化：一次性辅助会话清理防抖合批、CLI 安装与存储维护单飞/互斥**（[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/index.ts](../src/index.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)）：
+  - 新增 `createEphemeralConversationCleaner()`，按 `homeDir` 防抖合批并串行执行 `agy conversations clean --yes <ids...>`，避免多个辅助会话并发收尾时同时拉起多个 318 MB `agy` 进程并争抢 SQLite 会话库；
+  - 为 `AntigravityRemoteService.installCli()` 与 `getStorageStats()` 增加单飞，为 `maintainStorage()` 增加按账号串行写锁并与统计读互斥；`AdvancedTab` 补齐请求序号守卫。
+- **修复：Web Client 缓存失效世代守卫与设置页/药丸防乱序覆盖**（[src/client/remote.ts](../src/client/remote.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/settings/SettingsCard.tsx](../src/client/settings/SettingsCard.tsx)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)）：
+  - `createAntigravityClientApi` 新增额度缓存世代号与 `listAccounts()` 单飞，杜绝 `notifyAccountChanged({ invalidate: true })` / `removeAccount()` / 切账号后晚到响应回填脏缓存；
+  - `AgYQuotaPill`、`SettingsCard.loadModels` 与 `AccountsTab` 登录轮询补齐请求序号与单飞跳过守卫。
+- **验证**：`npm run typecheck`、`npm run build`、`npm run test:fast`（13 套件 138/138，含实机 CLI 与 `dist/client.js`）及 `tests/real-session-core.test.ts`（7/7）全部通过。
+
 ## 1.3.10 · 2026-12-07（契约收紧、防御性代码清理与 `agy 1.5.25` 运行时优化）
 
 - **优化：关闭 `agy acp` 默认内置定制、遥测与内嵌 ripgrep 解压**（[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)、[src/runtime/process-env.ts](../src/runtime/process-env.ts)）：

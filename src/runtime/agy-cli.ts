@@ -449,6 +449,95 @@ export async function cleanAgyConversationIds(
   return result.exitCode === 0
 }
 
+export interface EphemeralConversationCleaner {
+  /** 将待清理的一次性会话 ID 加入对应 homeDir 的防抖合批队列。 */
+  enqueue(sessionId: string, homeDir?: string): void
+  /** 立即触发已入队批次并等待当前已排队的清理执行完毕。 */
+  flush(): Promise<void>
+  /** 取消所有未触发的防抖定时器并停止接受新任务。 */
+  dispose(): void
+}
+
+/**
+ * 按 `homeDir` 防抖合批并串行执行 `agy conversations clean --yes <ids...>`：
+ * 避免多个一次性辅助会话（标题 / 压缩等）并发结束时同时拉起多个 318 MB `agy` 子进程并争抢 SQLite 会话库。
+ */
+export function createEphemeralConversationCleaner(options: {
+  run: CliRun
+  resolveCliPath: () => string | undefined
+  debounceMs?: number
+}): EphemeralConversationCleaner {
+  const debounceMs = Math.max(0, options.debounceMs ?? 1_500)
+  interface Bucket {
+    readonly homeDir: string | undefined
+    readonly ids: Set<string>
+    timer?: ReturnType<typeof setTimeout>
+    chain: Promise<void>
+  }
+  const buckets = new Map<string, Bucket>()
+  let disposed = false
+
+  const drainBucket = (key: string, bucket: Bucket): void => {
+    if (bucket.timer !== undefined) {
+      clearTimeout(bucket.timer)
+      bucket.timer = undefined
+    }
+    if (disposed || bucket.ids.size === 0) return
+    const batch = [...bucket.ids]
+    bucket.ids.clear()
+    const next = bucket.chain.then(async () => {
+      if (disposed) return
+      const cliPath = options.resolveCliPath()
+      if (!cliPath) return
+      await cleanAgyConversationIds(options.run, cliPath, batch, bucket.homeDir).catch(() => undefined)
+    }).finally(() => {
+      if (bucket.chain === next && bucket.ids.size === 0 && bucket.timer === undefined) {
+        buckets.delete(key)
+      }
+    })
+    bucket.chain = next
+  }
+
+  return {
+    enqueue(sessionId: string, homeDir?: string): void {
+      if (disposed) return
+      const trimmed = sessionId.trim()
+      if (!CONVERSATION_ID_RE.test(trimmed)) return
+      const key = homeDir ?? ''
+      let bucket = buckets.get(key)
+      if (!bucket) {
+        bucket = { homeDir, ids: new Set(), chain: Promise.resolve() }
+        buckets.set(key, bucket)
+      }
+      bucket.ids.add(trimmed)
+      if (bucket.timer === undefined) {
+        bucket.timer = setTimeout(() => {
+          bucket.timer = undefined
+          drainBucket(key, bucket)
+        }, debounceMs)
+        bucket.timer.unref?.()
+      }
+    },
+    async flush(): Promise<void> {
+      for (const [key, bucket] of [...buckets]) {
+        drainBucket(key, bucket)
+      }
+      await Promise.allSettled([...buckets.values()].map((bucket) => bucket.chain))
+    },
+    dispose(): void {
+      disposed = true
+      for (const bucket of buckets.values()) {
+        if (bucket.timer !== undefined) {
+          clearTimeout(bucket.timer)
+          bucket.timer = undefined
+        }
+        bucket.ids.clear()
+      }
+      buckets.clear()
+    },
+  }
+}
+
 export type ConversationsMaintenanceAction = 'compact' | 'clean-old'
 
 export async function maintainAgyConversations(

@@ -21,7 +21,7 @@ import { resolveAccountsDir } from './accounts/paths.js'
 import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
 import { installAgyCli } from './runtime/agy-cli-install.js'
-import { agyCliCandidates, cleanAgyConversationIds, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
+import { agyCliCandidates, createEphemeralConversationCleaner, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
 import { resolveCacheDir } from './runtime/binary.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
@@ -89,6 +89,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     ctx.subprocess,
     () => (config.proxyUrl ? { url: config.proxyUrl } : undefined),
   )
+  const ephemeralCleaner = createEphemeralConversationCleaner({
+    run: cliRun,
+    resolveCliPath: findCli,
+  })
 
   const notifyCatalogChanged = (): void => {
     ;(ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit('llm/models-updated', AGY_PROVIDER_ID)
@@ -172,10 +176,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       return String(header.parentSession)
     },
     onEphemeralSessionClosed: (ephemeralSessionId, acc) => {
-      const cliPath = findCli()
-      if (!cliPath) return
-      const homeDir = acc?.dir
-      void cleanAgyConversationIds(cliRun, cliPath, [ephemeralSessionId], homeDir).catch(() => undefined)
+      ephemeralCleaner.enqueue(ephemeralSessionId, acc?.dir)
     },
     onLinkIdle: () => {
       void runtime.drainRetired().catch(() => undefined)
@@ -292,6 +293,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 卸载清理闭环（逆序释放）。
   ctx.effect(function* () {
     yield () => {
+      ephemeralCleaner.dispose()
       unsubAccountTiers()
       accountTierNames.clear()
       unregisterAdapter()

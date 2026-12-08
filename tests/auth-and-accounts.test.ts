@@ -355,6 +355,101 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     await mgr.dispose()
   })
 
+  it('AccountsManager blocks concurrent startLogin/importRefreshToken during startup and cleans up when cancelled or disposed mid-start', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-login-race-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-login-race-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    let startCalls = 0
+    let cancelCalls = 0
+    let openBrowserCalls = 0
+    let releaseStart!: (session: AgyInteractiveLoginSession) => void
+    let startEntered!: () => void
+    let startEnteredPromise = new Promise<void>((r) => { startEntered = r })
+
+    const makeSession = (): AgyInteractiveLoginSession => {
+      let rejectResult!: (err: Error) => void
+      const result = new Promise<{ email?: string }>((_resolve, reject) => { rejectResult = reject })
+      void result.catch(() => undefined)
+      return {
+        authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=race',
+        submitCode() {},
+        cancel() {
+          cancelCalls += 1
+          rejectResult(new Error('cancelled'))
+        },
+        result,
+      }
+    }
+
+    const driver: AgyAuthDriver = {
+      startInteractiveLogin() {
+        startCalls += 1
+        startEntered()
+        return new Promise<AgyInteractiveLoginSession>((resolve) => {
+          releaseStart = resolve
+        })
+      },
+      async probeAccountStatus() {
+        return { signedIn: false }
+      },
+    }
+
+    let openBrowserGate: Promise<boolean> | undefined
+    let releaseBrowser!: (ok: boolean) => void
+    const mgr = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      authDriver: driver,
+      openBrowser: async () => {
+        openBrowserCalls += 1
+        return openBrowserGate ? await openBrowserGate : true
+      },
+    })
+
+    // 1. startInteractiveLogin 尚未返回前，并发 startLogin / importRefreshToken 必须被同步锁拒绝
+    const firstStart = mgr.startLogin({ mode: 'add', alias: 'First' })
+    await startEnteredPromise
+    expect(startCalls).toBe(1)
+    await expect(mgr.startLogin({ mode: 'add', alias: 'Second' })).rejects.toThrow(/进行中/)
+    await expect(mgr.importRefreshToken({ refreshToken: '1//0g-concurrent-rt-12345' })).rejects.toThrow(/进行中/)
+    expect(startCalls).toBe(1)
+
+    // 2. 启动等待期间 cancelLogin()：后续 driver 返回的 session 必须立刻被 cancel()，且不得打开浏览器
+    const cancelled = await mgr.cancelLogin()
+    expect(cancelled.snapshot.auth.phase).toBe('cancelled')
+    releaseStart(makeSession())
+    await expect(firstStart).rejects.toThrow(/取消/)
+    expect(cancelCalls).toBe(1)
+    expect(openBrowserCalls).toBe(0)
+    expect(mgr.snapshot().auth.phase).toBe('cancelled')
+
+    // 3. openBrowser 等待期间 cancelLogin()：不能把已取消状态覆盖回 waiting
+    startEnteredPromise = new Promise<void>((r) => { startEntered = r })
+    openBrowserGate = new Promise<boolean>((r) => { releaseBrowser = r })
+    const secondStart = mgr.startLogin({ mode: 'add', alias: 'Second' })
+    await startEnteredPromise
+    releaseStart(makeSession())
+    await new Promise((r) => setTimeout(r, 10))
+    expect(openBrowserCalls).toBe(1)
+    await mgr.cancelLogin()
+    expect(cancelCalls).toBe(2)
+    releaseBrowser(true)
+    await secondStart
+    expect(mgr.snapshot().auth.phase).toBe('cancelled')
+
+    // 4. 启动等待期间 dispose()：driver 返回后必须立即终止孤儿 session 且不打开浏览器
+    openBrowserGate = undefined
+    startEnteredPromise = new Promise<void>((r) => { startEntered = r })
+    const thirdStart = mgr.startLogin({ mode: 'add', alias: 'Third' })
+    await startEnteredPromise
+    await mgr.dispose()
+    releaseStart(makeSession())
+    await expect(thirdStart).rejects.toThrow(/卸载/)
+    expect(cancelCalls).toBe(3)
+    expect(openBrowserCalls).toBe(1)
+  })
+
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
     'real agy 1.5+: interactive --login prints official URL, empty --gemini-dir is isolated, system probe reads email, and /usage aborts fast when unauthenticated',
     async () => {

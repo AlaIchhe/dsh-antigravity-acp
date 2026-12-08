@@ -20,7 +20,7 @@ import {
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
-import type { AgentLinkHandlers } from '../src/protocol/agent-link.js'
+import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
 import { AntigravityAcpAdapter, classifyTurnOutcome } from '../src/session/adapter.js'
 import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
 import { findModelSelector, findThoughtLevelSelector, normalizeEffort } from '../src/session/model-router.js'
@@ -2199,5 +2199,106 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     await adapter.dispose()
     await store.close()
+  })
+
+  it('discoverModels coalesces concurrent probes, never leaks link busy count on abort, and prepareCall drains retired link', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-discover-race-'))
+    dirs.push(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let newSessionCalls = 0
+    let idleNotified = 0
+    let releaseNewSession!: () => void
+    let newSessionEntered!: () => void
+    const newSessionGate = new Promise<void>((r) => { newSessionEntered = r })
+    const newSessionBlocker = new Promise<void>((r) => { releaseNewSession = r })
+
+    let getLinkCalls = 0
+    let releaseGetLink!: () => void
+    const getLinkBlocker = new Promise<void>((r) => { releaseGetLink = r })
+
+    const fakeLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      supportsSystemPromptAppend: () => false,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async () => {
+        newSessionCalls += 1
+        if (newSessionCalls === 1) {
+          newSessionEntered()
+          await newSessionBlocker
+        }
+        return {
+          sessionId: `probe-${newSessionCalls}`,
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+        }
+      },
+      closeSession: async () => {},
+      cancel: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as const }),
+    }
+
+    let blockNextGetLink = false
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      canReadImages: () => true,
+      getLink: async () => {
+        getLinkCalls += 1
+        if (blockNextGetLink) {
+          blockNextGetLink = false
+          await getLinkBlocker
+        }
+        return fakeLink as unknown as AgentLink
+      },
+      recycleLink: async () => {},
+      onLinkIdle: () => { idleNotified += 1 },
+      readSettings: () => ({}),
+    })
+
+    // 1. 并发 discoverModels 单飞，且单方取消不误伤同行者
+    const ac1 = new AbortController()
+    const p1 = adapter.discoverModels(ac1.signal)
+    const p2 = adapter.discoverModels()
+    await newSessionGate
+    expect(newSessionCalls).toBe(1)
+    ac1.abort(new Error('caller 1 aborted'))
+    await expect(p1).rejects.toThrow(/取消/)
+    releaseNewSession()
+    const models = await p2
+    expect(newSessionCalls).toBe(1)
+    expect(models.some((m) => m.id === 'gemini-4-neon')).toBe(true)
+    expect(adapter.isLinkBusy(fakeLink as unknown as AgentLink)).toBe(false)
+
+    // 2. 在 getLink() 返回瞬间 signal 已中止：不得泄漏 #streamsByLink，链路必须保持非繁忙
+    blockNextGetLink = true
+    const ac2 = new AbortController()
+    const pAborted = adapter.discoverModels(ac2.signal)
+    await new Promise((r) => setTimeout(r, 10))
+    ac2.abort(new Error('abort right after getLink'))
+    releaseGetLink()
+    await expect(pAborted).rejects.toThrow(/取消/)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(adapter.isLinkBusy(fakeLink as unknown as AgentLink)).toBe(false)
+
+    // 3. prepareCall 冷探针后会通知 onLinkIdle，确保切账号期间退位的链路及时排空
+    const beforeIdle = idleNotified
+    const catalog2 = new CatalogStore({ cacheDir: dir })
+    const adapter2 = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog: catalog2,
+      canReadImages: () => true,
+      getLink: async () => fakeLink as unknown as AgentLink,
+      recycleLink: async () => {},
+      onLinkIdle: () => { idleNotified += 1 },
+      readSettings: () => ({}),
+    })
+    await adapter2.prepareCall('antigravity-acp', 'gemini-4-neon')
+    expect(idleNotified).toBeGreaterThan(beforeIdle)
+    expect(getLinkCalls).toBeGreaterThanOrEqual(2)
+
+    await adapter.dispose()
+    await adapter2.dispose()
   })
 })

@@ -121,6 +121,13 @@ interface PendingCancel {
   readonly timer: ReturnType<typeof setTimeout> | undefined
 }
 
+interface InflightDiscovery {
+  readonly accountKey: string
+  readonly abort: AbortController
+  readonly promise: Promise<readonly LlmModelInfo[]>
+  waiters: number
+}
+
 export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #bridge: McpToolBridge
   readonly #catalog: CatalogStore
@@ -138,6 +145,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #pendingCancels = new Map<string, PendingCancel>()
   /** 按链路统计正在运行的流数量，精确告知 AcpRuntimeManager 某条链路是否繁忙。 */
   readonly #streamsByLink = new Map<AgentLink, number>()
+  #discoverInflight: InflightDiscovery | undefined
   #currentLink: AgentLink | undefined
   #idleTimer: ReturnType<typeof setTimeout> | undefined
   #activeStreams = 0
@@ -200,6 +208,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if ((this.#options.canReadImages?.() ?? false) && this.#catalog.imageSupported === undefined) {
       const link = await this.#options.getLink(this.#handlers, signal)
       this.#observeLink(link)
+      this.#notifyIdleIfUnused(link)
       this.#scheduleIdleTimer()
     }
     const resolved = await this.resolveModel(provider, model)
@@ -217,13 +226,45 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   /** 显式拉取 ACP 模型目录（不发任何聊天 prompt）。 */
   async discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
     if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
-    this.#clearIdleTimer()
+    throwIfAborted(signal)
     const account = this.#options.resolveAccount?.()
+    const accountKey = `${account?.id ?? ''}:${account?.revision ?? 0}`
+    let inflight = this.#discoverInflight?.accountKey === accountKey ? this.#discoverInflight : undefined
+    if (!inflight) {
+      const abort = new AbortController()
+      let entry!: InflightDiscovery
+      const promise = this.#runDiscoverModels(account, abort.signal).finally(() => {
+        if (this.#discoverInflight === entry) this.#discoverInflight = undefined
+      })
+      // 防止所有调用方提前取消后底层 promise 产生 unhandledRejection。
+      void promise.catch(() => undefined)
+      entry = { accountKey, abort, promise, waiters: 0 }
+      this.#discoverInflight = entry
+      inflight = entry
+    }
+    inflight.waiters += 1
+    try {
+      return await withAbort(inflight.promise, signal, '拉取 ACP 模型目录已取消')
+    } finally {
+      inflight.waiters -= 1
+      if (inflight.waiters === 0 && signal?.aborted) {
+        inflight.abort.abort(signal.reason ?? new Error('所有等待方已取消'))
+      }
+    }
+  }
+
+  async #runDiscoverModels(
+    account: AdapterAccountRef | undefined,
+    signal: AbortSignal,
+  ): Promise<readonly LlmModelInfo[]> {
+    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    this.#clearIdleTimer()
     const link = await this.#options.getLink(this.#handlers, signal)
     this.#observeLink(link)
     this.#retainLinkStream(link)
-    throwIfAborted(signal)
     try {
+      throwIfAborted(signal)
+      if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
       const session = await link.newSession({
         cwd: this.#cwd,
         mcpServers: [],
@@ -303,6 +344,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (this.#disposed) return
     this.#disposed = true
     this.#clearIdleTimer()
+    if (this.#discoverInflight) {
+      this.#discoverInflight.abort.abort(new Error('adapter 已卸载'))
+      this.#discoverInflight = undefined
+    }
     for (const pending of this.#pendingCancels.values()) {
       if (pending.timer) clearTimeout(pending.timer)
     }

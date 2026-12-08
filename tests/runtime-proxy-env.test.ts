@@ -27,6 +27,7 @@ import {
 } from '../src/runtime/binary.js'
 import {
   agyCliCandidates,
+  createEphemeralConversationCleaner,
   createSubprocessCliRun,
   fetchAgyModels,
   foldCliModelFamilies,
@@ -235,6 +236,64 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(usage.groups[0]?.id).toBe('grp_gemini')
     expect(usage.groups[0]?.models).toEqual(['gemini-4-neon'])
     expect(usage.groups[0]?.buckets[0]?.remainingPct).toBe(75)
+  })
+
+  it('createEphemeralConversationCleaner batches per-homeDir ids, serializes runs, and cancels timers on dispose', async () => {
+    const calls: Array<{ argv: readonly string[]; homeDir?: string }> = []
+    let activeRuns = 0
+    let maxConcurrent = 0
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((r) => { releaseFirst = r })
+    let firstEntered!: () => void
+    const firstEnteredPromise = new Promise<void>((r) => { firstEntered = r })
+
+    const cleaner = createEphemeralConversationCleaner({
+      resolveCliPath: () => '/usr/local/bin/agy',
+      debounceMs: 15,
+      run: async ({ argv, homeDir }) => {
+        calls.push({ argv, homeDir })
+        activeRuns += 1
+        maxConcurrent = Math.max(maxConcurrent, activeRuns)
+        try {
+          if (calls.length === 1) {
+            firstEntered()
+            await firstGate
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        } finally {
+          activeRuns -= 1
+        }
+      },
+    })
+
+    // 1. 同 homeDir 的多条一次性会话应合并为一次 clean --yes id1 id2 id3
+    cleaner.enqueue('ephem-0001', '/tmp/acc-a')
+    cleaner.enqueue('ephem-0002', '/tmp/acc-a')
+    cleaner.enqueue('ephem-0001', '/tmp/acc-a') // 去重
+    cleaner.enqueue('ephem-0003', '/tmp/acc-a')
+
+    await firstEnteredPromise
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual({
+      argv: ['/usr/local/bin/agy', 'conversations', 'clean', '--yes', 'ephem-0001', 'ephem-0002', 'ephem-0003'],
+      homeDir: '/tmp/acc-a',
+    })
+
+    // 2. 第一批在途时又入队新会话：必须等第一批结束再串行执行第二批，绝不并发拉起第二个进程
+    cleaner.enqueue('ephem-0004', '/tmp/acc-a')
+    await new Promise((r) => setTimeout(r, 30))
+    expect(calls).toHaveLength(1)
+    releaseFirst()
+    await cleaner.flush()
+    expect(maxConcurrent).toBe(1)
+    expect(calls).toHaveLength(2)
+    expect(calls[1]?.argv).toEqual(['/usr/local/bin/agy', 'conversations', 'clean', '--yes', 'ephem-0004'])
+
+    // 3. dispose() 后取消尚未触发的定时器，不再启动新进程
+    cleaner.enqueue('ephem-0005', '/tmp/acc-b')
+    cleaner.dispose()
+    await new Promise((r) => setTimeout(r, 30))
+    expect(calls).toHaveLength(2)
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)('runs real `agy models` and folds real per-family tiers', async () => {

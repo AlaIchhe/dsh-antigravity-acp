@@ -563,4 +563,121 @@ describe('dist/client.js bundled TSX client', () => {
     expect(renderedAfterSwitch).toContain('读取失败')
     pillTree.unmount()
   })
+
+  it('discards stale client quota/model/storage responses across account invalidation and coalesces listAccounts', async () => {
+    let releaseCurrentQuota!: (val: unknown) => void
+    let releaseAccountQuota!: (val: unknown) => void
+    let listAccountCalls = 0
+    let releaseListAccounts!: (val: unknown) => void
+    const quotaCalls: unknown[] = []
+
+    const face = {
+      readQuota: (req?: unknown) => {
+        quotaCalls.push(req)
+        const parsed = req as { accountId?: string } | undefined
+        if (parsed?.accountId) {
+          return new Promise((resolve) => { releaseAccountQuota = resolve })
+        }
+        return new Promise((resolve) => { releaseCurrentQuota = resolve })
+      },
+      listAccounts: () => {
+        listAccountCalls += 1
+        return new Promise((resolve) => { releaseListAccounts = resolve })
+      },
+      removeAccount: async () => ({
+        ok: true,
+        value: { accounts: [], activeAccountId: 'primary', auth: { phase: 'idle' }, cliInstalled: true },
+      }),
+    }
+
+    const api = createAntigravityClientApi({
+      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+    } satisfies ClientContextLike)
+
+    // 1. activeAccountIdCache 仍为 null 时发起的 readCurrentQuota，若在途被 invalidate，晚到响应不得回填缓存
+    const emittedCurrent: unknown[] = []
+    api.subscribeCurrentQuota((s) => emittedCurrent.push(s))
+    const staleCurrent = api.readCurrentQuota()
+    await new Promise((r) => setTimeout(r, 10))
+    api.notifyAccountChanged({ invalidate: true })
+    releaseCurrentQuota({
+      ok: true,
+      value: { status: 'ok', updatedAt: 'stale', groups: [{ name: 'Gemini', buckets: [{ name: '5h', remainingPct: 99, disabled: false }] }] },
+    })
+    await staleCurrent
+    expect(api.getCachedCurrentQuota()).toBeNull()
+    expect(emittedCurrent).toHaveLength(0)
+
+    // 2. readAccountQuota 在途期间被 removeAccount 删除：晚到响应不得复活该账号缓存
+    const emittedAcc: unknown[] = []
+    api.subscribeAccountQuota('acc_old', (s) => emittedAcc.push(s))
+    const staleAcc = api.readAccountQuota('acc_old', false)
+    await new Promise((r) => setTimeout(r, 10))
+    await api.removeAccount('acc_old')
+    releaseAccountQuota({
+      ok: true,
+      value: { status: 'ok', updatedAt: 'stale-acc', groups: [{ name: 'Gemini', buckets: [{ name: '5h', remainingPct: 77, disabled: false }] }] },
+    })
+    await staleAcc
+    expect(api.getCachedAccountQuota('acc_old')).toBeNull()
+    expect(emittedAcc).toHaveLength(0)
+
+    // 3. 并发 listAccounts 单飞
+    const la = Promise.all([api.listAccounts(), api.listAccounts(), api.listAccounts()])
+    await new Promise((r) => setTimeout(r, 10))
+    expect(listAccountCalls).toBe(1)
+    releaseListAccounts({
+      ok: true,
+      value: { accounts: [], activeAccountId: 'primary', auth: { phase: 'idle' }, cliInstalled: true },
+    })
+    await la
+    expect(listAccountCalls).toBe(1)
+
+    // 4. AgYQuotaPill 在途旧请求晚于切账号后的新请求返回时，不得把旧账号额度写回药丸
+    let pillCalls = 0
+    let releasePillA!: (val: unknown) => void
+    let releasePillB!: (val: unknown) => void
+    const pillFace = {
+      readQuota: () => {
+        pillCalls += 1
+        if (pillCalls === 1) return new Promise((resolve) => { releasePillA = resolve })
+        return new Promise((resolve) => { releasePillB = resolve })
+      },
+    }
+    const { slots } = loadClientBundleWithService(undefined, { face: pillFace })
+    const pillSlot = slots.get('antigravity-quota')!
+    const injected = pillSlot.row.inject!('sess-ooo') as { api: ReturnType<typeof createAntigravityClientApi> }
+    let pillTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      pillTree = TestRenderer.create(React.createElement(pillSlot.component, injected))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(pillCalls).toBe(1)
+
+    // 切账号触发第 2 次读取，并让第 2 次先返回，再让第 1 次晚到返回
+    await act(async () => {
+      injected.api.notifyAccountChanged({ invalidate: true })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(pillCalls).toBe(2)
+    await act(async () => {
+      releasePillB({
+        ok: true,
+        value: { status: 'ok', updatedAt: 'b', groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 42, disabled: false }] }] },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(JSON.stringify(pillTree.toJSON())).toContain('42%')
+    await act(async () => {
+      releasePillA({
+        ok: true,
+        value: { status: 'ok', updatedAt: 'a', groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 95, disabled: false }] }] },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    const finalPill = JSON.stringify(pillTree.toJSON())
+    expect(finalPill).toContain('42%')
+    expect(finalPill).not.toContain('95%')
+    pillTree.unmount()
+  })
 })

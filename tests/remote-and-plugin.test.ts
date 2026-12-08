@@ -236,6 +236,107 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     }
   })
 
+  it('AntigravityRemoteService coalesces installCli and getStorageStats, and serializes maintainStorage per account', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-conc-'))
+    dirs.push(baseDir)
+    const accounts = new AccountsManager({ baseDir, homeDir: baseDir })
+
+    let installRuns = 0
+    let releaseInstall!: () => void
+    let installEntered!: () => void
+    const installEnteredPromise = new Promise<void>((r) => { installEntered = r })
+    const installGate = new Promise<void>((r) => { releaseInstall = r })
+
+    const cliEvents: string[] = []
+    let statsRuns = 0
+    let activeStorageOps = 0
+    let maxStorageConcurrency = 0
+    let releaseStats!: () => void
+    const statsGate = new Promise<void>((r) => { releaseStats = r })
+    let statsEntered!: () => void
+    const statsEnteredPromise = new Promise<void>((r) => { statsEntered = r })
+    let releaseCompact!: () => void
+    const compactGate = new Promise<void>((r) => { releaseCompact = r })
+    let compactEntered!: () => void
+    const compactEnteredPromise = new Promise<void>((r) => { compactEntered = r })
+
+    const svc = new AntigravityRemoteService(new Context(), {
+      accounts,
+      resolveCli: () => ({
+        cliPath: '/usr/local/bin/agy',
+        run: async ({ argv }) => {
+          const sub = argv.slice(1).join(' ')
+          cliEvents.push(`start:${sub}`)
+          activeStorageOps += 1
+          maxStorageConcurrency = Math.max(maxStorageConcurrency, activeStorageOps)
+          try {
+            if (sub.startsWith('conversations list')) {
+              statsRuns += 1
+              if (statsRuns === 1) {
+                statsEntered()
+                await statsGate
+              }
+              return { exitCode: 0, stdout: 'Saved conversations: 3 (total 1.5 MB)\n', stderr: '' }
+            }
+            if (sub === 'conversations compact --yes') {
+              compactEntered()
+              await compactGate
+              return { exitCode: 0, stdout: 'Compacted 3 conversations\n', stderr: '' }
+            }
+            return { exitCode: 0, stdout: 'OK\n', stderr: '' }
+          } finally {
+            activeStorageOps -= 1
+            cliEvents.push(`end:${sub}`)
+          }
+        },
+      }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      installCli: async () => {
+        installRuns += 1
+        installEntered()
+        await installGate
+        return { installed: true, message: 'installed 1.0' }
+      },
+    })
+
+    // 1. 并发 installCli 单飞
+    const installPending = Promise.all([svc.installCli(), svc.installCli(), svc.installCli()])
+    await installEnteredPromise
+    expect(installRuns).toBe(1)
+    releaseInstall()
+    const installResults = await installPending
+    expect(installRuns).toBe(1)
+    expect(installResults.every((r) => r.installed)).toBe(true)
+
+    // 2. 并发 getStorageStats 单飞
+    const statsPending = Promise.all([svc.getStorageStats(), svc.getStorageStats(), svc.getStorageStats()])
+    await statsEnteredPromise
+    expect(statsRuns).toBe(1)
+    releaseStats()
+    const statsResults = await statsPending
+    expect(statsRuns).toBe(1)
+    expect(statsResults.every((r) => r.status === 'ok' && r.count === 3)).toBe(true)
+
+    // 3. maintainStorage 与并发 clean-old / getStorageStats 按账号互斥串行，绝不同时操作同一 SQLite 库
+    const compactPromise = svc.maintainStorage({ action: 'compact' })
+    await compactEnteredPromise
+    const cleanPromise = svc.maintainStorage({ action: 'clean-old' })
+    const readDuringMaint = svc.getStorageStats()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(maxStorageConcurrency).toBe(1)
+    releaseCompact()
+    const [rCompact, rClean, rRead] = await Promise.all([compactPromise, cleanPromise, readDuringMaint])
+    expect(maxStorageConcurrency).toBe(1)
+    expect(rCompact.status).toBe('ok')
+    expect(rClean.status).toBe('ok')
+    expect(rRead.status).toBe('ok')
+    expect(cliEvents.indexOf('end:conversations compact --yes')).toBeLessThan(
+      cliEvents.indexOf('start:conversations clean --older-than 30d --keep-recent 50 --yes'),
+    )
+
+    await accounts.dispose()
+  })
+
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
     'drives official agy CLI quota (usage --json), real agy models, and caching without HTTP fallback',
     async () => {
