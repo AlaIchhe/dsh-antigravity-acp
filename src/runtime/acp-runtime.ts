@@ -12,6 +12,7 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { hasVerifiedIsolatedSignIn, isolationArgsForAccount } from '../accounts/isolation.js'
+import type { OtelBridgeConfig } from '../bridge/otel-receiver.js'
 import {
   AgentLink,
   agentStreamFromSubprocess,
@@ -48,6 +49,8 @@ export interface AcpRuntimeManagerOptions {
   resolveAccount: () => ResolvedAccount
   /** 判断指定链路是否仍有在途对话；切换账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
+  /** 启动受管 ACP 进程前准备本地 loopback OTel `/v1/traces` 接收端点（失败时降级省略，不阻塞启动）。 */
+  resolveOtelConfig?: () => Promise<OtelBridgeConfig | undefined>
   log?: AcpRuntimeLog
   /** 仅测试覆写：检查 Windows Low 完整性。 */
   checkLowIntegrity?: (executable: string) => Promise<boolean>
@@ -310,6 +313,8 @@ export class AcpRuntimeManager {
       }
 
       launchSignal.throwIfAborted()
+      const otel = await this.#options.resolveOtelConfig?.().catch(() => undefined)
+      launchSignal.throwIfAborted()
       directory = await createRuntimeDirectory()
       const extraArgs = [...resolveAgentArgs(config.extraArgs), ...isolationArgsForAccount(account.dir)]
       handle = launchAcpAgent(this.#options.subprocess, {
@@ -317,6 +322,7 @@ export class AcpRuntimeManager {
         extraArgs,
         tmpDir: directory.tmpDir,
         proxy,
+        ...(otel ? { otel } : {}),
         ...(account.dir ? { homeDir: account.dir, forceFileTokenStorage: true } : {}),
         signal: launchSignal,
       })

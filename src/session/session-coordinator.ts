@@ -63,6 +63,22 @@ export interface LiveSession {
   configDirty?: boolean
   /** 仅内存态：该 ACP 会话连续以 error 结束的次数，达到阈值后放弃复用。 */
   consecutiveErrors?: number
+  /** 最近一次观测到的上下文前缀 token 水位（落盘至 sessions.json 供跨进程 resume/fork 延续缓存基线）。 */
+  lastContextTokens?: number
+}
+
+/** 磁盘落盘的 `lastContextTokens` 仅在该热缓存时间窗内视为有效（超出则按冷启动保守估计）。 */
+export const PERSISTED_CACHE_WARM_TTL_MS = 10 * 60 * 1000
+
+function warmContextTokensFromRecord(
+  record: { lastContextTokens?: number; updatedAt?: number },
+  now = Date.now(),
+): number | undefined {
+  const tokens = record.lastContextTokens
+  if (typeof tokens !== 'number' || !Number.isSafeInteger(tokens) || tokens <= 0) return undefined
+  if (record.updatedAt === undefined) return tokens
+  if (record.updatedAt <= 0 || now - record.updatedAt > PERSISTED_CACHE_WARM_TTL_MS) return undefined
+  return tokens
 }
 
 export type SessionDecision =
@@ -88,6 +104,8 @@ export interface EvaluatedRecord {
   routeSystem?: string
   routeVersion: number
   accountId?: string
+  updatedAt?: number
+  lastContextTokens?: number
   cancelled?: boolean
   inFlight?: boolean
 }
@@ -456,6 +474,9 @@ export class SessionCoordinator {
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
       ...(input.entry.cancelled === true ? { cancelled: true } : {}),
+      ...(warmContextTokensFromRecord(input.entry) !== undefined
+        ? { lastContextTokens: warmContextTokensFromRecord(input.entry)! }
+        : {}),
     }
     this.#live.set(input.key, live)
     return live
@@ -499,6 +520,9 @@ export class SessionCoordinator {
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
       ...(input.parentEntry.cancelled === true ? { cancelled: true } : {}),
+      ...(warmContextTokensFromRecord(input.parentEntry) !== undefined
+        ? { lastContextTokens: warmContextTokensFromRecord(input.parentEntry)! }
+        : {}),
     }
     this.#live.set(input.key, live)
     return live
@@ -573,6 +597,9 @@ export class SessionCoordinator {
       routeVersion: live.routeVersion,
       ...(live.accountId === undefined ? {} : { accountId: live.accountId }),
       updatedAt: Date.now(),
+      ...(live.lastContextTokens !== undefined && live.lastContextTokens > 0
+        ? { lastContextTokens: live.lastContextTokens }
+        : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
       inFlight: true,
     })
@@ -637,6 +664,9 @@ export class SessionCoordinator {
       routeVersion: live.routeVersion,
       ...(live.accountId === undefined ? {} : { accountId: live.accountId }),
       updatedAt: Date.now(),
+      ...(live.lastContextTokens !== undefined && live.lastContextTokens > 0
+        ? { lastContextTokens: live.lastContextTokens }
+        : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
     })
   }

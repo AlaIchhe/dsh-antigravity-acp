@@ -44,6 +44,7 @@ import type {
   Stream,
 } from '@agentclientprotocol/sdk'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import type { OtelBridgeConfig } from '../bridge/otel-receiver.js'
 import type { ProxySettings } from '../runtime/proxy.js'
 import { buildSubprocessEnv } from '../runtime/process-env.js'
 
@@ -784,6 +785,7 @@ export function officialAgentEnv(options: {
   binaryDir: string
   tmpDir: string
   proxy?: ProxySettings | undefined
+  otel?: OtelBridgeConfig | undefined
   homeDir?: string
   forceFileTokenStorage?: boolean
   disableAutoUpdate?: boolean
@@ -801,6 +803,8 @@ export function launchAcpAgent(
     cwd?: string
     tmpDir: string
     proxy?: ProxySettings | undefined
+    /** 可选：本地 loopback OTel `/v1/traces` 接收配置。 */
+    otel?: OtelBridgeConfig | undefined
     /** 隔离账号目录；系统账号省略。 */
     homeDir?: string
     /** 隔离账号开启文件凭据隔离，防止静默退回 OS 钥匙串。 */
@@ -820,6 +824,7 @@ export function launchAcpAgent(
       binaryDir,
       tmpDir: options.tmpDir,
       proxy: options.proxy,
+      ...(options.otel ? { otel: options.otel } : {}),
       disableAutoUpdate: true,
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
       ...(options.forceFileTokenStorage ? { forceFileTokenStorage: true } : {}),

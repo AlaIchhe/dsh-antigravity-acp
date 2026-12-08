@@ -7,6 +7,8 @@
  * - 出网代理最后合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
  */
 import { delimiter, join } from 'node:path'
+import { buildOtelSubprocessEnv } from '../bridge/otel-receiver.js'
+import type { OtelBridgeConfig } from '../bridge/otel-receiver.js'
 import { ambientProxyEnv, buildProxyEnv } from './proxy.js'
 import type { ProxySettings } from './proxy.js'
 
@@ -54,6 +56,8 @@ export interface SubprocessEnvOptions {
   disableAutoUpdate?: boolean
   /** 可选：显式代理配置；未传时继承 parent 中的代理环境。 */
   proxy?: ProxySettings | undefined
+  /** 可选：本地 loopback OTel `/v1/traces` 接收配置（仅 ACP server 进程启用）。 */
+  otel?: OtelBridgeConfig | undefined
   parent?: Readonly<Record<string, string | undefined>>
   platform?: NodeJS.Platform
 }
@@ -98,6 +102,10 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): Record<s
 
   // DSH 集成禁用 agy 原生工具（搜索统一走 DSH MCP 工具），关闭内嵌 ripgrep 解压以减少冷启动 I/O。
   env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP = 'true'
+
+  if (options.otel) {
+    Object.assign(env, buildOtelSubprocessEnv(options.otel))
+  }
 
   const proxyEnv = options.proxy ? buildProxyEnv(options.proxy) : ambientProxyEnv(parent)
   if (proxyEnv) {

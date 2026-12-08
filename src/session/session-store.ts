@@ -34,6 +34,8 @@ export interface SessionMapEntry {
   /** 建立该 ACP 会话时所属的账号 ID；切账号时走 `reset-fresh` 而非跨账号 resume。 */
   accountId?: string
   updatedAt: number
+  /** 最近一次观测到的上下文前缀 token 水位（供跨进程 resume / fork 在热缓存窗口内延续基线）。 */
+  lastContextTokens?: number
   cancelled?: boolean
   /** prompt 已发出但尚未正常收尾（用于崩溃/重启或取消超时后安全 `reset-fresh`，避免复用脏会话也避免误报无映射）。 */
   inFlight?: boolean
@@ -147,6 +149,11 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         : undefined
       const coreSentHash = isHash(row.coreSentHash) ? row.coreSentHash : undefined
       const sentDeveloperDigests = parseDeveloperDigests(row.sentDeveloperDigests)
+      const lastContextTokens = typeof row.lastContextTokens === 'number'
+        && Number.isSafeInteger(row.lastContextTokens)
+        && row.lastContextTokens > 0
+        ? row.lastContextTokens
+        : undefined
       entries[key] = {
         sessionId: row.sessionId,
         cwd: row.cwd,
@@ -163,6 +170,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         routeVersion,
         ...(typeof row.accountId === 'string' && row.accountId.trim() !== '' ? { accountId: row.accountId.trim() } : {}),
         updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
+        ...(lastContextTokens !== undefined ? { lastContextTokens } : {}),
         ...(row.cancelled === true ? { cancelled: true } : {}),
         ...(row.inFlight === true ? { inFlight: true } : {}),
       }

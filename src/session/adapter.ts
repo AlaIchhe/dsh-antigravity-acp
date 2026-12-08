@@ -27,7 +27,7 @@ import type { AnyRequest, McpServer as AcpMcpServer, RequestPermissionRequest, S
 import { AGY_LINK_ERROR, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { McpToolBridge } from '../bridge/mcp-bridge.js'
-import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
+import type { BridgeToolResult, OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
@@ -58,6 +58,7 @@ import {
 import type { ImageReader } from './transcript.js'
 import { AGY_TURN_ERROR, isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
+import { SessionUsageMemory } from './usage-accounting.js'
 
 export const AGY_PROVIDER_ID = PROVIDER_ID
 
@@ -145,6 +146,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #pendingCancels = new Map<string, PendingCancel>()
   /** 按链路统计正在运行的流数量，精确告知 AcpRuntimeManager 某条链路是否繁忙。 */
   readonly #streamsByLink = new Map<AgentLink, number>()
+  /** 按 ACP sessionId 维护跨 Turn 上下文前缀水位与历史 OTel executionId（防晚到 span 串台）。 */
+  readonly #usageMemory = new SessionUsageMemory()
   #discoverInflight: InflightDiscovery | undefined
   #currentLink: AgentLink | undefined
   #idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -170,6 +173,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#options.log?.warn(`antigravity-acp: MCP 桥 ${context}`, error)
       },
     })
+    this.#bridge.onOtelUsage((sample) => this.#handleOtelUsage(sample))
     this.#coordinator = new SessionCoordinator(this.#cwd, options.sessionStore)
     this.#handlers = {
       onSessionUpdate: (notification) => this.#dispatchUpdate(notification),
@@ -179,6 +183,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   get busy(): boolean { return this.#activeStreams > 0 || this.#turnsBySession.size > 0 || this.#pendingCancels.size > 0 }
+
+  /** 确保本地 loopback 桥已监听并返回 OTel `/v1/traces` 接收配置（供启动 `agy acp` 注入环境变量）。 */
+  async ensureOtelConfig(): Promise<OtelBridgeConfig | undefined> {
+    if (this.#disposed) return undefined
+    if (!this.#bridge.listening) await this.#bridge.start()
+    return this.#bridge.otelConfig
+  }
 
   /** 指定 `AgentLink` 上是否仍有活跃流、挂起工具续轮或未确认取消。 */
   isLinkBusy(link: AgentLink): boolean {
@@ -359,6 +370,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#turnsBySession.clear()
     this.#turnsByKey.clear()
     this.#streamsByLink.clear()
+    this.#usageMemory.clear()
     this.#coordinator.clearMemory()
     await this.#bridge.close()
   }
@@ -418,6 +430,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
     let live: LiveSession | undefined
     let reused = false
+    let configChanged = false
     let deltaStartIndex: number | undefined
 
     if (chatKey !== undefined) {
@@ -462,6 +475,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
               },
             })
             if (updated) {
+              configChanged = true
               liveRef.configOptions = updated
               // 单次会话的模型/档位切换只同步该模型的选项表，不改写全局默认档位。
               this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
@@ -493,10 +507,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       } else if (decision.kind === 'resume') {
         live = await this.#resumeSession(chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate)
         reused = true
+        configChanged = decision.needsConfigUpdate
         deltaStartIndex = decision.deltaStartIndex
       } else if (decision.kind === 'fork') {
         live = await this.#forkSession(chatKey, bridgeOwner, decision.parentEntry, options, settings, account, decision.needsConfigUpdate)
         reused = live !== undefined
+        configChanged = decision.needsConfigUpdate
         if (reused) deltaStartIndex = decision.deltaStartIndex
         else if (priorHistory) {
           this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
@@ -542,6 +558,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       promptTimeoutMs: purposeTimeoutMs(options.purpose, settings.promptTimeoutMs ?? 1_800_000),
       parkSettleMs: settings.bridgeParkSettleMs ?? 50,
       oneShot: options.purpose !== undefined,
+      usage: {
+        // 复用/恢复且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
+        initialContextTokens: (reused && !configChanged)
+          ? (this.#usageMemory.getContextTokens(sessionId) || live?.lastContextTokens || 0)
+          : 0,
+        isPriorExecution: (executionId) => this.#usageMemory.hasSeenExecution(sessionId, executionId),
+        onContextObserved: (tokens) => {
+          this.#usageMemory.recordContextTokens(sessionId, tokens)
+          if (live) live.lastContextTokens = tokens
+        },
+        onExecutionBound: (executionId) => this.#usageMemory.markExecutionSeen(sessionId, executionId),
+      },
       // 回合中收到的 `config_option_update` 反映的是当前会话所选档位（可能被用户覆写或由后台任务触发），
       // 仅用于同步该会话内存快照与模型选项表，绝不覆盖其它对话共享的全局默认思考档位。
       onConfigOptions: (opts) => {
@@ -1119,6 +1147,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 无法确认这是哪一类回合：只学习档位选项表，不改写用户聊天路由的默认档位。
       this.#catalog.observeConfigOptions(notification.update.configOptions, { authoritative: false })
     }
+  }
+
+  #handleOtelUsage(sample: OtelUsageSample): void {
+    const active = this.#turnsBySession.get(sample.sessionId)
+    if (active && active.turn.noteOtelUsage(sample)) return
+    this.#usageMemory.noteLateOtelSample(sample)
+    const live = this.#coordinator.findBySessionId(sample.sessionId)
+    const prompt = sample.inputTokens + sample.cacheReadTokens + sample.cacheWriteTokens
+    if (live && prompt > 0) live.lastContextTokens = prompt
   }
 
   #dispatchPermission(request: RequestPermissionRequest) {

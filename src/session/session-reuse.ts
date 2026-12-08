@@ -310,14 +310,21 @@ interface HistoryEntry {
 }
 
 export class ContinuationState {
-  readonly #route: string
+  /**
+   * 使用去掉思考档位的路由基线指纹（provider / model / system）：
+   * 首次冷启动 `catalog.json` 尚未落盘时，Step 1 期间并发的标题生成或 `session/new`
+   * 可能学到上游默认 `thought_level`（例如从 `medium` 更新为 `high`），导致 Step 2 传入的
+   * `reasoningEffort` 与 Step 1 不同。思考档位属于可热切旋钮，绝不应因此强杀正在等工具
+   * 回包的在途 ACP 回合（否则必然报 `AGY_SESSION_UNRECOVERABLE`）；新的档位将在下一轮
+   * 复用时经 `session/set_config_option` 原位生效。
+   */
+  readonly #routeBase: string
   readonly #history: HistoryEntry[]
   readonly #knownIds: Set<string>
   readonly #emitted: ContentBlock[] = []
 
   constructor(options: GenerateOptions) {
-    // 与会话复用共享同一个路由指纹（不含 tools），确保回合中途动态注入工具不打断续轮。
-    this.#route = routeFingerprint(options)
+    this.#routeBase = routeBaseFingerprint(options)
     this.#history = options.messages.map((message) => ({
       id: messageId(message),
       role: message.role,
@@ -353,7 +360,7 @@ export class ContinuationState {
     options: GenerateOptions,
     resultCount: number,
   ): { readonly hostMessages: RequestMessage[] } | undefined {
-    if (routeFingerprint(options) !== this.#route) return undefined
+    if (routeBaseFingerprint(options) !== this.#routeBase) return undefined
     const current = this.trimTrailingHostContext(options.messages)
     if (resultCount <= 0 || resultCount > current.length) return undefined
     const prefix = current.slice(0, -resultCount)

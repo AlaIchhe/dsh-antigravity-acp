@@ -17,7 +17,7 @@ import type {
 } from '@agentclientprotocol/sdk'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
-import type { BridgeParkedCall, BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
+import type { BridgeParkedCall, BridgeToolResult, McpToolBridge, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
 import {
   describePermissionRequest,
@@ -28,6 +28,7 @@ import {
 import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
 import { inspectToolArguments, safeKeyNames } from './tool-args.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
+import type { TurnUsageAccountingOptions } from './usage-accounting.js'
 
 export const AGY_TURN_ERROR = {
   NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
@@ -59,6 +60,7 @@ export interface PromptTurnOptions {
   promptTimeoutMs: number
   parkSettleMs: number
   oneShot?: boolean
+  usage?: TurnUsageAccountingOptions
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
@@ -82,7 +84,7 @@ export class PromptTurn {
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
   #settledWaiters: Array<() => void> = []
-  readonly #usage = new TurnUsageAccounting()
+  readonly #usage: TurnUsageAccounting
   #nextIndex = 0
   #open: OpenBlock | undefined
   #producerDone = false
@@ -117,6 +119,7 @@ export class PromptTurn {
     this.#promptTimeoutMs = options.promptTimeoutMs
     this.#parkSettleMs = options.parkSettleMs
     this.#oneShot = options.oneShot === true
+    this.#usage = new TurnUsageAccounting(options.usage)
     this.#callbacks = options
   }
 
@@ -126,6 +129,11 @@ export class PromptTurn {
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
+  }
+
+  noteOtelUsage(sample: OtelUsageSample): boolean {
+    if (sample.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) return false
+    return this.#usage.noteOtelUsage(sample)
   }
 
   handleSessionUpdate(notification: SessionNotification): void {
