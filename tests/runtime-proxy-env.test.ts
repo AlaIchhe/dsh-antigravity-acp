@@ -5,7 +5,7 @@
  */
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -25,6 +25,11 @@ import {
   ensureAgentBinary,
   resolveAgentArgs,
 } from '../src/runtime/binary.js'
+import {
+  MANAGED_CUSTOM_AGENT_MARKDOWN,
+  MANAGED_CUSTOM_AGENT_NAME,
+  ensureManagedCustomAgent,
+} from '../src/runtime/custom-agent.js'
 import {
   agyCliCandidates,
   createEphemeralConversationCleaner,
@@ -196,6 +201,45 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       'acp',
       '--include-default-customizations=true',
       '--disable-telemetry',
+    ])
+
+    // 托管 CustomAgent：幂等写入缓存目录（含 read_file 与 PreToolUse force_ask hook），未显式传 --agent 时自动注入 --add-dir / --agent，显式传入时完全尊重用户覆盖
+    const managed = await ensureManagedCustomAgent(dir)
+    expect(managed.agentName).toBe(MANAGED_CUSTOM_AGENT_NAME)
+    expect(readFileSync(managed.agentFile, 'utf8')).toBe(MANAGED_CUSTOM_AGENT_MARKDOWN)
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('excludeDefaultComponents: true')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- read_file')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- ../../hooks.json')
+    expect(JSON.parse(readFileSync(managed.hooksFile, 'utf8'))).toMatchObject({
+      'dsh-read-gate': {
+        PreToolUse: [{ matcher: 'read_file|view_file' }],
+      },
+    })
+    expect(readFileSync(managed.hookScriptFile, 'utf8')).toContain('force_ask')
+    const managedAgain = await ensureManagedCustomAgent(dir)
+    expect(managedAgain).toEqual(managed)
+
+    expect(resolveAgentArgs([], { managedAgent: managed })).toEqual([
+      'acp',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+      '--add-dir',
+      managed.rootDir,
+      '--agent',
+      MANAGED_CUSTOM_AGENT_NAME,
+    ])
+    expect(resolveAgentArgs(['--agent', 'custom-user'], { managedAgent: managed })).toEqual([
+      'acp',
+      '--agent',
+      'custom-user',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+    ])
+    expect(resolveAgentArgs(['--agent=default'], { managedAgent: managed })).toEqual([
+      'acp',
+      '--agent=default',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
     ])
   })
 

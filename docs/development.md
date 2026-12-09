@@ -13,8 +13,8 @@
 | [`src/accounts/`](../src/accounts/) | 多账号目录隔离（`isolation.ts`）、官方 `agy` 登录与登录态探测驱动（`agy-auth-driver.ts`）、账号状态机（`manager.ts`）；插件零自管 OAuth、零凭据文件读写 |
 | [`src/protocol/`](../src/protocol/) | ACP v1 stdio JSON-RPC 链路（`agent-link.ts`） |
 | [`src/bridge/`](../src/bridge/) | 私有 loopback 多作用域并发 MCP 桥（`mcp-bridge.ts`） |
-| [`src/session/`](../src/session/) | 核心领域：`adapter`、`catalog-store`、`model-router`、`session-coordinator`、`session-reuse`、`session-store`、`transcript`、`turn-runner`、`usage-accounting`、`permission`、`tool-args`、`tool-schema` |
-| [`src/runtime/`](../src/runtime/) | `acp-runtime`（方案 A 共享进程管理）、`binary`、`process-env`、`proxy`、`agy-cli`、`agy-cli-install`、`integrity`、`redact`、`abort` |
+| [`src/session/`](../src/session/) | 核心领域：`adapter`、`session-lifecycle`、`turn-registry`、`catalog-store`、`model-router`、`session-coordinator`、`session-reuse`、`session-store`、`transcript`、`turn-runner`、`usage-accounting`、`permission`、`tool-args`、`tool-schema` |
+| [`src/runtime/`](../src/runtime/) | `acp-runtime`（方案 A 共享进程管理）、`custom-agent`、`binary`、`process-env`、`proxy`、`agy-cli`、`agy-cli-install`、`integrity`、`redact`、`abort` |
 | [`src/remote/`](../src/remote/) | `remote.antigravity` 宿主 Typert 服务 |
 | [`src/client/`](../src/client/) | TypeScript + JSX Web Client（`scripts/build-client.mjs` 经 rolldown 打包至 `dist/client.js`） |
 

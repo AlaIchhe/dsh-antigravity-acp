@@ -2,6 +2,9 @@
  * Schema 兼容性清洗（RE2 / 数组 items / $ref / allOf / oneOf / const / 装饰键）、
  * 二分水位契约保护与账号拒绝分类的单元测试。
  */
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/session/tool-schema.js'
@@ -23,8 +26,8 @@ import {
   parseAgyConversationsList,
 } from '../src/runtime/agy-cli.js'
 import { extractAntigravityTierName } from '../src/session/adapter.js'
-import { extractAutoReviewMeta } from '../src/session/permission.js'
-import { buildToolResultContent } from '../src/session/transcript.js'
+import { extractAutoReviewMeta, matchOffloadedMediaRead } from '../src/session/permission.js'
+import { OFFLOADED_MEDIA_HINT_TEXT, buildToolResultContent } from '../src/session/transcript.js'
 import { PromptTurn, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
 
 describe('tool-schema compatibility sanitizer', () => {
@@ -288,57 +291,140 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(describeUpstreamErrorNotice('⚠ agent executor error: foo\n这是正文解释', false)).toBeUndefined()
   })
 
-  it('strictly refuses native read_file even after image tool results and returns raw image blocks without extra hint', async () => {
-    const sid = 'sess-img-strict'
-    const pending = new Set<string>(['call-img'])
-    const turn = new PromptTurn(sid, {
-      link: { prompt: () => new Promise(() => undefined), cancel: async () => undefined } as never,
-      bridge: {
-        hasPending: (id: string) => pending.has(id),
-        deliverResults: async () => { pending.clear() },
-        exposedToolSchemas: () => [],
-        exposedToolNames: () => [],
-      } as never,
-      bridgeOwner: 'owner-img',
-      promptTimeoutMs: 60_000,
-      parkSettleMs: 5,
-      onTerminate: () => undefined,
-    })
+  it('Issue #13: gates native read_file strictly to current-session offloaded media after image delivery, blocking traversal/symlink/cross-session', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-offload-i13-'))
+    try {
+      const sid = 'sess-img-strict'
+      const brainRoot = join(root, '.gemini', 'antigravity-cli', 'brain')
+      const stepsDir = join(brainRoot, sid, '.system_generated', 'steps', '2')
+      mkdirSync(stepsDir, { recursive: true })
+      const mediaFile = join(stepsDir, 'media_0.png')
+      writeFileSync(mediaFile, Buffer.from([137, 80, 78, 71]))
 
-    await turn.deliverToolResults([{
-      callId: 'call-img',
-      text: 'image returned',
-      content: [{ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }],
-      isError: false,
-    }])
+      // 构造指向 brain 外部的软链，必须被 realpathSync 拦截
+      const outsideSecret = join(root, 'secret.png')
+      writeFileSync(outsideSecret, Buffer.from([137, 80, 78, 71]))
+      const escapedLink = join(stepsDir, 'media_1.png')
+      symlinkSync(outsideSecret, escapedLink)
 
-    expect(turn.handleRequestPermission({
-      sessionId: sid,
-      options: [
-        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
-      ],
-      toolCall: {
-        toolCallId: 'tc-native-read',
-        name: 'read_file',
-        kind: 'read',
-        rawInput: { Path: `/tmp/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/1/media_0.png` },
-      },
-    })).toEqual({
-      outcome: { outcome: 'selected', optionId: 'deny' },
-    })
-    turn.dispose()
+      const mkReq = (pathValue: string, extra?: Partial<{ name: string; kind: string; locations: Array<{ path: string }> }>) => ({
+        sessionId: sid,
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+        ],
+        toolCall: {
+          toolCallId: `tc-${Math.random().toString(36).slice(2)}`,
+          name: extra?.name ?? 'read_file',
+          kind: (extra?.kind ?? 'read') as 'read',
+          rawInput: { Path: pathValue },
+          ...(extra?.locations ? { locations: extra.locations } : {}),
+        },
+      })
 
-    const pngBytes = new Uint8Array([137, 80, 78, 71])
-    const ref = { attachmentId: 'att-1', mediaType: 'image/png' as const, bytes: pngBytes.byteLength, width: 1, height: 1 }
-    const withImg = await buildToolResultContent(
-      [{ type: 'image', attachment: ref } as never],
-      {
-        supported: true,
-        readImage: async () => ({ ref, data: pngBytes }) as never,
-      },
-    )
-    expect(withImg).toEqual([{ type: 'image', data: Buffer.from(pngBytes).toString('base64'), mimeType: 'image/png' }])
+      // 1. 未回传过图片时必须拒绝
+      expect(matchOffloadedMediaRead(mkReq(mediaFile), {
+        sessionId: sid,
+        hasDeliveredImage: false,
+        allowedBrainRoots: [brainRoot],
+      })).toBeUndefined()
+
+      // 2. 本回合已回传图片：允许读取当前账号当前会话的 media_0.png
+      expect(matchOffloadedMediaRead(mkReq(`file://${mediaFile}`), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      })).toBe(mediaFile)
+
+      // 3. Windows file:///C:/... URI 合法路径匹配
+      const winBrain = 'C:\\Users\\demo\\.gemini\\antigravity-cli\\brain'
+      expect(matchOffloadedMediaRead(
+        mkReq(`file:///C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [winBrain] },
+      )).toBe(`C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`)
+
+      // 4. 跨会话 / 跨账号 / 路径穿越 / 软链逃逸 / 非只读工具 / 多路径夹带一律拒绝
+      expect(matchOffloadedMediaRead(
+        mkReq(join(brainRoot, 'other-sess', '.system_generated', 'steps', '2', 'media_0.png')),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [join(root, 'other-account', 'brain')] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(join(stepsDir, '..', '..', '..', '..', 'secret.png')),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(escapedLink),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile, { name: 'write_file', kind: 'edit' }),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile, { locations: [{ path: outsideSecret }] }),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+      )).toBeUndefined()
+
+      // 5. PromptTurn 端到端门控：回图前拒绝，回图后放行 offload media、仍拒绝普通工作区文件
+      const pending = new Set<string>(['call-img'])
+      const offloadedAllowed: string[] = []
+      const turn = new PromptTurn(sid, {
+        link: { prompt: () => new Promise(() => undefined), cancel: async () => undefined } as never,
+        bridge: {
+          hasPending: (id: string) => pending.has(id),
+          deliverResults: async () => { pending.clear() },
+          exposedToolSchemas: () => [],
+          exposedToolNames: () => [],
+        } as never,
+        bridgeOwner: 'owner-img',
+        promptTimeoutMs: 60_000,
+        parkSettleMs: 5,
+        allowedBrainRoots: [brainRoot],
+        onOffloadedMediaPermission: (p) => offloadedAllowed.push(p),
+        onTerminate: () => undefined,
+      })
+
+      expect(turn.handleRequestPermission(mkReq(mediaFile))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+
+      await turn.deliverToolResults([{
+        callId: 'call-img',
+        text: 'image returned',
+        content: [{ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }],
+        isError: false,
+      }])
+
+      expect(turn.handleRequestPermission(mkReq(mediaFile))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow' },
+      })
+      expect(offloadedAllowed).toEqual([mediaFile])
+      expect(turn.handleRequestPermission(mkReq(outsideSecret))).toEqual({
+        outcome: { outcome: 'selected', optionId: 'deny' },
+      })
+      turn.dispose()
+
+      // 6. buildToolResultContent 含图时自动附带 OFFLOADED_MEDIA_HINT_TEXT 引导
+      const pngBytes = new Uint8Array([137, 80, 78, 71])
+      const ref = { attachmentId: 'att-1', mediaType: 'image/png' as const, bytes: pngBytes.byteLength, width: 1, height: 1 }
+      const withImg = await buildToolResultContent(
+        [{ type: 'image', attachment: ref } as never],
+        {
+          supported: true,
+          readImage: async () => ({ ref, data: pngBytes }) as never,
+        },
+      )
+      expect(withImg).toEqual([
+        { type: 'image', data: Buffer.from(pngBytes).toString('base64'), mimeType: 'image/png' },
+        { type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT },
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('fetchAgyUsage invokes `agy usage --json` directly without legacy fallback and classifies stdout sign-in errors', async () => {

@@ -10,6 +10,8 @@ import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import { AgentLink, AGY_CLIENT_INFO, agentStreamFromSubprocess } from '../../src/protocol/agent-link.js'
 import type { AgentLink as AgentLinkType, AgentLinkHandlers } from '../../src/protocol/agent-link.js'
 import { buildOtelSubprocessEnv } from '../../src/bridge/otel-receiver.js'
+import { resolveAgentArgs } from '../../src/runtime/binary.js'
+import { ensureManagedCustomAgent } from '../../src/runtime/custom-agent.js'
 import { AntigravityAcpAdapter } from '../../src/session/adapter.js'
 import { CatalogStore } from '../../src/session/catalog-store.js'
 import { createFileSessionStore } from '../../src/session/session-store.js'
@@ -61,7 +63,8 @@ export async function createRealAdapter(
     signal?.throwIfAborted()
     if (activeLink && !activeLink.closed) return activeLink
     const otel = await adapterRef?.ensureOtelConfig().catch(() => undefined)
-    const child = spawn(REAL_ADAPTER_BIN, ['acp'], {
+    const managedAgent = await ensureManagedCustomAgent(cacheDir)
+    const child = spawn(REAL_ADAPTER_BIN, resolveAgentArgs(undefined, { managedAgent }), {
       cwd: options.cwd ?? process.cwd(),
       env: {
         ...process.env,

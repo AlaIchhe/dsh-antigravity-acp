@@ -2927,4 +2927,85 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     await adapter.dispose()
     await store.close()
   })
+
+  it('Issue #15 tail-end guards: cold-start empty cache unions CLI models once and discoverModels retires poisoned link on shrinkage', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-issue15-tail-'))
+    dirs.push(cacheDir)
+
+    // 1. 全新环境无 catalog.json，首次被动 ACP 观测仅返回残缺 2 个家族时，
+    //    listAllModels 自动单飞补拉一次 CLI 模型清单补全并集，避免首启即锁定残缺目录。
+    let cliLoads = 0
+    const coldCatalog = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => {
+        cliLoads += 1
+        return [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+          { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['high', 'xhigh'] },
+          { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', tiers: ['low', 'high'] },
+        ]
+      },
+    })
+    coldCatalog.observeConfigOptions([
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-hydrogen',
+        options: [
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+          { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+      },
+    ], { authoritative: false })
+    const unioned = await coldCatalog.listAllModels('antigravity-acp')
+    expect(unioned.map((m) => m.id)).toEqual(['gemini-4-hydrogen', 'claude-opus-5-5', 'gemini-4-neon'])
+    expect(cliLoads).toBe(1)
+
+    // 2. discoverModels 探针观测到常驻进程目录收缩时，主动调用 retireLink 优雅退位污染进程
+    let retiredCount = 0
+    const shrinkCatalog = new CatalogStore({ cacheDir: mkdtempSync(join(tmpdir(), 'agy-disc-shrink-')) })
+    shrinkCatalog.observeConfigOptions([
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-neon',
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+        ],
+      },
+    ], { authoritative: true })
+    const poisonedLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      newSession: async () => ({
+        sessionId: 'probe-shrink',
+        configOptions: [{
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gemini-4-hydrogen',
+          options: [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+        }],
+      }),
+      closeSession: async () => undefined,
+      close: async () => undefined,
+    } as unknown as AgentLink
+    const probeAdapter = new AntigravityAcpAdapter({
+      catalog: shrinkCatalog,
+      getLink: async () => poisonedLink,
+      recycleLink: async () => undefined,
+      retireLink: async (link) => { if (link === poisonedLink) retiredCount += 1 },
+      readSettings: () => ({ idleRecycleMs: 0 }),
+    })
+    const visible = await probeAdapter.discoverModels()
+    expect(visible.map((m) => m.id)).toContain('gemini-4-neon')
+    expect(retiredCount).toBe(1)
+    await probeAdapter.dispose()
+  })
 })

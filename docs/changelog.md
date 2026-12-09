@@ -4,6 +4,21 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.14 · 2026-12-09（托管最小 CustomAgent 裁剪、双重锁死修复 #13、adapter 薄外观拆分与 #15 收尾）
+
+- **优化：插件托管最小 CustomAgent（`dsh-bridge`）剔除默认提示与冲突原生工具**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/index.ts](../src/index.ts)）：
+  - 在插件私有缓存目录 `<cacheDir>/managed-agent/.agents/` 幂等落盘声明 `excludeDefaultComponents: true`、`mainAgent: true`、`subagent: false`、`inheritCustomizations: false`、`inheritMcp: false` 的最小 `agent.md`，启动 `agy acp` 时经 `--add-dir` + `--agent dsh-bridge` 零侵入用户工作区挂载（若用户在 `extraArgs` 显式传入 `--agent` 则完全尊重用户覆写；落盘异常自动降级回默认 agent）；
+  - 实测在 `agy 1.5.26` 上彻底剔除写/执行/搜索/子智能体/Swarm 等 14+ 个内置工具与冗长默认提示段，首轮 `inputTokens` 从 `9,596` 降至 ~`751`（-92%），同时消除 `not supported by the default agent yet` 警告，并完整保持 MCP 直出、`_meta.antigravity.systemPrompt.append` 及跨进程 `session/resume` / `session/fork`。
+- **修复：MCP 工具回传图片被 `agy` 无条件 offload 导致模型不可见（#13），并通过 `PreToolUse` `force_ask` 彻底封堵工作区内原生 `read_file` 免审旁路**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/permission.ts](../src/session/permission.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[docs/claims.md](../docs/claims.md)）：
+  - 实测拆解 `transcript_full.jsonl` 纠偏 #43：`providerToolWrapper.offloadMedia` 无论小图或大图均无条件落盘，MCP 对应的 `GENERIC` step 始终 `hasMedia: false`；
+  - `dsh-bridge` 仅保留只读 `tools: [read_file]` 并挂载 `PreToolUse` hook（`matcher: "read_file|view_file"` → `{"decision":"force_ask"}`），强制工作区内/外及 `brain` 目录下的所有原生 `read_file`/`view_file` 一律进入 ACP `session/request_permission`；
+  - 恢复四重锁死的 `matchOffloadedMediaRead` 白名单（本回合已回图门控 + 仅 `read_file`/`view_file` + POSIX/Windows `file:///C:/...` 规范化与多候选路径一致性 + `realpathSync` 锁死当前账号当前 `acpSessionId` 的 `brain/<sid>/.system_generated/steps/<N>/media_*` 防穿越/防软链）及 `OFFLOADED_MEDIA_HINT_TEXT` 引导提示。
+- **重构：`adapter.ts` 拆回薄外观并补齐 #15 残余盲区与关闭/恢复竞态**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/turn-registry.ts](../src/session/turn-registry.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/catalog-store.ts](../src/session/catalog-store.ts)）：
+  - 将膨胀至 1,552 行的 `adapter.ts` 瘦身至 645 行，拆出 `TurnRegistry`（收拢 5 张并发状态表）与 `SessionLifecycleService`（统一 `new`/`resume`/`fork` 生命周期与模型缺失自愈冷却）；
+  - `SessionLifecycleService` 追踪在途异步 `session/close`（`#pendingCloses`），同 `sessionId` 紧接着 `session/resume` 前先等待关闭完成，消除同进程 `releaseConversation` → 立即 `resume` 偶发撞 `Session not found (-32002)` 的竞态；
+  - 补齐 #15 两个收尾场景：`CatalogStore` 在全新无磁盘缓存环境首次观测后单飞补拉一次 `agy models` 做并集防首启残缺；`discoverModels()` 观测到目录收缩时主动优雅退位污染链路。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #43（纠偏）、#51–#54；补齐 #13 四重白名单、托管 hook 与 #15 收尾单测；`npm run check`（15 套件 160/160，含 `tests/real-session-core.test.ts` 7/7）、`AGY_REAL_ACP=1` 集成套件及生产 `dist/` 大图 offload 端到端闭环均在本机 `agy 1.5.26` 全绿通过。
+
 ## 1.3.13 · 2026-12-08（适配 `agy 1.5.26` 默认 MCP 懒加载与修复 #15 模型目录收缩自愈及映射保护）
 
 - **适配：`agy 1.5.26` 默认 MCP 懒加载与 `mcpCapabilities.http` 协议门禁统一**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/protocol/agent-link.ts](../src/protocol/agent-link.ts)、[docs/claims.md](../docs/claims.md)）：

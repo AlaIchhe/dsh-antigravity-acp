@@ -36,14 +36,27 @@ function hasFlag(args: readonly string[], names: readonly string[]): boolean {
   return args.some((arg) => names.some((name) => arg === name || arg.startsWith(`${name}=`)))
 }
 
+export interface ResolveAgentArgsOptions {
+  /** 可选：挂载插件托管的最小 CustomAgent（用户未显式传 `--agent` 时自动附加 `--add-dir` 与 `--agent`）。 */
+  managedAgent?: {
+    readonly rootDir: string
+    readonly agentName: string
+  }
+}
+
 /**
  * 构造 `agy acp` 启动参数：
  * - 若 `extraArgs` 首位已是 `acp` 则不重复拼接；
  * - 默认追加 `--disable-telemetry` 与 `--include-default-customizations=false`
  *   （关闭后台遥测与 Antigravity 内置 skill/定制注入，释放 customization 预算并避免提示词冲突）；
+ * - 当提供 `options.managedAgent` 且用户未显式传入 `--agent` 时，自动附加
+ *   `--add-dir <rootDir> --agent <agentName>` 以启用 `excludeDefaultComponents: true` 裁剪；
  * - 若用户在 `extraArgs` 中已显式指定同名 flag，则尊重用户配置不覆盖。
  */
-export function resolveAgentArgs(extraArgs?: readonly string[]): string[] {
+export function resolveAgentArgs(
+  extraArgs?: readonly string[],
+  options?: ResolveAgentArgsOptions,
+): string[] {
   const extra = extraArgs ?? []
   const base = extra[0] === 'acp' ? [...extra] : ['acp', ...extra]
   const out = [...base]
@@ -52,6 +65,9 @@ export function resolveAgentArgs(extraArgs?: readonly string[]): string[] {
   }
   if (!hasFlag(base, ['--include-default-customizations'])) {
     out.push(DEFAULT_ACP_FLAGS[1])
+  }
+  if (options?.managedAgent && !hasFlag(base, ['--agent'])) {
+    out.push('--add-dir', options.managedAgent.rootDir, '--agent', options.managedAgent.agentName)
   }
   return out
 }

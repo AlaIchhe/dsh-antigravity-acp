@@ -27,11 +27,13 @@ export const MID_TURN_EVENTS_OPEN = '<dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_CLOSE = '</dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_NOTICE_TEXT = '以下是本步工具执行期间 DSH 投递的宿主事件与上下文通知（例如子智能体完成汇报、后台任务结果、技能内容或环境更新），它们并非上述工具自身的返回内容，请一并阅读并处理：'
 
+export const OFFLOADED_MEDIA_HINT_TEXT = '[DSH 图像查看提示：仅当你无法直接看到图像像素且结果被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，才调用原生 `read_file` 只读打开该落盘图片路径查看像素，不要重复调用 DSH `read_image`。]'
+
 export const TOOL_POLICY_TEXT = [
   '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
   '- 随本会话提供的工具列表就是你的工具入口；读写文件、执行命令、搜索代码请一律使用它们，它们与 DSH 的权限与审计一致。',
-  '- agy 的原生工具（read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name / search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。',
-  '- 不要反复索要原生能力，一律改用等价的随会话工具完成。',
+  '- agy 的原生工具（read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name / search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。唯一例外：当随会话 MCP 工具返回的图片未直接可见且被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，允许调用原生 `read_file` 只读查看该落盘图片路径以获取像素。',
+  '- 不要反复索要原生能力；除上述落盘图片只读例外外，一律改用等价的随会话工具完成。',
   '- 随会话 MCP 工具由 DSH 审批和执行，结果会在当前 ACP prompt 内返回；isError=true 的拒绝/失败是权威结果，不要绕过审批或重复执行。',
   '- ACP 权限拒绝可能发生在插件转交 DSH 之前。仅凭 Denied by user 或 pre-tool hook 文本，不能断言 DSH 全局禁用了工具，也不能建议关闭沙箱或审批。请明确报告拒绝来源尚未核实。',
 ].join('\n')
@@ -354,12 +356,14 @@ export async function buildToolResultContent(
   options: ImageContentOptions,
 ): Promise<CallToolResult['content']> {
   const content: CallToolResult['content'] = []
+  let hasImage = false
   for (const block of blocks) {
     if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
     if (block.type === 'image') {
       const image = await imageContent(block, options)
       if (image.type === 'image') {
         content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
+        hasImage = true
       } else if (image.type === 'text') {
         content.push({ type: 'text', text: image.text })
       }
@@ -369,6 +373,7 @@ export async function buildToolResultContent(
       throw new LlmError(`工具结果包含尚不支持的内容类型：${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
     }
   }
+  if (hasImage) content.push({ type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT })
   return content
 }
 
@@ -388,6 +393,7 @@ export async function buildMidTurnHostContent(
     type: 'text',
     text: `${MID_TURN_EVENTS_OPEN}\n${MID_TURN_EVENTS_NOTICE_TEXT}\n${encoded}\n${MID_TURN_EVENTS_CLOSE}`,
   }]
+  let hasImage = false
   for (const message of messages) {
     for (const block of message.content) {
       if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
@@ -395,6 +401,7 @@ export async function buildMidTurnHostContent(
         const image = await imageContent(block, options)
         if (image.type === 'image') {
           content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
+          hasImage = true
         } else if (image.type === 'text') {
           content.push({ type: 'text', text: image.text })
         }
@@ -403,5 +410,6 @@ export async function buildMidTurnHostContent(
       }
     }
   }
+  if (hasImage) content.push({ type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT })
   return content
 }

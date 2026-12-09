@@ -31,6 +31,7 @@ import {
   resolveAgentArgs,
 } from './binary.js'
 import type { RuntimeDirectory } from './binary.js'
+import { ensureManagedCustomAgent } from './custom-agent.js'
 import { describeLowIntegrity, isLowIntegrityTarget } from './integrity.js'
 import { ProxyConfigError, resolveProxy } from './proxy.js'
 import { redactSensitiveText } from './redact.js'
@@ -41,12 +42,17 @@ export { AGY_CLIENT_CAPABILITIES }
 
 export interface AcpRuntimeLog {
   info(message: string): void
+  warn?(message: string, error?: unknown): void
 }
 
 export interface AcpRuntimeManagerOptions {
   subprocess: SubprocessRuntime
   readConfig: () => AntigravityHostConfig
   resolveAccount: () => ResolvedAccount
+  /** 插件缓存根目录（用于存放托管最小 CustomAgent 配置，绝不写入用户工作区）。 */
+  cacheDir?: string
+  /** 仅测试或显式关闭托管 CustomAgent 时设为 true。 */
+  disableManagedAgent?: boolean
   /** 判断指定链路是否仍有在途对话；切换账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
   /** 启动受管 ACP 进程前准备本地 loopback OTel `/v1/traces` 接收端点（失败时降级省略，不阻塞启动）。 */
@@ -328,8 +334,20 @@ export class AcpRuntimeManager {
       launchSignal.throwIfAborted()
       const otel = await this.#options.resolveOtelConfig?.().catch(() => undefined)
       launchSignal.throwIfAborted()
+      let managedAgent: { readonly rootDir: string; readonly agentName: string } | undefined
+      if (!this.#options.disableManagedAgent) {
+        try {
+          managedAgent = await ensureManagedCustomAgent(this.#options.cacheDir)
+        } catch (error) {
+          this.#options.log?.warn?.('antigravity-acp: 准备托管 CustomAgent 失败，将回退到默认 agent 启动', error)
+        }
+      }
+      launchSignal.throwIfAborted()
       directory = await createRuntimeDirectory()
-      const extraArgs = [...resolveAgentArgs(config.extraArgs), ...isolationArgsForAccount(account.dir)]
+      const extraArgs = [
+        ...resolveAgentArgs(config.extraArgs, managedAgent ? { managedAgent } : undefined),
+        ...isolationArgsForAccount(account.dir),
+      ]
       handle = launchAcpAgent(this.#options.subprocess, {
         executable: binary.executablePath,
         extraArgs,

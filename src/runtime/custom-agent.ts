@@ -1,0 +1,113 @@
+/**
+ * 插件托管的最小官方 CustomAgent 配置（agy 1.2.1+ / ACP 1.5+）。
+ *
+ * 背景（见 docs/claims.md #12、#43、#51、#54）：
+ * - 官方 `agy acp` 默认 agent 暂不支持 `_meta.disableBuiltInTools`，会向每轮请求注入约 9,000 tokens
+ *   的默认系统提示与 14+ 个内置原生工具（write_file/edit_file/run_command/search_web/swarm 等）；
+ * - 通过在插件私有缓存目录下落盘声明 `excludeDefaultComponents: true` 的最小 `agent.md`，
+ *   并以官方 `--add-dir <dir> --agent dsh-bridge` 启动 `agy acp`，可零侵入用户工作区地剔除
+ *   全部默认提示段与写/执行/搜索/子智能体内置工具，仅保留 `read_file` 用于 Issue #13 场景回读
+ *   `agy` 无条件落盘的 MCP 工具图片（`brain/<sessionId>/.system_generated/steps/<N>/media_*`）；
+ * - 同时通过同目录 `hooks.json` 挂载官方 `PreToolUse` hook（`matcher: "read_file|view_file"`，
+ *   输出 `{"decision":"force_ask"}`），强制所有原生 `read_file`/`view_file`（含工作区内文件与
+ *   `brain` 目录）一律进入 ACP `session/request_permission`，统一由插件侧四重锁死的
+ *   `matchOffloadedMediaRead` 审决，彻底消除免审旁路读取风险。
+ */
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { resolveCacheDir } from './binary.js'
+
+export const MANAGED_CUSTOM_AGENT_NAME = 'dsh-bridge'
+export const MANAGED_CUSTOM_AGENT_DIRNAME = 'managed-agent'
+
+export const MANAGED_CUSTOM_AGENT_MARKDOWN = [
+  '---',
+  `name: ${MANAGED_CUSTOM_AGENT_NAME}`,
+  'description: Minimal DeepSeek Harness bridge agent with default prompt sections excluded and read_file strictly gated by PreToolUse hook',
+  'mainAgent: true',
+  'subagent: false',
+  'excludeDefaultComponents: true',
+  'inheritCustomizations: false',
+  'inheritMcp: false',
+  'tools:',
+  '  - read_file',
+  'hooks:',
+  '  - ../../hooks.json',
+  '---',
+  'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
+  '',
+].join('\n')
+
+export const MANAGED_FORCE_ASK_HOOK_SCRIPT = 'process.stdout.write(\'{"decision":"force_ask"}\\n\')\n'
+
+export function buildManagedHooksJson(nodeExecutable: string = process.execPath): string {
+  const payload = {
+    'dsh-read-gate': {
+      PreToolUse: [
+        {
+          matcher: 'read_file|view_file',
+          hooks: [
+            {
+              type: 'command',
+              command: `${JSON.stringify(nodeExecutable)} ./hooks/force-ask.mjs`,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+    },
+  }
+  return `${JSON.stringify(payload, null, 2)}\n`
+}
+
+export interface ManagedCustomAgentProfile {
+  /** 传给 `agy acp --add-dir` 的插件托管根目录（绝不落盘到用户项目目录）。 */
+  readonly rootDir: string
+  /** 传给 `agy acp --agent` 的自定义 Agent 名称。 */
+  readonly agentName: string
+  /** 实际落盘的 `agent.md` 绝对路径。 */
+  readonly agentFile: string
+  /** 实际落盘的 `hooks.json` 绝对路径。 */
+  readonly hooksFile: string
+  /** 实际落盘的 `force-ask.mjs` 绝对路径。 */
+  readonly hookScriptFile: string
+}
+
+async function writeIfChanged(filePath: string, content: string): Promise<void> {
+  const existing = await readFile(filePath, 'utf8').catch(() => undefined)
+  if (existing !== content) {
+    await writeFile(filePath, content, { encoding: 'utf8', mode: 0o600 })
+  }
+}
+
+/**
+ * 幂等准备插件托管的最小 `agent.md` 与 `PreToolUse` `force_ask` hook：
+ * - 位于 `<cacheDir>/managed-agent/.agents/` 下（目录权限 0700）；
+ * - 若内容已一致则跳过写入，避免多余磁盘 I/O 与 mtime 抖动。
+ */
+export async function ensureManagedCustomAgent(
+  cacheDir: string = resolveCacheDir(),
+  nodeExecutable: string = process.execPath,
+): Promise<ManagedCustomAgentProfile> {
+  const rootDir = join(cacheDir, MANAGED_CUSTOM_AGENT_DIRNAME)
+  const dotAgentsDir = join(rootDir, '.agents')
+  const agentDir = join(dotAgentsDir, 'agents', MANAGED_CUSTOM_AGENT_NAME)
+  const hooksDir = join(dotAgentsDir, 'hooks')
+  const agentFile = join(agentDir, 'agent.md')
+  const hooksFile = join(dotAgentsDir, 'hooks.json')
+  const hookScriptFile = join(hooksDir, 'force-ask.mjs')
+
+  await mkdir(agentDir, { recursive: true, mode: 0o700 })
+  await mkdir(hooksDir, { recursive: true, mode: 0o700 })
+  await writeIfChanged(hookScriptFile, MANAGED_FORCE_ASK_HOOK_SCRIPT)
+  await writeIfChanged(hooksFile, buildManagedHooksJson(nodeExecutable))
+  await writeIfChanged(agentFile, MANAGED_CUSTOM_AGENT_MARKDOWN)
+
+  return {
+    rootDir,
+    agentName: MANAGED_CUSTOM_AGENT_NAME,
+    agentFile,
+    hooksFile,
+    hookScriptFile,
+  }
+}
