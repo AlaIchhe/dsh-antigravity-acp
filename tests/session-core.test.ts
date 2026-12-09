@@ -25,7 +25,7 @@ import { AntigravityAcpAdapter, buildSessionMeta, classifyTurnOutcome } from '..
 import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
 import { findModelSelector, findThoughtLevelSelector, normalizeEffort } from '../src/session/model-router.js'
 import { describePermissionRequest, parsePermissionHandoff } from '../src/session/permission.js'
-import { SessionCoordinator, evaluateRecordContinuity } from '../src/session/session-coordinator.js'
+import { SessionCoordinator, evaluateCompactionForkSource, evaluateRecordContinuity } from '../src/session/session-coordinator.js'
 import {
   ContinuationState,
   ROUTE_FINGERPRINT_VERSION,
@@ -44,14 +44,19 @@ import {
 import { createFileSessionStore, pruneSessionMap, readSessionMap } from '../src/session/session-store.js'
 import type { SessionMapEntry } from '../src/session/session-store.js'
 import {
+  COMPACTION_SCOPE_CLOSE,
+  COMPACTION_SCOPE_OPEN,
   MID_TURN_EVENTS_CLOSE,
   MID_TURN_EVENTS_OPEN,
+  buildCompactionDeltaPrompt,
   buildFullPrompt,
   buildMidTurnHostContent,
+  currentRequestBlock,
   encodeMessage,
   hasPriorConversation,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
+  latestUserRequest,
 } from '../src/session/transcript.js'
 import { parsePromptTranscript } from './helpers/transcript-parser.js'
 import { AGY_TURN_ERROR, PromptTurn, describeUpstreamErrorNotice } from '../src/session/turn-runner.js'
@@ -3007,5 +3012,276 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(visible.map((m) => m.id)).toContain('gemini-4-neon')
     expect(retiredCount).toBe(1)
     await probeAdapter.dispose()
+  })
+
+  it('latestUserRequest selects schedule/im/webhook triggers instead of replaying stale user turns', () => {
+    const oldUser = createUserMessage({ content: [{ type: 'text', text: '发版' }], source: { kind: 'user' } })
+    const oldAssistant = createAssistantMessage({
+      content: [{ type: 'text', text: '已完成发版' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const scheduleMsg = {
+      role: 'user',
+      content: [{ type: 'text', text: '[SCHEDULE REMINDER BATCH]\ncheck releases' }],
+      source: { kind: 'schedule' },
+    } as unknown as RequestMessage
+    const reminderMsg = {
+      role: 'user',
+      content: [{ type: 'text', text: '<system-reminder>\ntime update\n</system-reminder>' }],
+      source: { kind: 'runtime-context' },
+    } as unknown as RequestMessage
+    expect(latestUserRequest([oldUser, oldAssistant, scheduleMsg, reminderMsg])).toBe(scheduleMsg)
+    const block = currentRequestBlock([oldUser, oldAssistant, scheduleMsg, reminderMsg])
+    expect(block?.type === 'text' ? block.text : '').toContain('[SCHEDULE REMINDER BATCH]')
+    expect(block?.type === 'text' ? block.text : '').not.toContain('发版')
+
+    const toolCallAssistant = createAssistantMessage({
+      content: [{ type: 'tool-call', id: ToolCallId('call-1'), name: 'read', arguments: '{}' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const toolResult = createToolResultMessage({
+      callId: ToolCallId('call-1'),
+      content: [{ type: 'text', text: 'ok' }],
+      isError: false,
+    })
+    expect(latestUserRequest([oldUser, toolCallAssistant, toolResult, reminderMsg])).toBe(oldUser)
+  })
+
+  it('PR #16: compaction (purpose=compaction) forks idle ACP session without 150 KB cold replay, re-injects systemPrompt, validates unseen tail/foreign replies, and falls back safely', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-pr16-compact-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, loadCliModels: async () => [] })
+    const sys = createSystemMessage('SYS_PROMPT_BASE')
+    const hugeUser = createUserMessage({ content: [{ type: 'text', text: `HUGE:${'x'.repeat(185_000)}` }], source: { kind: 'user' } })
+    const a1 = createAssistantMessage({
+      content: [{ type: 'text', text: 'reply:acp-new-1' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const compactCmd: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'COMPACTION_INSTRUCTION_PAYLOAD' }] }
+
+    // 1. 纯校验与范围锚点：保留近期尾巴时附带 <dsh-compaction-scope>；存在未见过增量消息或外源回复时必须拒绝分叉回退冷重放
+    const scopeBlocks = await buildCompactionDeltaPrompt([sys, hugeUser, a1, compactCmd], {
+      supported: false,
+      sourceSentCount: 5,
+    })
+    const scopeText = scopeBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    expect(scopeText).toContain(COMPACTION_SCOPE_OPEN)
+    expect(scopeText).toContain(COMPACTION_SCOPE_CLOSE)
+    expect(scopeText).toContain('reply:acp-new-1')
+    expect(scopeText).toContain('COMPACTION_INSTRUCTION_PAYLOAD')
+
+    const baseOpts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'ONE_SHOT_SYS',
+      messages: [sys, hugeUser],
+    }
+    const rec = {
+      sessionId: 'acp-new-1',
+      cwd: '/work',
+      sentCount: 2,
+      sentHash: prefixHash([sys, hugeUser]),
+      outputHash: outputHash(a1.content),
+      route: routeFingerprint(baseOpts),
+      routeBase: routeBaseFingerprint(baseOpts),
+      routeSystem: routeSystemFingerprint(baseOpts),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+    }
+    expect(evaluateCompactionForkSource(rec, { ...baseOpts, messages: [sys, hugeUser, a1, compactCmd] }, '/work').ok).toBe(true)
+    const unseenUser = createUserMessage({ content: [{ type: 'text', text: 'unseen follow-up' }], source: { kind: 'user' } })
+    expect(evaluateCompactionForkSource(rec, { ...baseOpts, messages: [sys, hugeUser, a1, unseenUser, compactCmd] }, '/work').ok).toBe(false)
+    const foreignAssistant = createAssistantMessage({
+      content: [{ type: 'text', text: 'from openai' }],
+      source: { provider: 'openai', model: 'gpt-5' },
+    })
+    expect(evaluateCompactionForkSource(rec, { ...baseOpts, messages: [sys, hugeUser, foreignAssistant, compactCmd] }, '/work').ok).toBe(false)
+
+    // 2. 端到端 Adapter 路径：长历史压缩走 session/fork（mcpServers=[] 且重注 systemPrompt.append）、不删源映射、连续二次压缩与 -32002 平滑回退
+    const opts: SessionConfigOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-neon',
+        options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'high',
+        options: [{ value: 'high', name: 'High' }],
+      },
+    ] as unknown as SessionConfigOption[]
+
+    let seq = 0
+    let activeHandlers: AgentLinkHandlers | undefined
+    let forkError: unknown
+    let supportsFork = true
+    const newCalls: string[] = []
+    const forkCalls: Array<{ sessionId: string; mcpServers: unknown[]; systemAppend?: string }> = []
+    const closedSessions: string[] = []
+    const cleanedEphemerals: string[] = []
+    const promptsBySession = new Map<string, string[]>()
+
+    const mockLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => supportsFork,
+      newSession: async () => {
+        const sessionId = `acp-new-${++seq}`
+        newCalls.push(sessionId)
+        return { sessionId, configOptions: opts }
+      },
+      forkSession: async (p: { sessionId: string; mcpServers: unknown[]; _meta?: { antigravity?: { systemPrompt?: { append?: string } } } }) => {
+        forkCalls.push({
+          sessionId: p.sessionId,
+          mcpServers: p.mcpServers,
+          systemAppend: p._meta?.antigravity?.systemPrompt?.append,
+        })
+        if (forkError) throw forkError
+        return { sessionId: `acp-fork-${++seq}`, configOptions: opts }
+      },
+      resumeSession: async (p: { sessionId: string }) => ({ sessionId: p.sessionId, configOptions: opts }),
+      setConfigOption: async () => ({ configOptions: opts }),
+      setMode: async () => ({}),
+      closeSession: async (sid: string) => { closedSessions.push(sid) },
+      cancel: async () => undefined,
+      prompt: async (p: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const text = p.prompt.map((b) => b.text ?? '').join('\n')
+        const list = promptsBySession.get(p.sessionId) ?? []
+        list.push(text)
+        promptsBySession.set(p.sessionId, list)
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `reply:${p.sessionId}` } },
+        } as never)
+        return { stopReason: 'end_turn' as const }
+      },
+    } as unknown as AgentLink
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return mockLink },
+      recycleLink: async () => undefined,
+      onEphemeralSessionClosed: (sid) => { cleanedEphemerals.push(sid) },
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    const run = async (callOpts: GenerateOptions) => {
+      let text = ''
+      let finishKind = ''
+      for await (const chunk of adapter.stream(callOpts)) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'text') text += chunk.block.text
+        if (chunk.type === 'finish') finishKind = chunk.reason.kind
+      }
+      return { text, finishKind }
+    }
+
+    const dshSid = 'dsh-long-session' as GenerateOptions['sessionId']
+    const turn1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'ONE_SHOT_SYS',
+      messages: [sys, hugeUser],
+      sessionId: dshSid,
+    })
+    expect(turn1.finishKind).toBe('stop')
+    expect(newCalls).toEqual(['acp-new-1'])
+
+    const comp1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'ONE_SHOT_SYS',
+      messages: [sys, hugeUser, a1, compactCmd],
+      sessionId: dshSid,
+      purpose: 'compaction',
+    })
+    expect(comp1.finishKind).toBe('stop')
+    expect(comp1.text).toBe('reply:acp-fork-2')
+    expect(forkCalls).toEqual([{ sessionId: 'acp-new-1', mcpServers: [], systemAppend: 'ONE_SHOT_SYS' }])
+    expect(newCalls).toEqual(['acp-new-1'])
+    expect((promptsBySession.get('acp-fork-2')?.[0] ?? '').length).toBeLessThan(2_000)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(closedSessions).toContain('acp-fork-2')
+    expect(cleanedEphemerals).toContain('acp-fork-2')
+    expect((await store.get('dsh-long-session::chat'))?.sessionId).toBe('acp-new-1')
+
+    const comp2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'ONE_SHOT_SYS',
+      messages: [sys, hugeUser, a1, compactCmd],
+      sessionId: dshSid,
+      purpose: 'compaction',
+    })
+    expect(comp2.finishKind).toBe('stop')
+    expect(newCalls).toEqual(['acp-new-1', 'acp-new-3'])
+    expect(forkCalls).toHaveLength(1)
+
+    const checkpoint = {
+      ...createUserMessage({ content: [{ type: 'text', text: '<compacted-summary>s</compacted-summary>' }], source: { kind: 'user' } }),
+      source: { kind: 'compact-checkpoint' },
+    } as unknown as RequestMessage
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'after compact' }], source: { kind: 'user' } })
+    const turn2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'ONE_SHOT_SYS',
+      messages: [sys, checkpoint, u2],
+      sessionId: dshSid,
+    })
+    expect(turn2.finishKind).toBe('stop')
+    expect(newCalls).toEqual(['acp-new-1', 'acp-new-3', 'acp-new-4'])
+
+    const a2 = createAssistantMessage({
+      content: [{ type: 'text', text: 'reply:acp-new-4' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    forkError = new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'Resource not found', {
+      jsonRpc: { code: -32002, message: 'Session not found' },
+    })
+    const comp3 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'ONE_SHOT_SYS',
+      messages: [sys, checkpoint, u2, a2, compactCmd],
+      sessionId: dshSid,
+      purpose: 'compaction',
+    })
+    expect(comp3.finishKind).toBe('stop')
+    expect(forkCalls).toHaveLength(2)
+    expect((await store.get('dsh-long-session::chat'))?.sessionId).toBe('acp-new-4')
+
+    forkError = undefined
+    supportsFork = false
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'follow-up' }], source: { kind: 'user' } })
+    const turn3 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'ONE_SHOT_SYS',
+      messages: [sys, checkpoint, u2, a2, u3],
+      sessionId: dshSid,
+    })
+    expect(turn3.finishKind).toBe('stop')
+    expect(turn3.text).toBe('reply:acp-new-4')
+
+    await adapter.dispose()
+    await store.close()
   })
 })

@@ -34,6 +34,7 @@ import {
   toolsDigest,
 } from './session-reuse.js'
 import type { SessionMapEntry, SessionStore } from './session-store.js'
+import { lastAssistantFromOtherProvider } from './transcript.js'
 
 export interface LiveSession {
   key: string
@@ -194,10 +195,90 @@ export function evaluateRecordContinuity(
     : { ok: true, needsConfigUpdate }
 }
 
+export interface CompactionForkSource {
+  readonly sessionId: string
+  readonly sentCount: number
+  readonly needsConfigUpdate: boolean
+  readonly warmContextTokens?: number
+}
+
+/**
+ * 纯校验函数：判断指定源会话记录是否可安全用于 `purpose === 'compaction'` 的临时 `session/fork`。
+ * 只做只读安全性校验，绝不改动或删除源会话映射；任一条件不满足均由调用方平滑回退冷重放。
+ */
+export function evaluateCompactionForkSource(
+  record: EvaluatedRecord,
+  options: GenerateOptions,
+  cwd: string,
+  currentAccountId?: string,
+):
+  | { ok: true; source: CompactionForkSource }
+  | { ok: false; reason: string } {
+  if (record.inFlight === true) {
+    return { ok: false, reason: '源会话仍在途，跳过压缩分叉' }
+  }
+  if (record.cwd !== cwd) {
+    return { ok: false, reason: '源会话工作目录已变化' }
+  }
+  if (record.routeVersion !== ROUTE_FINGERPRINT_VERSION) {
+    return { ok: false, reason: '源会话路由指纹版本不匹配' }
+  }
+  if (currentAccountId !== undefined && record.accountId !== undefined && record.accountId !== currentAccountId) {
+    return { ok: false, reason: '当前账号已切换' }
+  }
+  let needsConfigUpdate = false
+  if (record.route !== routeFingerprint(options)) {
+    const sameBase = record.routeBase !== undefined && record.routeBase === routeBaseFingerprint(options)
+    const sameSystem = record.routeSystem !== undefined && record.routeSystem === routeSystemFingerprint(options)
+    if (!sameBase && !sameSystem) {
+      return { ok: false, reason: '源会话 provider 或系统提示已变化' }
+    }
+    needsConfigUpdate = true
+  }
+  if (record.sentCount <= 0 || options.messages.length < 2) {
+    return { ok: false, reason: '压缩消息不足，直接走冷重放' }
+  }
+  const trailing = options.messages[options.messages.length - 1]
+  if (!trailing || trailing.role !== 'user') {
+    return { ok: false, reason: '压缩请求末尾缺少用户指令消息' }
+  }
+  const shadowedPrefix = options.messages.slice(0, -1)
+  if (lastAssistantFromOtherProvider(shadowedPrefix, options.provider)) {
+    return { ok: false, reason: '压缩前缀包含其它 provider 的最新回复' }
+  }
+  if (shadowedPrefix.length >= record.sentCount) {
+    const exactPrefix = prefixMatches(shadowedPrefix, record.sentCount, record.sentHash)
+    const matchedOffset = exactPrefix ? record.sentCount : resolveDeveloperRetirementOffset(shadowedPrefix, record)
+    if (matchedOffset === undefined) {
+      return { ok: false, reason: '压缩前缀与源会话历史不连续' }
+    }
+    const extra = shadowedPrefix.slice(matchedOffset)
+    if (extra.length > 0) {
+      const onlyMatchingReply = extra.every((m) => m.role === 'assistant')
+        && (record.outputHash === undefined || outputMatches(extra, record.outputHash))
+      if (!onlyMatchingReply) {
+        return { ok: false, reason: '压缩前缀包含源会话未见过的增量消息' }
+      }
+    }
+  }
+  const warmContextTokens = warmContextTokensFromRecord(record)
+  return {
+    ok: true,
+    source: {
+      sessionId: record.sessionId,
+      sentCount: record.sentCount,
+      needsConfigUpdate,
+      ...(warmContextTokens === undefined ? {} : { warmContextTokens }),
+    },
+  }
+}
+
 export class SessionCoordinator {
   readonly #live = new Map<string, LiveSession>()
   /** 记录刚因首轮上游错误或连续失败主动清理掉失效 ACP 会话的键，允许下一次明确以全新会话重试。 */
   readonly #recoverableFreshResets = new Set<string>()
+  /** 记录已完成一次压缩、等待下一轮聊天 `reset-fresh` 重建 ACP 会话的键，防止背靠背二次压缩误分叉过期源会话。 */
+  readonly #compactionPendingReset = new Set<string>()
   readonly #cwd: string
   #store: SessionStore | undefined
 
@@ -215,6 +296,52 @@ export class SessionCoordinator {
       if (item.sessionId === sessionId) return item
     }
     return undefined
+  }
+
+  /**
+   * 为 `purpose === 'compaction'` 只读解析可安全分叉的源 ACP 会话。
+   * 无论命中与否，绝不修改或删除源会话的内存句柄与磁盘映射。
+   */
+  async resolveCompactionForkSource(input: {
+    sourceKey: string
+    options: GenerateOptions
+    resumeEnabled: boolean
+    currentAccountId?: string
+    currentAccountRevision?: number
+  }): Promise<
+    | { ok: true; source: CompactionForkSource }
+    | { ok: false; reason: string }
+  > {
+    const { sourceKey, options, resumeEnabled, currentAccountId, currentAccountRevision } = input
+    if (this.#compactionPendingReset.has(sourceKey)) {
+      return { ok: false, reason: '源会话已压缩待下一轮重建，跳过再次分叉' }
+    }
+    const live = this.#live.get(sourceKey)
+    if (live) {
+      if (
+        currentAccountId !== undefined
+        && live.accountId === currentAccountId
+        && currentAccountRevision !== undefined
+        && live.accountRevision !== undefined
+        && live.accountRevision !== currentAccountRevision
+      ) {
+        return { ok: false, reason: '当前账号已重新登录' }
+      }
+      return evaluateCompactionForkSource(live, options, this.#cwd, currentAccountId)
+    }
+    if (!resumeEnabled) {
+      return { ok: false, reason: 'resumeSessions 未开启且无内存源会话' }
+    }
+    const entry = await this.#store?.get(sourceKey)
+    if (!entry) {
+      return { ok: false, reason: '没有可分叉的源会话映射' }
+    }
+    return evaluateCompactionForkSource(entry, options, this.#cwd, currentAccountId)
+  }
+
+  /** 标记源会话已完成一次压缩摘要，在下一轮主会话新建/恢复前不再复用旧源会话分叉。 */
+  markCompactionPendingReset(sourceKey: string): void {
+    this.#compactionPendingReset.add(sourceKey)
   }
 
   /**
@@ -402,6 +529,7 @@ export class SessionCoordinator {
     accountRevision?: number
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
+    this.#compactionPendingReset.delete(input.key)
     const core = coreMessages(input.options.messages)
     const live: LiveSession = {
       key: input.key,
@@ -682,6 +810,7 @@ export class SessionCoordinator {
   drop(key: string, deletePersisted: boolean, options?: { allowFreshRetry?: boolean }): LiveSession | undefined {
     const live = this.#live.get(key)
     this.#live.delete(key)
+    this.#compactionPendingReset.delete(key)
     if (deletePersisted) this.#store?.delete(key)
     if (options?.allowFreshRetry === true) this.#recoverableFreshResets.add(key)
     else this.#recoverableFreshResets.delete(key)
@@ -704,6 +833,7 @@ export class SessionCoordinator {
     const all = [...this.#live.values()]
     this.#live.clear()
     this.#recoverableFreshResets.clear()
+    this.#compactionPendingReset.clear()
     return all
   }
 }

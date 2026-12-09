@@ -12,6 +12,10 @@
  *   输出 `{"decision":"force_ask"}`），强制所有原生 `read_file`/`view_file`（含工作区内文件与
  *   `brain` 目录）一律进入 ACP `session/request_permission`，统一由插件侧四重锁死的
  *   `matchOffloadedMediaRead` 审决，彻底消除免审旁路读取风险。
+ * - 结合 `agy 1.5.27+` 对“无静态权限资源工具”生效的 `PreToolUse` 修复，额外为 `dsh-bridge`
+ *   残余的 3 个内置工具（`manage_task` / `list_resources` / `read_resource`）挂载显式
+ *   `{"decision":"deny"}` hook（上游 `CompileToolMatcher` 自动加 `\A(?:...)\z` 全串锚定，
+ *   不会误伤 `mcp_dsh-tools_*` 桥工具）。
  */
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -40,6 +44,9 @@ export const MANAGED_CUSTOM_AGENT_MARKDOWN = [
 
 export const MANAGED_FORCE_ASK_HOOK_SCRIPT = 'process.stdout.write(\'{"decision":"force_ask"}\\n\')\n'
 
+export const MANAGED_DENY_NATIVE_HOOK_SCRIPT =
+  'process.stdout.write(\'{"decision":"deny","reason":"Native agy tool is disabled in DSH; use DSH session tools instead."}\\n\')\n'
+
 export function buildManagedHooksJson(nodeExecutable: string = process.execPath): string {
   const payload = {
     'dsh-read-gate': {
@@ -50,6 +57,16 @@ export function buildManagedHooksJson(nodeExecutable: string = process.execPath)
             {
               type: 'command',
               command: `${JSON.stringify(nodeExecutable)} ./hooks/force-ask.mjs`,
+              timeout: 5,
+            },
+          ],
+        },
+        {
+          matcher: 'manage_task|list_resources|read_resource',
+          hooks: [
+            {
+              type: 'command',
+              command: `${JSON.stringify(nodeExecutable)} ./hooks/deny-native.mjs`,
               timeout: 5,
             },
           ],
@@ -71,6 +88,8 @@ export interface ManagedCustomAgentProfile {
   readonly hooksFile: string
   /** 实际落盘的 `force-ask.mjs` 绝对路径。 */
   readonly hookScriptFile: string
+  /** 实际落盘的 `deny-native.mjs` 绝对路径。 */
+  readonly denyHookScriptFile: string
 }
 
 async function writeIfChanged(filePath: string, content: string): Promise<void> {
@@ -96,10 +115,12 @@ export async function ensureManagedCustomAgent(
   const agentFile = join(agentDir, 'agent.md')
   const hooksFile = join(dotAgentsDir, 'hooks.json')
   const hookScriptFile = join(hooksDir, 'force-ask.mjs')
+  const denyHookScriptFile = join(hooksDir, 'deny-native.mjs')
 
   await mkdir(agentDir, { recursive: true, mode: 0o700 })
   await mkdir(hooksDir, { recursive: true, mode: 0o700 })
   await writeIfChanged(hookScriptFile, MANAGED_FORCE_ASK_HOOK_SCRIPT)
+  await writeIfChanged(denyHookScriptFile, MANAGED_DENY_NATIVE_HOOK_SCRIPT)
   await writeIfChanged(hooksFile, buildManagedHooksJson(nodeExecutable))
   await writeIfChanged(agentFile, MANAGED_CUSTOM_AGENT_MARKDOWN)
 
@@ -109,5 +130,6 @@ export async function ensureManagedCustomAgent(
     agentFile,
     hooksFile,
     hookScriptFile,
+    denyHookScriptFile,
   }
 }

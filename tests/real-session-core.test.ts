@@ -766,4 +766,63 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
     },
     300_000,
   )
+
+  it('forks idle ACP session for purpose=compaction without cold replay and keeps source session reusable (PR #16)', async () => {
+    const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!))
+    const sid = `real-compact-fork-${Date.now()}` as GenerateOptions['sessionId']
+    const effort = ReasoningEffortId('low')
+    const u1 = createUserMessage({
+      content: [{ type: 'text', text: '请记住唯一暗号 COMPACT-FORK-9821，只回复两个字：收到。' }],
+      source: { kind: 'user' },
+    })
+    const r1 = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      messages: [u1],
+    })
+    expect(r1.finishKind).toBe('stop')
+    await stack.sessionStore.flush()
+    const sourceSessionId = (await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId
+    expect(sourceSessionId).toBeTruthy()
+
+    const a1 = createAssistantMessage({
+      content: r1.blocks,
+      source: { provider: 'antigravity-acp', model: MODEL },
+    })
+    const compactCmd: RequestMessage = {
+      role: 'user',
+      content: [{ type: 'text', text: '用一句话总结我们的对话，必须保留原文中的唯一暗号。不要调用任何工具。' }],
+    }
+    const comp = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      purpose: 'compaction',
+      messages: [u1, a1, compactCmd],
+    })
+    expect(comp.finishKind).toBe('stop')
+    expect(comp.text).toContain('COMPACT-FORK-9821')
+    expect(stack.logs.some((line) => line.includes('forkedCompaction=true'))).toBe(true)
+
+    // 源会话映射完好无损，且可继续原位复用
+    await stack.sessionStore.flush()
+    expect((await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId).toBe(sourceSessionId)
+    const u2 = createUserMessage({
+      content: [{ type: 'text', text: '刚才的唯一暗号是什么？只输出暗号本身。' }],
+      source: { kind: 'user' },
+    })
+    const r2 = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      messages: [u1, a1, u2],
+    })
+    expect(r2.finishKind).toBe('stop')
+    expect(r2.text).toContain('COMPACT-FORK-9821')
+    expect(stack.logs.some((line) => line.includes('reused=true'))).toBe(true)
+  }, 180_000)
 })

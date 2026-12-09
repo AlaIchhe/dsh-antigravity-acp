@@ -26,6 +26,8 @@ export const CURRENT_REQUEST_CLOSE = '</dsh-current-request>'
 export const MID_TURN_EVENTS_OPEN = '<dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_CLOSE = '</dsh-mid-turn-events>'
 export const MID_TURN_EVENTS_NOTICE_TEXT = '以下是本步工具执行期间 DSH 投递的宿主事件与上下文通知（例如子智能体完成汇报、后台任务结果、技能内容或环境更新），它们并非上述工具自身的返回内容，请一并阅读并处理：'
+export const COMPACTION_SCOPE_OPEN = '<dsh-compaction-scope>'
+export const COMPACTION_SCOPE_CLOSE = '</dsh-compaction-scope>'
 
 export const OFFLOADED_MEDIA_HINT_TEXT = '[DSH 图像查看提示：仅当你无法直接看到图像像素且结果被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，才调用原生 `read_file` 只读打开该落盘图片路径查看像素，不要重复调用 DSH `read_image`。]'
 
@@ -128,12 +130,16 @@ export function encodeMessage(message: RequestMessage): string {
   return `${MESSAGE_OPEN_PREFIX}${message.role}${MESSAGE_OPEN_SUFFIX}${json}${MESSAGE_CLOSE}`
 }
 
+const DIRECT_REQUEST_SOURCE_KINDS = new Set(['user', 'schedule', 'im', 'webhook'])
+
 export function latestUserRequest(messages: readonly RequestMessage[]): RequestMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (!message || message.role !== 'user') continue
     const source = (message as { readonly source?: { readonly kind?: unknown } }).source
-    if (source === undefined || source.kind === 'user') return message
+    if (source === undefined || (typeof source.kind === 'string' && DIRECT_REQUEST_SOURCE_KINDS.has(source.kind))) {
+      return message
+    }
   }
   return undefined
 }
@@ -348,6 +354,59 @@ export async function buildDeltaPrompt(
 ): Promise<ContentBlock[]> {
   const content: ContentBlock[] = []
   await appendMessageContent(content, messages, options)
+  return content
+}
+
+function compactionAnchorPreview(message: RequestMessage): string {
+  const parts: string[] = []
+  for (const block of message.content) {
+    if (block.type === 'text' && block.text.trim().length > 0) parts.push(block.text.trim())
+    else if (block.type === 'tool-call') parts.push(`[tool-call:${block.name}]`)
+  }
+  const joined = parts.join(' ').replace(/\s+/g, ' ').trim()
+  if (joined.length <= 160) return joined
+  return `${joined.slice(0, 160)}…`
+}
+
+export interface CompactionDeltaOptions extends ImageContentOptions {
+  /** 源 ACP 会话已发送的消息数，用于判断宿主是否排除了近期保留尾巴。 */
+  sourceSentCount?: number
+}
+
+/**
+ * 为走 `session/fork` 免重放路径的 `purpose === 'compaction'` 构造轻量增量 prompt：
+ * - 不重放前面已存在于源 ACP 会话中的 150 KB+ 历史，只发送末尾压缩指令消息；
+ * - 若被压缩区间严格短于源会话已发消息数（宿主在压缩范围之外保留了近期尾巴），附带范围边界锚点提示，
+ *   避免摘要重复概括已被宿主原样保留的尾部对话。
+ */
+export async function buildCompactionDeltaPrompt(
+  messages: readonly RequestMessage[],
+  options: CompactionDeltaOptions,
+): Promise<ContentBlock[]> {
+  const trailing = messages[messages.length - 1]
+  if (!trailing) return []
+  const shadowedPrefix = messages.slice(0, -1)
+  const content: ContentBlock[] = []
+
+  if (options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount) {
+    let lastShadowed: RequestMessage | undefined
+    for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
+      const candidate = shadowedPrefix[i]
+      if (candidate && candidate.role !== 'system') {
+        lastShadowed = candidate
+        break
+      }
+    }
+    const anchor = lastShadowed ? compactionAnchorPreview(lastShadowed) : ''
+    const scopeLines = [
+      'This forked session already contains the full conversation history up to the latest turn.',
+      'The host is retaining the most recent tail messages verbatim AFTER the checkpoint, so condense ONLY the earlier span up through the cutoff message below (do not summarize messages after it):',
+      ...(anchor ? [`- Cutoff (${lastShadowed!.role}): ${anchor}`] : []),
+    ]
+    content.push(textBlock(`${COMPACTION_SCOPE_OPEN}\n${scopeLines.join('\n')}\n${COMPACTION_SCOPE_CLOSE}`))
+  }
+
+  await appendMessageContent(content, [trailing], options)
   return content
 }
 

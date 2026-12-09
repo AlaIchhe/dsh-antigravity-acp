@@ -4,6 +4,20 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.15 · 2026-12-09（修复 #17 跨重启 `callId` 撞号、上下文压缩 `session/fork` 免重放 #16 与 `agy 1.5.27` 适配）
+
+- **修复：MCP 桥重建/重启后 `#callSeq` 归零导致 `callId` 撞号引发 DSH 历史会话重放报 `corrupt`（#17）**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts)）：
+  - 为 `McpToolBridge` 构造时生成实例级 48-bit 随机前缀 `#instanceId = randomBytes(6).toString('hex')`，`callId` 格式升级为 `dsh-tools-<12位hex>-<seq>`（总长约 24–28 字符，兼顾跨进程/跨 HMR 重载防碰撞与 OpenAI 等跨 Provider 重放 40 字符上限）；
+  - 补充跨实例重启 `callId` 全局唯一性与长度合规单测。
+- **优化：上下文压缩（`purpose === 'compaction'`）优先走 `session/fork` 免冷重放，避免长对话 150 KB 截断（#16）**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - 复用 `session/fork`（`mcpServers: []` + 重注 `_meta.antigravity.systemPrompt.append`）与 `onEphemeralSessionClosed` 清理基础设施，在源会话空闲且前缀连续时免冷重放发送压缩指令，保留近期尾巴时附带 `<dsh-compaction-scope>` 截断锚点；
+  - 严格校验外源 provider 回复与 `sentCount` 之后未见过的新增量消息（仅放行匹配 `outputHash` 的源会话回复），遇到连续二次压缩、源会话在途、`UNSUPPORTED_CAPABILITY` 或 `-32002` 时平滑回退冷重放且绝不触碰源会话持久化映射。
+- **适配：`agy 1.5.27` 残余原生工具 `PreToolUse` 封堵与定时任务冷重放请求识别**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[docs/claims.md](../docs/claims.md)）：
+  - 借助 `agy 1.5.27` 对无静态权限资源工具生效的 `PreToolUse` 修复，在托管 `dsh-bridge` 的 `hooks.json` 中新增 `manage_task|list_resources|read_resource` → `deny-native.mjs`（`{"decision":"deny",...}`）直接硬拦截残余内置工具（上游 `CompileToolMatcher` 自动加 `\A(?:...)\z` 全串锚定，不误伤 `mcp_dsh-tools_*`）；
+  - `latestUserRequest()` 将 `schedule` / `im` / `webhook` 纳入直接触发来源，避免定时任务冷重放时把上一轮旧用户命令塞入 `<dsh-current-request>`；
+  - 更新 [docs/claims.md](../docs/claims.md) #54 并新增 #55–#57 实测与逆向台账。
+- **验证**：`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 156/156）以及本机 `agy 1.5.27` 真机回归（`tests/real-session-core.test.ts` 8/8 含压缩 `session/fork` 端到端、`tests/integration-real-agent.test.ts` 8/8、`tests/real-usage-accounting.test.ts` 2/2 与构建产物 `PreToolUse` 探针）全部通过。
+
 ## 1.3.14 · 2026-12-09（托管最小 CustomAgent 裁剪、双重锁死修复 #13、adapter 薄外观拆分与 #15 收尾）
 
 - **优化：插件托管最小 CustomAgent（`dsh-bridge`）剔除默认提示与冲突原生工具**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/index.ts](../src/index.ts)）：

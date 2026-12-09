@@ -48,6 +48,7 @@ import {
 } from './session-reuse.js'
 import type { SessionStore } from './session-store.js'
 import {
+  buildCompactionDeltaPrompt,
   buildDeltaPrompt,
   buildFullPrompt,
   buildMidTurnHostContent,
@@ -405,6 +406,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let reused = false
     let configChanged = false
     let deltaStartIndex: number | undefined
+    let compactionForkSourceKey: string | undefined
+    let compactionForkSentCount: number | undefined
+    let compactionWarmContextTokens: number | undefined
+    let ephemeralForked = false
 
     if (chatKey !== undefined) {
       const decision = await this.#coordinator.decide({
@@ -522,6 +527,56 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       link = live.link
       sessionId = live.sessionId
       systemViaMeta = live.systemViaMeta
+    } else if (chatKey === undefined && options.purpose === 'compaction' && options.sessionId !== undefined) {
+      const sourceKey = reusableSessionKey({ sessionId: options.sessionId, purpose: undefined })!
+      const sourceLive = this.#coordinator.getLive(sourceKey)
+      const pendingSourceCancel = sourceLive ? this.#registry.getPendingCancel(sourceLive.sessionId) : undefined
+      if (pendingSourceCancel) {
+        await withAbort(pendingSourceCancel.promise, options.signal, 'Antigravity ACP 压缩请求在等待源会话取消确认时被取消')
+      }
+      const sourceActiveTurn = this.#registry.getByKey(sourceKey)
+      const hasInFlightSourceTurn = Boolean(sourceActiveTurn && !sourceActiveTurn.turn.terminated && !sourceActiveTurn.turn.promptSettled)
+      let forked: Awaited<ReturnType<SessionLifecycleService['forkEphemeral']>>
+      if (!hasInFlightSourceTurn) {
+        const resolved = await this.#coordinator.resolveCompactionForkSource({
+          sourceKey,
+          options,
+          resumeEnabled: settings.resumeSessions !== false,
+          currentAccountId: account?.id,
+          currentAccountRevision: account?.revision,
+        })
+        if (resolved.ok) {
+          forked = await this.#lifecycle.forkEphemeral(
+            resolved.source.sessionId,
+            options,
+            settings.promptTimeoutMs,
+            account,
+            resolved.source.needsConfigUpdate,
+          )
+          if (forked) {
+            ephemeralForked = true
+            configChanged = resolved.source.needsConfigUpdate
+            compactionForkSourceKey = sourceKey
+            compactionForkSentCount = resolved.source.sentCount
+            compactionWarmContextTokens = resolved.source.warmContextTokens
+          }
+        } else {
+          this.#options.log?.info(`antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`)
+        }
+      } else {
+        this.#options.log?.info('antigravity-acp: 源会话存在在途工具回合，压缩请求安全回退冷重放摘要')
+      }
+
+      if (forked) {
+        link = forked.link
+        sessionId = forked.sessionId
+        systemViaMeta = forked.systemViaMeta
+      } else {
+        const prepared = await this.#lifecycle.openNew(bridgeOwner, options, account)
+        link = prepared.link
+        sessionId = prepared.sessionId
+        systemViaMeta = prepared.systemViaMeta
+      }
     } else {
       const prepared = await this.#lifecycle.openNew(bridgeOwner, options, account)
       link = prepared.link
@@ -552,9 +607,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       oneShot: chatKey === undefined,
       allowedBrainRoots: allowedBrainRootsForAccount(account),
       usage: {
-        // 复用/恢复且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
-        initialContextTokens: (reused && !configChanged)
-          ? (this.#usageMemory.getContextTokens(sessionId) || live?.lastContextTokens || 0)
+        // 复用/恢复/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
+        initialContextTokens: ((reused || ephemeralForked) && !configChanged)
+          ? (this.#usageMemory.getContextTokens(sessionId) || live?.lastContextTokens || compactionWarmContextTokens || 0)
           : 0,
         isPriorExecution: (executionId) => this.#usageMemory.hasSeenExecution(sessionId, executionId),
         onContextObserved: (tokens) => {
@@ -665,6 +720,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       if (reused && live) {
         const delta = incrementalMessages(options.messages, deltaStartIndex ?? live.sentCount, { skipToolResults: live.cancelled === true })
         promptContent = await buildDeltaPrompt(delta, imageOpts)
+      } else if (ephemeralForked) {
+        promptContent = await buildCompactionDeltaPrompt(options.messages, {
+          ...imageOpts,
+          ...(compactionForkSentCount === undefined ? {} : { sourceSentCount: compactionForkSentCount }),
+        })
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
@@ -695,11 +755,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
       this.#options.log?.info(
         `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}`
-        + `${reused ? ' reused=true' : ''}`,
+        + `${reused ? ' reused=true' : ''}${ephemeralForked ? ' forkedCompaction=true' : ''}`,
       )
 
       turn.startPrompt(promptContent, options.signal)
-      yield* this.#streamTurnOutcome({
+      let compactionDelivered = false
+      for await (const chunk of this.#streamTurnOutcome({
         turn,
         continuation,
         live,
@@ -709,7 +770,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           this.#bridge.invalidateScope(bridgeOwner, '回合失败，清理失效 ACP 会话')
           void this.#lifecycle.closeSessionQuietly(link, sessionId)
         },
-      })
+      })) {
+        if (ephemeralForked && chunk.type === 'finish' && (chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens')) {
+          compactionDelivered = true
+        }
+        yield chunk
+      }
+      if (compactionDelivered && compactionForkSourceKey !== undefined) {
+        this.#coordinator.markCompactionPendingReset(compactionForkSourceKey)
+      }
     } finally {
       if (turn.promptSettled || turn.terminated) {
         this.#registry.cleanupActive(lockKey, active)

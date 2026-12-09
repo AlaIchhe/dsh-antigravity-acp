@@ -149,6 +149,8 @@ export class McpToolBridge {
   readonly #onError: ((context: string, error: unknown) => void) | undefined
   readonly #scopes = new Map<string, BridgeScope>()
   readonly #callOwners = new Map<string, string>()
+  /** 实例级 48-bit 随机前缀，确保桥重建、插件重载或 DSH 重启后 #callSeq 归零也不会与历史会话日志中的 callId 撞号（Issue #17）。 */
+  readonly #instanceId = randomBytes(6).toString('hex')
   readonly #otelToken = randomBytes(32).toString('hex')
   readonly #otelListeners = new Set<(sample: OtelUsageSample) => void>()
   #http: Server | undefined
@@ -813,7 +815,7 @@ export class McpToolBridge {
         isError: true,
       })
     }
-    const callId = `${BRIDGE_MCP_SERVER_NAME}-${++this.#callSeq}`
+    const callId = `${BRIDGE_MCP_SERVER_NAME}-${this.#instanceId}-${++this.#callSeq}`
     const call: BridgeParkedCall = { callId, name: resolvedName, arguments: JSON.stringify(resolvedArgs) }
     return new Promise<CallToolResult>((resolve) => {
       scope.pending.set(callId, {

@@ -388,6 +388,101 @@ export class SessionLifecycleService {
     }
   }
 
+  /**
+   * 为一次性上下文压缩（`purpose === 'compaction'`）分叉只读临时 ACP 会话：
+   * - 不挂载 MCP 桥工具（`mcpServers: []`），不写入 `SessionCoordinator` 内存表与 `sessions.json`；
+   * - 重新注入 `_meta.antigravity.systemPrompt.append`（`session/fork` 不自动继承父会话 systemPrompt，见 claims #51）；
+   * - 上游不支持 `session/fork` 或源会话已不存在（`-32002`）时返回 `undefined` 平滑回退冷重放，不触碰源会话映射。
+   */
+  async forkEphemeral(
+    sourceSessionId: string,
+    options: GenerateOptions,
+    promptTimeoutMs: number | undefined,
+    account: LifecycleAccountRef | undefined,
+    needsConfigUpdate = false,
+    attempt = 0,
+    avoidLink?: AgentLink,
+  ): Promise<NewSessionResult | undefined> {
+    const link = await this.#options.getLink(this.#options.handlers, options.signal)
+    this.#options.observeLink(link)
+    if (!link.supportsForkSession()) {
+      return undefined
+    }
+    throwIfAborted(options.signal)
+
+    const pendingClose = this.#pendingCloses.get(sourceSessionId)
+    if (pendingClose) {
+      await pendingClose
+      throwIfAborted(options.signal)
+    }
+
+    let forkedSessionId: string | undefined
+    try {
+      const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
+      const systemViaMeta = Boolean(options.system && link.supportsSystemPromptAppend())
+      const response = await link.forkSession({
+        sessionId: sourceSessionId,
+        cwd: this.#options.cwd,
+        mcpServers: [],
+        _meta: buildSessionMeta({
+          hasBridgeTools: false,
+          ...(systemViaMeta ? { systemAppend: options.system } : {}),
+        }),
+      }, { signal: options.signal, timeoutMs })
+      forkedSessionId = response.sessionId
+      throwIfAborted(options.signal)
+
+      if (await this.#shouldRetryMissingModel('session/fork', attempt, link, avoidLink, response.configOptions, options.model, account)) {
+        void this.closeSessionQuietly(link, forkedSessionId)
+        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, 1, link)
+      }
+
+      const configOptions = await this.#syncOpenedSession({
+        link,
+        sessionId: forkedSessionId,
+        response,
+        options,
+        authoritative: false,
+      })
+      this.#options.log?.info(
+        `antigravity-acp: 已为上下文压缩免重放分叉临时 ACP 会话 source=${sourceSessionId} -> session=${forkedSessionId}`
+        + `${needsConfigUpdate ? `（同步配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}）` : ''}`,
+      )
+      return {
+        link,
+        sessionId: forkedSessionId,
+        systemViaMeta,
+        configOptions,
+      }
+    } catch (error) {
+      const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
+      if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
+      void this.closeSessionQuietly(link, forkedSessionId)
+      if (options.signal?.aborted) throwIfAborted(options.signal)
+      if (
+        missingModel
+        && attempt === 0
+        && link !== avoidLink
+        && await this.tryRetireLinkForMissingModel(link, options.model, account)
+      ) {
+        this.#options.log?.warn(
+          `antigravity-acp: 压缩临时 session/fork 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
+        )
+        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, 1, link)
+      }
+      if (
+        isResourceNotFoundError(error)
+        || (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY)
+      ) {
+        this.#options.log?.warn(
+          `antigravity-acp: 压缩临时 session/fork 不可用（${error instanceof Error ? error.message : String(error)}），将回退到冷重放摘要`,
+        )
+        return undefined
+      }
+      throw error
+    }
+  }
+
   /* ── 内部共享步骤 ────────────────────────────────────────────────── */
 
   async #prepareBridgeRegistration(

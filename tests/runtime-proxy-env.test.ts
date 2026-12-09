@@ -203,7 +203,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       '--disable-telemetry',
     ])
 
-    // 托管 CustomAgent：幂等写入缓存目录（含 read_file 与 PreToolUse force_ask hook），未显式传 --agent 时自动注入 --add-dir / --agent，显式传入时完全尊重用户覆盖
+    // 托管 CustomAgent：幂等写入缓存目录（含 read_file force_ask 与残余内置工具 deny hook），未显式传 --agent 时自动注入 --add-dir / --agent，显式传入时完全尊重用户覆盖
     const managed = await ensureManagedCustomAgent(dir)
     expect(managed.agentName).toBe(MANAGED_CUSTOM_AGENT_NAME)
     expect(readFileSync(managed.agentFile, 'utf8')).toBe(MANAGED_CUSTOM_AGENT_MARKDOWN)
@@ -212,10 +212,14 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- ../../hooks.json')
     expect(JSON.parse(readFileSync(managed.hooksFile, 'utf8'))).toMatchObject({
       'dsh-read-gate': {
-        PreToolUse: [{ matcher: 'read_file|view_file' }],
+        PreToolUse: [
+          { matcher: 'read_file|view_file' },
+          { matcher: 'manage_task|list_resources|read_resource' },
+        ],
       },
     })
     expect(readFileSync(managed.hookScriptFile, 'utf8')).toContain('force_ask')
+    expect(readFileSync(managed.denyHookScriptFile, 'utf8')).toContain('"decision":"deny"')
     const managedAgain = await ensureManagedCustomAgent(dir)
     expect(managedAgain).toEqual(managed)
 

@@ -389,4 +389,42 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     expect(JSON.stringify(missingRes.content)).toContain('占位符：必须与上下文一致')
     expect(parked).toHaveLength(0)
   })
+
+  it('Issue #17: generates cross-instance unique callIds across bridge rebuilds/restarts within provider length limits', async () => {
+    const bridge1 = new McpToolBridge()
+    const bridge2 = new McpToolBridge()
+    bridges.push(bridge1, bridge2)
+    await Promise.all([bridge1.start(), bridge2.start()])
+
+    bridge1.beginRound([READ_TOOL], 'conv-restart::chat')
+    bridge2.beginRound([READ_TOOL], 'conv-restart::chat')
+
+    const ids1: string[] = []
+    const ids2: string[] = []
+    bridge1.onParked('conv-restart::chat', (call) => {
+      ids1.push(call.callId)
+      void bridge1.deliverResults([{ callId: call.callId, text: 'ok1', isError: false }])
+    })
+    bridge2.onParked('conv-restart::chat', (call) => {
+      ids2.push(call.callId)
+      void bridge2.deliverResults([{ callId: call.callId, text: 'ok2', isError: false }])
+    })
+
+    const client1 = await connectClient(bridge1.url!, bridge1.tokenFor('conv-restart::chat'))
+    const client2 = await connectClient(bridge2.url!, bridge2.tokenFor('conv-restart::chat'))
+
+    await client1.callTool({ name: 'read_note', arguments: { file_path: '1.txt' } })
+    await client1.callTool({ name: 'read_note', arguments: { file_path: '2.txt' } })
+    await client2.callTool({ name: 'read_note', arguments: { file_path: '3.txt' } })
+
+    expect(ids1).toHaveLength(2)
+    expect(ids2).toHaveLength(1)
+    expect(ids1[0]).not.toBe(ids1[1])
+    expect(ids1[0]).not.toBe(ids2[0])
+    expect(ids1[1]).not.toBe(ids2[0])
+    for (const id of [...ids1, ...ids2]) {
+      expect(id).toMatch(/^dsh-tools-[0-9a-f]{12}-\d+$/)
+      expect(id.length).toBeLessThanOrEqual(40)
+    }
+  })
 })
