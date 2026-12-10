@@ -3284,4 +3284,136 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     await adapter.dispose()
     await store.close()
   })
+
+  it('agy 1.5.28: persists turnMessageIds, forks compaction exactly at cutoff via _meta.jetbrains.air.fork without scope hack, and falls back on -32602', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-1528-fork-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, loadCliModels: async () => [] })
+    const opts: SessionConfigOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-neon',
+        options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      },
+    ] as unknown as SessionConfigOption[]
+
+    let seq = 0
+    let stepNum = 0
+    let activeHandlers: AgentLinkHandlers | undefined
+    let forkError: unknown
+    const forkMetaLog: Array<Record<string, unknown> | undefined> = []
+    const promptsBySession = new Map<string, string[]>()
+
+    const mockLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async () => ({ sessionId: `acp-new-${++seq}`, configOptions: opts }),
+      forkSession: async (p: { _meta?: Record<string, unknown> }) => {
+        forkMetaLog.push(p._meta)
+        if (forkError) throw forkError
+        return { sessionId: `acp-fork-${++seq}`, configOptions: opts }
+      },
+      resumeSession: async (p: { sessionId: string }) => ({ sessionId: p.sessionId, configOptions: opts }),
+      setConfigOption: async () => ({ configOptions: opts }),
+      setMode: async () => ({}),
+      closeSession: async () => undefined,
+      cancel: async () => undefined,
+      prompt: async (p: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const text = p.prompt.map((b) => b.text ?? '').join('\n')
+        promptsBySession.set(p.sessionId, [...(promptsBySession.get(p.sessionId) ?? []), text])
+        stepNum += 2
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: `step-${stepNum - 1}`,
+            content: { type: 'text', text: `reply-${stepNum - 1}` },
+          },
+        } as never)
+        return { stopReason: 'end_turn' as const }
+      },
+    } as unknown as AgentLink
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return mockLink },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+    const run = async (callOpts: GenerateOptions) => {
+      let text = ''
+      let finishKind = ''
+      for await (const chunk of adapter.stream(callOpts)) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'text') text += chunk.block.text
+        if (chunk.type === 'finish') finishKind = chunk.reason.kind
+      }
+      return { text, finishKind }
+    }
+
+    const sid = 'dsh-1528-cutoff' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } })
+    const r1 = await run({ provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, messages: [u1] })
+    const a1 = createAssistantMessage({ content: [{ type: 'text', text: r1.text }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn 2 tail' }], source: { kind: 'user' } })
+    await run({ provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, messages: [u1, a1, u2] })
+    await store.flush()
+
+    // 磁盘持久化应记录 turnMessageIds（两轮均已落盘）
+    const persisted = (await readSessionMap(dir))[`${sid}::chat`]
+    expect(persisted?.turnMessageIds?.[outputHash(a1.content)]).toBe('step-1')
+
+    // 保留第 2 轮作为尾巴：compaction 仅传入 [u1, a1, compactCmd]，必须带上 _meta.jetbrains.air.fork.messageId='step-1' 且不再附带 <dsh-compaction-scope>
+    const compactCmd: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'COMPACT_NOW' }] }
+    const comp = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      sessionId: sid,
+      purpose: 'compaction',
+      messages: [u1, a1, compactCmd],
+    })
+    expect(comp.finishKind).toBe('stop')
+    expect(forkMetaLog[0]).toMatchObject({ jetbrains: { air: { fork: { messageId: 'step-1' } } } })
+    const forkPrompt = promptsBySession.get('acp-fork-2')?.[0] ?? ''
+    expect(forkPrompt).toContain('COMPACT_NOW')
+    expect(forkPrompt).not.toContain(COMPACTION_SCOPE_OPEN)
+
+    // 若上游对过期的 fork point messageId 拒返 -32602，平滑回退冷重放且绝不删源映射
+    const adapter2 = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return mockLink },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+    forkError = new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'fork point message "step-1" is not a message of this agent', {
+      jsonRpc: { code: -32602, message: 'fork point message "step-1" is not a message of this agent' },
+    })
+    let compFallbackKind = ''
+    for await (const chunk of adapter2.stream({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      sessionId: sid,
+      purpose: 'compaction',
+      messages: [u1, a1, compactCmd],
+    })) {
+      if (chunk.type === 'finish') compFallbackKind = chunk.reason.kind
+    }
+    expect(compFallbackKind).toBe('stop')
+    expect((await store.get(`${sid}::chat`))?.sessionId).toBe('acp-new-1')
+
+    await adapter2.dispose()
+    await adapter.dispose()
+    await store.close()
+  })
 })

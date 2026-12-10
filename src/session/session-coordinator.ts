@@ -66,6 +66,8 @@ export interface LiveSession {
   consecutiveErrors?: number
   /** 最近一次观测到的上下文前缀 token 水位（落盘至 sessions.json 供跨进程 resume/fork 延续缓存基线）。 */
   lastContextTokens?: number
+  /** 历史各轮回复的 `outputHash -> ACP messageId`（`agy 1.5.28+` 精确逐轮分叉）。 */
+  turnMessageIds?: Record<string, string>
 }
 
 /** 磁盘落盘的 `lastContextTokens` 仅在该热缓存时间窗内视为有效（超出则按冷启动保守估计）。 */
@@ -107,8 +109,27 @@ export interface EvaluatedRecord {
   accountId?: string
   updatedAt?: number
   lastContextTokens?: number
+  turnMessageIds?: Record<string, string>
   cancelled?: boolean
   inFlight?: boolean
+}
+
+const MAX_TURN_MESSAGE_IDS = 64
+
+function recordTurnMessageId(
+  existing: Record<string, string> | undefined,
+  hash: string,
+  acpMessageId: string,
+): Record<string, string> {
+  const next: Record<string, string> = { ...(existing ?? {}) }
+  delete next[hash]
+  next[hash] = acpMessageId
+  const keys = Object.keys(next)
+  while (keys.length > MAX_TURN_MESSAGE_IDS) {
+    const oldest = keys.shift()
+    if (oldest !== undefined) delete next[oldest]
+  }
+  return next
 }
 
 /**
@@ -200,6 +221,8 @@ export interface CompactionForkSource {
   readonly sentCount: number
   readonly needsConfigUpdate: boolean
   readonly warmContextTokens?: number
+  /** 当压缩范围保留近期尾巴且命中历史回合 `ACP messageId` 时，透传给 `_meta.jetbrains.air.fork` 精确截断分叉。 */
+  readonly forkMessageId?: string
 }
 
 /**
@@ -246,6 +269,7 @@ export function evaluateCompactionForkSource(
   if (lastAssistantFromOtherProvider(shadowedPrefix, options.provider)) {
     return { ok: false, reason: '压缩前缀包含其它 provider 的最新回复' }
   }
+  let forkMessageId: string | undefined
   if (shadowedPrefix.length >= record.sentCount) {
     const exactPrefix = prefixMatches(shadowedPrefix, record.sentCount, record.sentHash)
     const matchedOffset = exactPrefix ? record.sentCount : resolveDeveloperRetirementOffset(shadowedPrefix, record)
@@ -260,6 +284,15 @@ export function evaluateCompactionForkSource(
         return { ok: false, reason: '压缩前缀包含源会话未见过的增量消息' }
       }
     }
+  } else if (record.turnMessageIds) {
+    for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
+      const candidate = shadowedPrefix[i]
+      if (!candidate || candidate.role === 'system') continue
+      if (candidate.role === 'assistant') {
+        forkMessageId = record.turnMessageIds[outputHash(candidate.content)]
+      }
+      break
+    }
   }
   const warmContextTokens = warmContextTokensFromRecord(record)
   return {
@@ -269,6 +302,7 @@ export function evaluateCompactionForkSource(
       sentCount: record.sentCount,
       needsConfigUpdate,
       ...(warmContextTokens === undefined ? {} : { warmContextTokens }),
+      ...(forkMessageId === undefined ? {} : { forkMessageId }),
     },
   }
 }
@@ -605,6 +639,7 @@ export class SessionCoordinator {
       ...(warmContextTokensFromRecord(input.entry) !== undefined
         ? { lastContextTokens: warmContextTokensFromRecord(input.entry)! }
         : {}),
+      ...(input.entry.turnMessageIds ? { turnMessageIds: { ...input.entry.turnMessageIds } } : {}),
     }
     this.#live.set(input.key, live)
     return live
@@ -651,6 +686,7 @@ export class SessionCoordinator {
       ...(warmContextTokensFromRecord(input.parentEntry) !== undefined
         ? { lastContextTokens: warmContextTokensFromRecord(input.parentEntry)! }
         : {}),
+      ...(input.parentEntry.turnMessageIds ? { turnMessageIds: { ...input.parentEntry.turnMessageIds } } : {}),
     }
     this.#live.set(input.key, live)
     return live
@@ -728,6 +764,7 @@ export class SessionCoordinator {
       ...(live.lastContextTokens !== undefined && live.lastContextTokens > 0
         ? { lastContextTokens: live.lastContextTokens }
         : {}),
+      ...(live.turnMessageIds ? { turnMessageIds: { ...live.turnMessageIds } } : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
       inFlight: true,
     })
@@ -741,7 +778,7 @@ export class SessionCoordinator {
     emitted: readonly ContentBlock[],
     promptSettled: boolean,
     outcome: TurnDeliveryOutcome,
-    advanceOptions?: { allowFreshRetry?: boolean },
+    advanceOptions?: { allowFreshRetry?: boolean; acpMessageId?: string },
   ): void {
     if (outcome === 'failed') {
       this.drop(live.key, true, { allowFreshRetry: advanceOptions?.allowFreshRetry })
@@ -753,7 +790,11 @@ export class SessionCoordinator {
     live.coreSentCount = coreMessages(options.messages).length
     live.coreSentHash = corePrefixHash(options.messages)
     live.sentDeveloperDigests = developerMessageDigests(options.messages)
-    live.outputHash = outputHash(emitted)
+    const emittedHash = outputHash(emitted)
+    live.outputHash = emittedHash
+    if (promptSettled && outcome === 'delivered' && advanceOptions?.acpMessageId) {
+      live.turnMessageIds = recordTurnMessageId(live.turnMessageIds, emittedHash, advanceOptions.acpMessageId)
+    }
     live.systemDigest = systemMessagesDigest(options.messages)
     if (outcome === 'cancelled') {
       live.cancelled = true
@@ -802,6 +843,7 @@ export class SessionCoordinator {
       ...(live.lastContextTokens !== undefined && live.lastContextTokens > 0
         ? { lastContextTokens: live.lastContextTokens }
         : {}),
+      ...(live.turnMessageIds ? { turnMessageIds: { ...live.turnMessageIds } } : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
     }
   }

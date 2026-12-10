@@ -36,6 +36,8 @@ export interface SessionMapEntry {
   updatedAt: number
   /** 最近一次观测到的上下文前缀 token 水位（供跨进程 resume / fork 在热缓存窗口内延续基线）。 */
   lastContextTokens?: number
+  /** 历史各轮回复的 `outputHash -> ACP messageId`（`agy 1.5.28+` 用于 `_meta.jetbrains.air.fork` 精确逐轮分叉）。 */
+  turnMessageIds?: Record<string, string>
   cancelled?: boolean
   /** prompt 已发出但尚未正常收尾（用于崩溃/重启或取消超时后安全 `reset-fresh`，避免复用脏会话也避免误报无映射）。 */
   inFlight?: boolean
@@ -107,6 +109,22 @@ function isShortDigest(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)
 }
 
+const MAX_TURN_MESSAGE_IDS = 64
+
+function parseTurnMessageIds(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, string> = {}
+  let count = 0
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+    if (!isHash(k) || typeof v !== 'string' || v.trim() === '') continue
+    out[k] = v.trim()
+    count += 1
+    if (count >= MAX_TURN_MESSAGE_IDS) break
+  }
+  return count > 0 ? out : undefined
+}
+
 function parseDeveloperDigests(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
   if (!value.every(isShortDigest)) return undefined
@@ -154,6 +172,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         && row.lastContextTokens > 0
         ? row.lastContextTokens
         : undefined
+      const turnMessageIds = parseTurnMessageIds(row.turnMessageIds)
       entries[key] = {
         sessionId: row.sessionId,
         cwd: row.cwd,
@@ -171,6 +190,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         ...(typeof row.accountId === 'string' && row.accountId.trim() !== '' ? { accountId: row.accountId.trim() } : {}),
         updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
         ...(lastContextTokens !== undefined ? { lastContextTokens } : {}),
+        ...(turnMessageIds !== undefined ? { turnMessageIds } : {}),
         ...(row.cancelled === true ? { cancelled: true } : {}),
         ...(row.inFlight === true ? { inFlight: true } : {}),
       }

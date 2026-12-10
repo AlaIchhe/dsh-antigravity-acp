@@ -111,6 +111,7 @@ export class PromptTurn {
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
   readonly #permissionIds = new Set<string>()
+  #lastMessageId: string | undefined
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
@@ -133,6 +134,7 @@ export class PromptTurn {
   get promptSettled(): boolean { return this.#promptSettled }
   get promptStarted(): boolean { return this.#promptStarted }
   get terminated(): boolean { return this.#terminated }
+  get lastMessageId(): string | undefined { return this.#lastMessageId }
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
@@ -526,6 +528,9 @@ export class PromptTurn {
     }
     const text = renderContentText(content)
     if (text === undefined) return
+    if (typeof messageId === 'string' && messageId.trim().length > 0) {
+      this.#lastMessageId = messageId.trim()
+    }
     if (blockType === 'text') this.#stepTextParts.push(text)
     if (blockType === 'text' && text.trim().length > 0) this.#hasOutput = true
     if (this.#open && (this.#open.blockType !== blockType || this.#open.messageId !== messageId)) {

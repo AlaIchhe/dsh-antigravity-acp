@@ -772,7 +772,7 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
     const sid = `real-compact-fork-${Date.now()}` as GenerateOptions['sessionId']
     const effort = ReasoningEffortId('low')
     const u1 = createUserMessage({
-      content: [{ type: 'text', text: '请记住唯一暗号 COMPACT-FORK-9821，只回复两个字：收到。' }],
+      content: [{ type: 'text', text: '请记住第1轮暗号 COMPACT-FORK-9821，只回复两个字：收到。' }],
       source: { kind: 'user' },
     })
     const r1 = await runStream(stack.adapter, {
@@ -783,17 +783,35 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
       messages: [u1],
     })
     expect(r1.finishKind).toBe('stop')
-    await stack.sessionStore.flush()
-    const sourceSessionId = (await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId
-    expect(sourceSessionId).toBeTruthy()
 
     const a1 = createAssistantMessage({
       content: r1.blocks,
       source: { provider: 'antigravity-acp', model: MODEL },
     })
+    const u2Tail = createUserMessage({
+      content: [{ type: 'text', text: '请记住第2轮尾巴暗号 RETAINED-TAIL-7744，只回复两个字：明白。' }],
+      source: { kind: 'user' },
+    })
+    const r2Tail = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      messages: [u1, a1, u2Tail],
+    })
+    expect(r2Tail.finishKind).toBe('stop')
+    const a2Tail = createAssistantMessage({
+      content: r2Tail.blocks,
+      source: { provider: 'antigravity-acp', model: MODEL },
+    })
+    await stack.sessionStore.flush()
+    const sourceSessionId = (await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId
+    expect(sourceSessionId).toBeTruthy()
+
+    // 保留第2轮尾巴，仅压缩第1轮 [u1, a1]：agy 1.5.28+ 通过 _meta.jetbrains.air.fork 服务端精确截断，摘要含第1轮暗号且不含尾巴暗号
     const compactCmd: RequestMessage = {
       role: 'user',
-      content: [{ type: 'text', text: '用一句话总结我们的对话，必须保留原文中的唯一暗号。不要调用任何工具。' }],
+      content: [{ type: 'text', text: '列出当前会话中出现过的所有暗号。若没有看到第2轮尾巴暗号，请明确写出 NO_TAIL_SECRET。不要调用任何工具。' }],
     }
     const comp = await runStream(stack.adapter, {
       provider: 'antigravity-acp',
@@ -805,24 +823,27 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
     })
     expect(comp.finishKind).toBe('stop')
     expect(comp.text).toContain('COMPACT-FORK-9821')
+    expect(comp.text).not.toContain('RETAINED-TAIL-7744')
     expect(stack.logs.some((line) => line.includes('forkedCompaction=true'))).toBe(true)
+    expect(stack.logs.some((line) => line.includes('messageId=step-'))).toBe(true)
 
-    // 源会话映射完好无损，且可继续原位复用
+    // 源会话映射完好无损，且原位复用时仍同时记得第1轮与第2轮暗号
     await stack.sessionStore.flush()
     expect((await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId).toBe(sourceSessionId)
-    const u2 = createUserMessage({
-      content: [{ type: 'text', text: '刚才的唯一暗号是什么？只输出暗号本身。' }],
+    const u3 = createUserMessage({
+      content: [{ type: 'text', text: '把第1轮暗号和第2轮尾巴暗号原样写在同一行。' }],
       source: { kind: 'user' },
     })
-    const r2 = await runStream(stack.adapter, {
+    const r3 = await runStream(stack.adapter, {
       provider: 'antigravity-acp',
       model: MODEL,
       reasoningEffort: effort,
       sessionId: sid,
-      messages: [u1, a1, u2],
+      messages: [u1, a1, u2Tail, a2Tail, u3],
     })
-    expect(r2.finishKind).toBe('stop')
-    expect(r2.text).toContain('COMPACT-FORK-9821')
+    expect(r3.finishKind).toBe('stop')
+    expect(r3.text).toContain('COMPACT-FORK-9821')
+    expect(r3.text).toContain('RETAINED-TAIL-7744')
     expect(stack.logs.some((line) => line.includes('reused=true'))).toBe(true)
   }, 180_000)
 })

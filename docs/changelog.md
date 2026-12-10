@@ -4,6 +4,15 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.16 · 2026-12-10（适配 `agy 1.5.28` 逐轮精确分叉与 `agy login --status` 快速账号探测）
+
+- **优化：接入 `agy 1.5.28+` `messageId` 与 `_meta.jetbrains.air.fork` 实现带尾巴压缩服务端精确截断**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/adapter.ts](../src/session/adapter.ts)）：
+  - `PromptTurn` 捕获 `agent_message_chunk` / `agent_thought_chunk` 上的 `messageId`（`step-<N>`），`SessionCoordinator` 与 `sessions.json` 按 `outputHash -> messageId` 持久化最近 64 轮映射；
+  - 当 `purpose === 'compaction'` 保留近期尾巴（`shadowedPrefix.length < record.sentCount`）且截断点命中历史 `assistant` 回复的 `messageId` 时，在 `session/fork` 的 `_meta` 中透传 `jetbrains.air.fork: { messageId }`（与 `_meta.antigravity.systemPrompt.append` 共存）由服务端精确硬截断尾部对话，并直接省略 `<dsh-compaction-scope>` 软提示；若过期 ID 被拒（`-32602`）则平滑回退冷重放且绝不删除源映射；旧版 `agy < 1.5.28` 自动保持原路径无影响。
+- **优化：账号登录态与邮箱探测优先走 `agy 1.5.28+` 顶层 `agy login --status`**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)）：
+  - 通过 `HOME` + `ANTIGRAVITY_GEMINI_DIR` + `ANTIGRAVITY_APP_DATA_DIR` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 严格隔离调用 `agy login --status`（在线 OAuth 校验并直接解析 `Signed in as <email>`，免起完整 ACP 进程，真机探测耗时从 ~6–8s 降至 ~2.7s）；旧版 CLI（`<1.5.28`）报未知子命令时自动无缝降级回 `agy acp --log-file` 探测。
+- **台账与验证**：新增 [docs/claims.md](../docs/claims.md) #58–#59 真机实测断言；补齐 [tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 服务端截断压缩单测/真机端到端回归；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 157/157）、`tests/real-session-core.test.ts`（8/8）、`tests/integration-real-agent.test.ts`（8/8）及 `tests/real-usage-accounting.test.ts`（2/2）均在本机 `agy 1.5.28` 全绿通过。
+
 ## 1.3.15 · 2026-12-09（修复 #17 跨重启 `callId` 撞号、上下文压缩 `session/fork` 免重放 #16 与 `agy 1.5.27` 适配）
 
 - **修复：MCP 桥重建/重启后 `#callSeq` 归零导致 `callId` 撞号引发 DSH 历史会话重放报 `corrupt`（#17）**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts)）：

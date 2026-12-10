@@ -408,6 +408,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let deltaStartIndex: number | undefined
     let compactionForkSourceKey: string | undefined
     let compactionForkSentCount: number | undefined
+    let compactionForkedAtCutoff = false
     let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
 
@@ -552,12 +553,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             settings.promptTimeoutMs,
             account,
             resolved.source.needsConfigUpdate,
+            resolved.source.forkMessageId,
           )
           if (forked) {
             ephemeralForked = true
             configChanged = resolved.source.needsConfigUpdate
             compactionForkSourceKey = sourceKey
             compactionForkSentCount = resolved.source.sentCount
+            compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
             compactionWarmContextTokens = resolved.source.warmContextTokens
           }
         } else {
@@ -723,7 +726,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       } else if (ephemeralForked) {
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,
-          ...(compactionForkSentCount === undefined ? {} : { sourceSentCount: compactionForkSentCount }),
+          ...(!compactionForkedAtCutoff && compactionForkSentCount !== undefined
+            ? { sourceSentCount: compactionForkSentCount }
+            : {}),
         })
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
@@ -894,6 +899,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         this.#coordinator.advance(live, options, emitted, turn.promptSettled, outcome, {
           allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
+          ...(turn.lastMessageId ? { acpMessageId: turn.lastMessageId } : {}),
         })
         if (outcome === 'failed') onFailed()
       }

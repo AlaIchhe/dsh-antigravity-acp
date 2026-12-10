@@ -400,6 +400,7 @@ export class SessionLifecycleService {
     promptTimeoutMs: number | undefined,
     account: LifecycleAccountRef | undefined,
     needsConfigUpdate = false,
+    forkMessageId?: string,
     attempt = 0,
     avoidLink?: AgentLink,
   ): Promise<NewSessionResult | undefined> {
@@ -427,6 +428,7 @@ export class SessionLifecycleService {
         _meta: buildSessionMeta({
           hasBridgeTools: false,
           ...(systemViaMeta ? { systemAppend: options.system } : {}),
+          ...(forkMessageId ? { forkMessageId } : {}),
         }),
       }, { signal: options.signal, timeoutMs })
       forkedSessionId = response.sessionId
@@ -434,7 +436,7 @@ export class SessionLifecycleService {
 
       if (await this.#shouldRetryMissingModel('session/fork', attempt, link, avoidLink, response.configOptions, options.model, account)) {
         void this.closeSessionQuietly(link, forkedSessionId)
-        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, 1, link)
+        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, 1, link)
       }
 
       const configOptions = await this.#syncOpenedSession({
@@ -446,6 +448,7 @@ export class SessionLifecycleService {
       })
       this.#options.log?.info(
         `antigravity-acp: 已为上下文压缩免重放分叉临时 ACP 会话 source=${sourceSessionId} -> session=${forkedSessionId}`
+        + `${forkMessageId ? ` messageId=${forkMessageId}` : ''}`
         + `${needsConfigUpdate ? `（同步配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}）` : ''}`,
       )
       return {
@@ -468,10 +471,15 @@ export class SessionLifecycleService {
         this.#options.log?.warn(
           `antigravity-acp: 压缩临时 session/fork 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
         )
-        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, 1, link)
+        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, 1, link)
       }
+      const invalidForkPoint = forkMessageId !== undefined
+        && error instanceof AgentLinkError
+        && error.code === AGY_LINK_ERROR.AGENT_REFUSED
+        && error.jsonRpc?.code === -32602
       if (
         isResourceNotFoundError(error)
+        || invalidForkPoint
         || (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY)
       ) {
         this.#options.log?.warn(
@@ -573,6 +581,7 @@ export function isModelMissingFromConfigOptions(
 export function buildSessionMeta(options: {
   hasBridgeTools?: boolean
   systemAppend?: string
+  forkMessageId?: string
 } = {}): Record<string, unknown> {
   const antigravity: Record<string, unknown> = {}
   if (options.hasBridgeTools) {
@@ -584,6 +593,9 @@ export function buildSessionMeta(options: {
   return {
     disableBuiltInTools: true,
     ...(Object.keys(antigravity).length > 0 ? { antigravity } : {}),
+    ...(options.forkMessageId
+      ? { jetbrains: { air: { fork: { messageId: options.forkMessageId } } } }
+      : {}),
   }
 }
 

@@ -18,6 +18,8 @@ import { redactSensitiveText } from '../runtime/redact.js'
 import { emailFromAgyLog, ensureAccountSubdirs, isolationArgsForAccount } from './isolation.js'
 
 const OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s"'<>]+/
+const LOGIN_STATUS_EMAIL_RE = /Signed in as\s+([^\s()]+@[^\s()]+)/i
+const LOGIN_STATUS_UNSUPPORTED_RE = /unknown (?:command|subcommand)|flags provided but not defined|Usage of agy/i
 const MAX_LOGIN_OUTPUT_BYTES = 64 * 1024
 const MAX_LOG_READ_BYTES = 1024 * 1024
 const URL_WAIT_TIMEOUT_MS = 15_000
@@ -96,6 +98,41 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
     let handle: SubprocessHandle | undefined
     let link: AgentLink | undefined
     try {
+      // 优先走 `agy 1.5.28+` 顶层 `agy login --status`（在线 OAuth 校验 + 直接输出邮箱，~1.8s，免起 ACP server）；
+      // 旧版 CLI (<1.5.28) 报未知子命令时无缝降级回 `agy acp --log-file` 探测。
+      const statusHandle = options.subprocess.spawn({
+        argv: [cliPath, 'login', '--status'],
+        cwd: dirname(cliPath),
+        env: buildSubprocessEnv({
+          binaryDir: dirname(cliPath),
+          tmpDir,
+          proxy: options.readProxy?.(),
+          disableAutoUpdate: true,
+          ...(accountDir ? { homeDir: accountDir, forceFileTokenStorage: true } : {}),
+        }),
+        stdio: { stdin: 'ignore', stdout: { maxBytes: 32 * 1024 }, stderr: { maxBytes: 32 * 1024 } },
+        graceMs: 3_000,
+        signal: controller.signal,
+      })
+      handle = statusHandle
+      const statusOutcome = await statusHandle.done
+      handle = undefined
+      const statusOut = statusHandle.collected.stdout?.readFrom(0).text ?? ''
+      const statusErr = statusHandle.collected.stderr?.readFrom(0).text ?? ''
+      const combined = `${statusOut}\n${statusErr}`
+      if (statusOutcome.exitCode === 0) {
+        const email = LOGIN_STATUS_EMAIL_RE.exec(combined)?.[1]
+        return { signedIn: true, ...(email ? { email } : {}) }
+      }
+      if (/not signed in/i.test(combined)) {
+        return { signedIn: false }
+      }
+      const unsupported = statusOutcome.exitCode === 2 || LOGIN_STATUS_UNSUPPORTED_RE.test(combined)
+      if (!unsupported) {
+        const detail = statusErr.trim() || statusOut.trim() || `agy login --status 退出码 ${String(statusOutcome.exitCode)}`
+        return { signedIn: false, error: redactSensitiveText(detail) }
+      }
+
       const argv = [
         cliPath,
         'acp',
