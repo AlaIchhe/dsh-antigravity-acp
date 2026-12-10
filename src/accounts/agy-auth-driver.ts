@@ -206,14 +206,20 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
     const handle = options.subprocess.spawn({
       argv,
       cwd: dirname(cliPath),
-      env: buildSubprocessEnv({
-        binaryDir: dirname(cliPath),
-        tmpDir,
-        proxy: options.readProxy?.(),
-        disableAutoUpdate: true,
-        homeDir: accountDir,
-        forceFileTokenStorage: true,
-      }),
+      env: {
+        ...buildSubprocessEnv({
+          binaryDir: dirname(cliPath),
+          tmpDir,
+          proxy: options.readProxy?.(),
+          disableAutoUpdate: true,
+          homeDir: accountDir,
+          forceFileTokenStorage: true,
+        }),
+        // agy 的 oauthMethod.StartInteractive 在 SSH_CLIENT / SSH_TTY / SSH_CONNECTION 任一非空时
+        // 跳过自动 OpenBrowser（Windows 下 rundll32 / Linux 下 xdg-open / macOS 下 open），
+        // 避免在隔离 HOME/USERPROFILE 子进程中冷启动用户默认浏览器并污染配置或重复弹窗（docs/claims.md #60、Issue #18）。
+        SSH_CONNECTION: '1',
+      },
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
       graceMs: 3_000,
       signal: controller.signal,

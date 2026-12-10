@@ -44,28 +44,6 @@ declare module '@deepseek-ai/cordis' {
 export const name = 'llm-antigravity-acp'
 export const inject = ['llm', 'subprocess']
 
-function openExternalUrl(subprocess: Context['subprocess'], url: string): Promise<boolean> {
-  const argv = process.platform === 'darwin'
-    ? ['open', url]
-    : process.platform === 'win32'
-      ? ['cmd', '/c', 'start', '', url]
-      : ['xdg-open', url]
-  return new Promise((resolve) => {
-    try {
-      const handle = subprocess.spawn({
-        argv,
-        cwd: homedir(),
-        stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
-        graceMs: 2_000,
-        signal: AbortSignal.timeout(5_000),
-      })
-      void handle.done.then((outcome) => resolve(outcome.exitCode === 0), () => resolve(false))
-    } catch {
-      resolve(false)
-    }
-  })
-}
-
 export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): void {
   const config = liveHostConfig(rawConfig)
   const cacheDir = resolveCacheDir()
@@ -112,7 +90,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const accounts = new AccountsManager({
     baseDir: resolveAccountsDir(),
     authDriver,
-    openBrowser: (url) => openExternalUrl(ctx.subprocess, url),
     onChange: () => {
       catalogRef?.clearCliModels()
       notifyCatalogChanged()

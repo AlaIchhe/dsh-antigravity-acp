@@ -7,9 +7,11 @@
  * - 实机测试（本机有官方 `agy` 时运行）：真实 `agy acp --login` URL 生成、空目录隔离验证、
  *   系统账号 `--log-file` 状态与邮箱探测、真实 `agy --output-format json --print /usage` 与未登录快速中止。
  */
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createAgyAuthDriver } from '../src/accounts/agy-auth-driver.js'
 import type { AgyAuthDriver, AgyInteractiveLoginSession } from '../src/accounts/agy-auth-driver.js'
@@ -448,6 +450,58 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     await expect(thirdStart).rejects.toThrow(/卸载/)
     expect(cancelCalls).toBe(3)
     expect(openBrowserCalls).toBe(1)
+  })
+
+  it('startInteractiveLogin sets SSH_CONNECTION=1 to suppress agy internal OpenBrowser in isolated HOME (Issue #18)', async () => {
+    const accountDir = mkdtempSync(join(tmpdir(), 'agy-ssh-env-'))
+    dirs.push(accountDir)
+
+    let spawnedEnv: Record<string, string | undefined> | undefined
+    let spawnedArgv: string[] | undefined
+    let resolveDone!: (outcome: { exitCode: number | null; signal: NodeJS.Signals | null }) => void
+
+    const subprocess = {
+      spawn(opts: { argv: string[]; env?: Record<string, string | undefined> }) {
+        spawnedArgv = opts.argv
+        spawnedEnv = opts.env
+        const stdout = new EventEmitter()
+        const stderr = new EventEmitter()
+        const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+          resolveDone = resolve
+        })
+        queueMicrotask(() => {
+          stdout.emit(
+            'data',
+            'Visit https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code\n',
+          )
+        })
+        return {
+          stdout,
+          stderr,
+          stdin: { write() {} },
+          done,
+          terminate() {
+            resolveDone({ exitCode: null, signal: 'SIGTERM' })
+          },
+          waitForExit: () => done,
+        }
+      },
+    } as unknown as SubprocessRuntime
+
+    const driver = createAgyAuthDriver({
+      subprocess,
+      resolveCliPath: () => '/fake/bin/agy',
+    })
+
+    const session = await driver.startInteractiveLogin({ accountDir, timeoutMs: 10_000 })
+    expect(spawnedArgv).toContain('--login')
+    expect(spawnedEnv?.SSH_CONNECTION).toBe('1')
+    expect(session.authUrl).toBe(
+      'https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code',
+    )
+    session.cancel()
+    resolveDone({ exitCode: 1, signal: null })
+    await expect(session.result).rejects.toThrow(/取消/)
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
