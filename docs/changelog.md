@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 未发布
+
+- 收紧迟到工具结果的三个边界：按当前消费步追踪 `checkpointDirty`，正常 prompt settle 仅在该步 `advance` 已完成后持久化并清除 `inFlight`，避免首轮或后续续轮的 settle 早于消费者 advance 时用旧快照覆盖在途状态，turn 注销后的延迟取消确认也能按当前步状态保存快照，重载后继续严格拒绝孤儿/重复结果；仅在新 prompt 起点清除上一轮遗留 `cancelled`，本轮取消即使工具 finish 已排队也不会被后续交付覆盖；活动工具续轮复用直接请求来源分类，`schedule` / `im` / `webhook` 与无 source / `user` 一样打断续轮，宿主通知仍透传。新增 adapter + PromptTurn 实际状态路径、取消/settle 交错、多步续轮与磁盘重载回归，未新增官方真机验证。
+- 修复上游 MCP 调用超时并结束 prompt 后，DSH 同步长工具正常返回却报 `AGY_SESSION_UNRECOVERABLE`：只有与 fresh 中经 `outputHash` 锚定的 assistant 调用 ID 唯一且完整匹配的迟到结果才走 `reset-fresh`，新建 ACP 会话并重放当前历史（含最新工具结果）。孤立、重复、跨回合及输出指纹不符的结果仍拒绝；取消、压缩、developer 退休与路由校验保持既有语义。
+- 新轮开始前清理已结束 prompt 的残留 turn 路由与 MCP 监听，避免旧回合串入新轮及 busy 状态泄漏。新增纯逻辑、内存/磁盘协调器与无需真实凭据的适配器回归；上游证据见 [claims.md](claims.md) #61。
+- 补齐迟到结果恢复边界：与当前请求提取共用 `user/schedule/im/webhook` 分类，允许 system/developer/宿主通知前置或穿插 assistant 输出，但拒绝跨真实请求或结果后的新 assistant；确认 `reset-fresh` 后撤销旧 MCP scope/token/pending，空工具集不再遗留可用入口，旧 HTTP 通道延后一轮关闭以便挂起调用先收到错误响应。冷重放保留当前请求最后一条 assistant 之后的整批工具结果，即使超出预算；较早结果仍可裁剪。新增本地回归覆盖这些边界，未新增上游真机验证。
+
 ## 1.3.17 · 2026-12-10（修复 #18 Windows 交互登录重复弹浏览器、`&` 截断及隔离环境冷启动损坏浏览器配置）
 
 - **修复：抑制 `agy acp --login` 在隔离环境中自动拉起浏览器，并移除宿主侧 `openExternalUrl`（#18）**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)、[src/index.ts](../src/index.ts)）：

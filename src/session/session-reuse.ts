@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import { isDirectUserRequest } from './message-source.js'
 
 export const ROUTE_FINGERPRINT_VERSION = 3
 
@@ -268,6 +269,37 @@ export function outputMatches(fresh: readonly RequestMessage[], expected: string
   return outputHash(blocks) === expected
 }
 
+/**
+ * 迟到结果只能配对本次已交付输出中的调用，不能从历史其它轮次搜索同名 ID。
+ * 输出必须完整命中 outputHash；调用与结果 ID 均唯一、非空且集合相等。
+ * system/developer 与宿主上下文通知不开启新轮次，真实 user 输入之后的结果则不属于本次工具续轮。
+ */
+export function hasMatchingLateToolResults(fresh: readonly RequestMessage[], expected: string | undefined): boolean {
+  if (expected === undefined) return false
+  const blocks: ContentBlock[] = []
+  const callIds = new Set<string>()
+  const remaining = new Set<string>()
+  let resultsSeen = false
+  let inputSeen = false
+  for (const message of fresh) {
+    if (isDirectUserRequest(message)) inputSeen = true
+    if (message.role === 'assistant') {
+      if (inputSeen || resultsSeen) return false
+      blocks.push(...message.content)
+      for (const block of message.content) {
+        if (block.type !== 'tool-call') continue
+        if (typeof block.id !== 'string' || block.id.trim() === '' || callIds.has(block.id)) return false
+        callIds.add(block.id)
+        remaining.add(block.id)
+      }
+    } else if (message.role === 'tool') {
+      if (inputSeen || !remaining.delete(message.toolCallId)) return false
+      resultsSeen = true
+    }
+  }
+  return callIds.size > 0 && remaining.size === 0 && outputHash(blocks) === expected
+}
+
 export function looksLikeInterruptedTurn(fresh: readonly RequestMessage[], expected: string | undefined): boolean {
   if (expected === undefined) return false
   return fresh.some((message) => message.role === 'assistant')
@@ -340,9 +372,7 @@ export class ContinuationState {
   isHostContext(message: RequestMessage): boolean {
     if (message.role === 'system' || message.role === 'developer') return !this.#knownIds.has(messageId(message))
     if (message.role !== 'user') return false
-    const kind = messageSourceKind(message)
-    // 无 source（手造 RequestUserInput）或 source.kind === 'user' 均为真实人类发言，不得视为宿主上下文。
-    if (kind === undefined || kind === 'user') return false
+    if (isDirectUserRequest(message)) return false
     return !this.#knownIds.has(messageId(message))
   }
 

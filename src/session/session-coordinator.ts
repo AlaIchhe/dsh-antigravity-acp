@@ -18,6 +18,7 @@ import {
   corePrefixHash,
   developerMessageDigests,
   hasCompactionCheckpoint,
+  hasMatchingLateToolResults,
   hasMatchingTailOutputWithNewInput,
   incrementalMessages,
   looksLikeInterruptedTurn,
@@ -199,14 +200,19 @@ export function evaluateRecordContinuity(
   }
 
   const fresh = options.messages.slice(deltaStartIndex)
+  if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
+    // 已结束的 prompt 无法再通过 MCP 续轮。先严格锚定本次已交付输出，
+    // 不允许不匹配的结果落入下方「疑似异常中断」的宽松恢复分支。
+    if (hasMatchingLateToolResults(fresh, record.outputHash)) {
+      return { ok: false, kind: 'reset-fresh', reason: '已交付工具调用的迟到结果完整匹配，按新会话继续（历史保留）' }
+    }
+    return { ok: false, kind: 'unrecoverable', reason: '新增工具结果未与上一轮已交付输出中的调用一一匹配' }
+  }
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
     if (looksLikeInterruptedTurn(fresh, record.outputHash)) {
       return { ok: false, kind: 'reset-fresh', reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始` }
     }
     return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
-  }
-  if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
-    return { ok: false, kind: 'unrecoverable', reason: '新增消息包含未匹配的工具结果' }
   }
   if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults: record.cancelled === true }).length === 0) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
@@ -744,6 +750,9 @@ export class SessionCoordinator {
    * 又保留「该会话确实存在过且是在途中断」的证据，下一轮可安全 `reset-fresh` 而不是误报无映射。
    */
   async markInFlightBeforePrompt(live: LiveSession): Promise<void> {
+    // 这是新 prompt 的起点，只清除上一轮遗留的取消标记。
+    // 本轮之后发生的取消由 markCancelled 重新设置，不能在 advance(delivered) 中误删。
+    delete live.cancelled
     if (!this.#store) return
     this.#store.set(live.key, {
       sessionId: live.sessionId,
@@ -796,10 +805,8 @@ export class SessionCoordinator {
       live.turnMessageIds = recordTurnMessageId(live.turnMessageIds, emittedHash, advanceOptions.acpMessageId)
     }
     live.systemDigest = systemMessagesDigest(options.messages)
-    if (outcome === 'cancelled') {
-      live.cancelled = true
-    } else if (promptSettled) {
-      delete live.cancelled
+    if (outcome === 'cancelled') live.cancelled = true
+    if (promptSettled && outcome === 'delivered') {
       delete live.consecutiveErrors
       this.#recoverableFreshResets.delete(live.key)
     }

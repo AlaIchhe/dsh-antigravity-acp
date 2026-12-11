@@ -368,8 +368,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         return
       }
       existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
-      this.#registry.cleanupActive(lockKey, existing)
     }
+    // 工具交付后 prompt 可能在宿主执行工具期间结束，旧 stream 的 finally 已先退出。
+    // 新轮开始前移除该残留 turn 的 session 路由与桥监听，避免跨轮接收调用及 busy 泄漏。
+    if (existing) this.#registry.cleanupActive(lockKey, existing)
 
     yield* this.#runNewRound(lockKey, options)
   }
@@ -515,8 +517,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         else if (priorHistory) {
           this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
         }
-      } else if (priorHistory) {
-        this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
+      } else if (decision.kind === 'reset-fresh') {
+        // 必须在 decide 之后作废：提前作废会改变内存/磁盘恢复分支。
+        // 空工具集不会 beginRound，也必须撤销旧凭证、目录与挂起调用。
+        this.#bridge.invalidateScope(bridgeOwner, '重建 ACP 会话，作废旧工具作用域')
+        if (priorHistory) this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
       }
     }
 
@@ -601,6 +606,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
     this.#registry.retainLinkStream(link)
     const continuation = new ContinuationState(options)
+    let active: ActiveConversation | undefined
     const turn = new PromptTurn(sessionId, {
       link,
       bridge: this.#bridge,
@@ -632,7 +638,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#registry.resolvePendingCancel(settledTurn)
         if (response) {
           const own = this.#coordinator.findBySessionId(settledTurn.sessionId)
-          if (own?.cancelled) this.#coordinator.persist(own)
+          // settle 可能早于当前消费步的 advance。只有当前步已落盘才可清除 inFlight；
+          // 多步续轮在每步开始重新置脏，避免用上一工具步的快照覆盖当前输入。
+          // 持有本 turn 的对象而非回查 registry：取消时 onTerminate 可能已注销，
+          // 延迟到达的 settle 仍需读取本步 advance 后的状态并落盘。
+          if (own && own === live && active?.checkpointDirty === false) this.#coordinator.persist(own)
         } else if (settledTurn.terminated && (link.closed || !this.isLinkBusy(link))) {
           void this.#recycleLinkQuietly(link)
         }
@@ -714,7 +724,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     })
 
     const unsubBridge = this.#bridge.onParked(bridgeOwner, (call) => turn.handleParkedCall(call))
-    const active: ActiveConversation = { turn, link, continuation, routeModel: options.model, unsubBridge }
+    active = { turn, link, continuation, routeModel: options.model, checkpointDirty: true, unsubBridge }
     this.#registry.registerActive(lockKey, active)
 
     let promptContent: PromptContent
@@ -766,8 +776,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       turn.startPrompt(promptContent, options.signal)
       let compactionDelivered = false
       for await (const chunk of this.#streamTurnOutcome({
-        turn,
-        continuation,
+        active,
         live,
         options,
         reused,
@@ -844,14 +853,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
       }
 
+      active.checkpointDirty = true
       turn.resume(options.signal)
       await turn.deliverToolResults(results)
 
       const chatKey = reusableSessionKey(options)
       const live = chatKey ? this.#coordinator.getLive(chatKey) : undefined
       yield* this.#streamTurnOutcome({
-        turn,
-        continuation: active.continuation,
+        active,
         live,
         options,
         reused: true,
@@ -875,17 +884,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   async *#streamTurnOutcome(input: {
-    turn: PromptTurn
-    continuation: ContinuationState
+    active: ActiveConversation
     live: LiveSession | undefined
     options: GenerateOptions
     reused: boolean
     onFailed: () => void
   }): AsyncGenerator<StreamChunk> {
-    const { turn, continuation, live, options, reused, onFailed } = input
+    const { active, live, options, reused, onFailed } = input
+    const { turn, continuation } = active
     const emitted: ContentBlock[] = []
     for await (const chunk of drainTurn(turn)) {
       if (chunk.type === 'block-end') {
+        active.checkpointDirty = true
         continuation.emitted(chunk.block)
         emitted.push(structuredClone(chunk.block))
       }
@@ -901,6 +911,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
           ...(turn.lastMessageId ? { acpMessageId: turn.lastMessageId } : {}),
         })
+        active.checkpointDirty = false
         if (outcome === 'failed') onFailed()
       }
       yield chunk

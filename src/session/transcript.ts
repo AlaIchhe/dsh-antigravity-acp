@@ -9,6 +9,7 @@ import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
 import { renderToolSignatures } from './tool-args.js'
+import { isDirectUserRequest } from './message-source.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
 const MESSAGE_OPEN_SUFFIX = '">'
@@ -130,16 +131,10 @@ export function encodeMessage(message: RequestMessage): string {
   return `${MESSAGE_OPEN_PREFIX}${message.role}${MESSAGE_OPEN_SUFFIX}${json}${MESSAGE_CLOSE}`
 }
 
-const DIRECT_REQUEST_SOURCE_KINDS = new Set(['user', 'schedule', 'im', 'webhook'])
-
 export function latestUserRequest(messages: readonly RequestMessage[]): RequestMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (!message || message.role !== 'user') continue
-    const source = (message as { readonly source?: { readonly kind?: unknown } }).source
-    if (source === undefined || (typeof source.kind === 'string' && DIRECT_REQUEST_SOURCE_KINDS.has(source.kind))) {
-      return message
-    }
+    if (message && isDirectUserRequest(message)) return message
   }
   return undefined
 }
@@ -261,7 +256,8 @@ function droppedMarker(count: number): RequestMessage {
  * 在字节预算内挑选要重放的消息：
  * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
  * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
- * 3. 仍超出再省略当前请求之后（本轮）较早的工具结果，最后一条工具结果保留。
+ * 3. 仍超出再省略当前请求之后、最后一条 assistant 之前的工具结果。
+ * 当前请求最后一条 assistant 之后的整批工具结果（含宿主通知穿插）保留，即使超预算。
  * 系统消息、最新用户请求及其后的 assistant 消息永不丢弃；短对话原样返回。
  */
 export function fitMessagesToBudget(
@@ -305,11 +301,11 @@ export function fitMessagesToBudget(
   }
   if (dropped > 0) total += markerBytes
 
-  let lastTool = -1
+  let lastAssistant = latestIndex
   for (let index = messages.length - 1; index > latestIndex; index -= 1) {
-    if (messages[index]?.role === 'tool') { lastTool = index; break }
+    if (messages[index]?.role === 'assistant') { lastAssistant = index; break }
   }
-  for (let index = latestIndex + 1; index < lastTool && total > budget; index += 1) elide(index)
+  for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) elide(index)
 
   const result: RequestMessage[] = []
   let markerInserted = false
