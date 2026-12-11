@@ -370,6 +370,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
       }
+      // 工具交付后 prompt 可能在宿主执行工具期间结束，旧 stream 的 finally 已先退出。
+      // 新轮开始前移除该残留 turn 的 session 路由与桥监听，避免跨轮接收调用及 busy 泄漏。
       this.#registry.cleanupActive(lockKey, existing)
     }
 
@@ -517,8 +519,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         else if (priorHistory) {
           this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
         }
-      } else if (priorHistory) {
-        this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
+      } else if (decision.kind === 'reset-fresh') {
+        // 必须在 decide 之后作废：提前作废会改变内存/磁盘恢复分支。
+        // 空工具集不会 beginRound，也必须撤销旧凭证、目录与挂起调用。
+        this.#bridge.invalidateScope(bridgeOwner, '重建 ACP 会话，作废旧工具作用域')
+        if (priorHistory) this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
       }
     }
 
@@ -603,6 +608,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
     this.#registry.retainLinkStream(link)
     const continuation = new ContinuationState(options)
+    let active: ActiveConversation | undefined
     const turn = new PromptTurn(sessionId, {
       link,
       bridge: this.#bridge,
@@ -635,11 +641,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         if (response) {
           const own = this.#coordinator.findBySessionId(settledTurn.sessionId)
           if (own?.cancelled) {
-            this.#coordinator.persist(own)
+            // settle 可能早于当前消费步的 advance。只有当前步已落盘才可清除 inFlight；
+            // 持有本 turn 的 active 对象而非回查 registry：取消时 onTerminate 可能已注销，
+            // 延迟到达的 settle 仍需读取本步 advance 后的状态并落盘。
+            if (own === live && active?.checkpointDirty === false) this.#coordinator.persist(own)
           } else if (settledTurn.roundEnded && !settledTurn.terminated) {
-            // 工具挂起等待 DSH 回喂期间上游 ACP prompt 已提前结束（例如 agy 180s MCP CallTool 超时，Issue #19）：
-            // 旧 ACP 会话已与 DSH 历史分叉，立即回收注册表与桥挂起项、仅移除内存句柄（保留磁盘 inFlight 标记
-            // 并允许同进程 reset-fresh 重建），避免泄漏 #turnsBySession / isLinkBusy 或把后续续跑判死。
+            // 工具挂起等待 DSH 回喂期间上游 ACP prompt 已提前结束（例如 agy 180s MCP CallTool 超时，Issue #19 / PR #20）：
+            // 旧 ACP 会话已与 DSH 历史分叉，绝不 persist(own) 清除 inFlight（否则无 tool 结果时会被误复用），
+            // 立即回收注册表与桥挂起项、静默关闭旧会话，仅移除内存句柄（保留磁盘 inFlight 标记并允许同进程 reset-fresh 重建），
+            // 避免泄漏 #turnsBySession / isLinkBusy 或误复用分叉会话。
             const parkedActive = this.#registry.getBySession(settledTurn.sessionId)
             if (parkedActive) this.#registry.cleanupActive(lockKey, parkedActive)
             this.#bridge.resetPending('工具等待期间上游 ACP 回合已提前结束，将新建会话续跑', bridgeOwner)
@@ -729,7 +739,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     })
 
     const unsubBridge = this.#bridge.onParked(bridgeOwner, (call) => turn.handleParkedCall(call))
-    const active: ActiveConversation = { turn, link, continuation, routeModel: options.model, unsubBridge }
+    active = { turn, link, continuation, routeModel: options.model, checkpointDirty: true, unsubBridge }
     this.#registry.registerActive(lockKey, active)
 
     let promptContent: PromptContent
@@ -781,8 +791,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       turn.startPrompt(promptContent, options.signal)
       let compactionDelivered = false
       for await (const chunk of this.#streamTurnOutcome({
-        turn,
-        continuation,
+        active,
         live,
         options,
         reused,
@@ -859,14 +868,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
       }
 
+      active.checkpointDirty = true
       turn.resume(options.signal)
       await turn.deliverToolResults(results)
 
       const chatKey = reusableSessionKey(options)
       const live = chatKey ? this.#coordinator.getLive(chatKey) : undefined
       yield* this.#streamTurnOutcome({
-        turn,
-        continuation: active.continuation,
+        active,
         live,
         options,
         reused: true,
@@ -890,17 +899,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   async *#streamTurnOutcome(input: {
-    turn: PromptTurn
-    continuation: ContinuationState
+    active: ActiveConversation
     live: LiveSession | undefined
     options: GenerateOptions
     reused: boolean
     onFailed: () => void
   }): AsyncGenerator<StreamChunk> {
-    const { turn, continuation, live, options, reused, onFailed } = input
+    const { active, live, options, reused, onFailed } = input
+    const { turn, continuation } = active
     const emitted: ContentBlock[] = []
     for await (const chunk of drainTurn(turn)) {
       if (chunk.type === 'block-end') {
+        active.checkpointDirty = true
         continuation.emitted(chunk.block)
         emitted.push(structuredClone(chunk.block))
       }
@@ -916,6 +926,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
           ...(turn.lastMessageId ? { acpMessageId: turn.lastMessageId } : {}),
         })
+        active.checkpointDirty = false
         if (outcome === 'failed') onFailed()
       }
       yield chunk

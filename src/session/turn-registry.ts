@@ -18,6 +18,8 @@ export interface ActiveConversation {
   link: AgentLink
   continuation: ContinuationState
   routeModel: string
+  /** 当前消费步尚未通过 advance 落盘；防止 settle 用上一步快照清除 inFlight。 */
+  checkpointDirty: boolean
   unsubBridge: () => void
 }
 

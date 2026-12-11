@@ -480,9 +480,11 @@ export class McpToolBridge {
   #closeScopeChannels(scope: BridgeScope): void {
     const channels = [...scope.sessions.values()]
     scope.sessions.clear()
-    for (const channel of channels) {
-      void this.#closeChannelQuietly(channel)
-    }
+    // resetPending() 先 resolve 挂起的 MCP handler；推迟到下一轮再关闭旧传输，
+    // 让错误响应有机会写回客户端，同时凭证与 scope 仍在当前轮立即失效。
+    setImmediate(() => {
+      for (const channel of channels) void this.#closeChannelQuietly(channel)
+    })
   }
 
   #resolveScopeByAuth(header: string | string[] | undefined): BridgeScope | undefined {
