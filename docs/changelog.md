@@ -4,7 +4,7 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
-## 未发布
+## 1.3.19 · 2026-12-11（合并 PR #20：收紧迟到工具结果校验、请求来源统一、冷重放整批工具结果保护与取消/重置边界）
 
 - **加固：合并 PR #20 收紧迟到工具结果校验、请求来源统一、冷重放整批工具结果保护与取消/重置边界**（[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-registry.ts](../src/session/turn-registry.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)）：
   - 新增 `hasMatchingLateToolResults()`，对静态映射中出现迟到 `role: 'tool'` 的场景严格校验 `outputHash` 与工具调用 ID 一一对应完整后再走 `reset-fresh`，孤儿/重复/缺失/跨真实请求的结果继续拒绝；
@@ -12,6 +12,7 @@
   - `fitMessagesToBudget()` 改为保护当前请求最后一条 `assistant` 之后的整批工具结果，避免并行多工具结果在冷重放超预算时提前省略同批次前序结果；
   - 确认 `reset-fresh` 后显式 `invalidateScope()` 覆盖空工具集（`tools=[]`）场景，`#closeScopeChannels()` 延后一轮 `setImmediate` 关闭旧传输让挂起调用先收到错误响应；
   - 新增 `checkpointDirty` 保护延迟取消确认的落盘时机，并将 `delete live.cancelled` 移至 `markInFlightBeforePrompt()`（新 prompt 起点），避免排队中的工具交付覆盖本轮取消标记；同时保留 `v1.3.18` 的后台提前落定即时清理策略（工具挂起期间上游提前结束 `session/prompt` 时绝不清除磁盘 `inFlight`，立刻回收 `TurnRegistry` 防止 `isLinkBusy` 泄漏并关闭已分叉旧 ACP 会话，避免无 `tool` 结果时误复用分叉会话）。
+- **台账与验证**：整合 PR #20 真实故障现场 SQLite 超时证据至 [docs/claims.md](../docs/claims.md) #61；[tests/session-core.test.ts](../tests/session-core.test.ts) 补齐迟到工具结果严格校验、请求来源统一、预算整批保护、取消/settle 交错及防分叉复用回归；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 182/182）及 `npm run test:real`（`tests/real-session-core.test.ts` 8/8）全绿通过。
 
 ## 1.3.18 · 2026-12-11（修复 #19 工具长挂起超时后触发 `AGY_SESSION_UNRECOVERABLE` 永久锁死与句柄泄漏）
 
