@@ -369,6 +369,20 @@ describe('agy verification URL unescaping & refusal classification', () => {
         { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
       )).toBeUndefined()
 
+      // 4b. allowedBrainRoots 为空数组、省略或仅含空白时必须 fail-closed 严格拒绝
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [] },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile),
+        { sessionId: sid, hasDeliveredImage: true },
+      )).toBeUndefined()
+      expect(matchOffloadedMediaRead(
+        mkReq(mediaFile),
+        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: ['', '   '] },
+      )).toBeUndefined()
+
       // 5. PromptTurn 端到端门控：回图前拒绝，回图后放行 offload media、仍拒绝普通工作区文件
       const pending = new Set<string>(['call-img'])
       const offloadedAllowed: string[] = []

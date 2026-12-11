@@ -22,7 +22,7 @@ import {
   launchAcpAgent,
 } from '../protocol/agent-link.js'
 import type { AgentLinkHandlers } from '../protocol/agent-link.js'
-import { withAbort } from './abort.js'
+import { AGY_ABORTED_CODE, withAbort } from './abort.js'
 import {
   AGY_BINARY_ERROR,
   createRuntimeDirectory,
@@ -78,11 +78,13 @@ interface InflightLaunch {
   readonly abort: AbortController
   readonly promise: Promise<ManagedRuntime>
   waiters: number
+  settled: boolean
 }
 
 export class AcpRuntimeManager {
   #current: ManagedRuntime | undefined
   readonly #retired = new Map<AgentLink, ManagedRuntime>()
+  readonly #recycling = new Map<AgentLink, { readonly accountId: string; readonly promise: Promise<void> }>()
   readonly #inflights = new Set<InflightLaunch>()
   #disposed = false
   readonly #options: AcpRuntimeManagerOptions
@@ -136,13 +138,18 @@ export class AcpRuntimeManager {
       proxyKey,
       abort,
       waiters: 0,
+      settled: false,
       promise: Promise.resolve(undefined as unknown as ManagedRuntime),
     }
     const promise = this.#launch(handlers, account, proxyKey, abort.signal).then(
-      (managed) => {
-        if (this.#disposed) {
-          void this.#recycleManaged(managed).catch(() => undefined)
-          throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
+      async (managed) => {
+        inflight.settled = true
+        if (this.#disposed || abort.signal.aborted) {
+          await this.#recycleManaged(managed).catch(() => undefined)
+          if (this.#disposed) {
+            throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
+          }
+          throw new LlmError('启动共享 Antigravity ACP 进程时被取消', AGY_ABORTED_CODE)
         }
         const latest = this.#options.resolveAccount()
         const latestProxyKey = this.#currentProxyKey()
@@ -156,11 +163,16 @@ export class AcpRuntimeManager {
         }
         return managed
       },
+      (error) => {
+        inflight.settled = true
+        throw error
+      },
     )
     ;(inflight as { promise: Promise<ManagedRuntime> }).promise = promise
     this.#inflights.add(inflight)
     // 避免所有等待者提前取消后底层 promise 变成 unhandledRejection，并在结算后从集合移除。
     promise.finally(() => {
+      inflight.settled = true
       this.#inflights.delete(inflight)
     }).catch(() => undefined)
 
@@ -173,8 +185,35 @@ export class AcpRuntimeManager {
     if (!this.#current) return
     const account = this.#options.resolveAccount()
     if (this.#current.accountId !== account.id || this.#current.accountRevision !== account.revision) {
-      this.#retireCurrent()
+      this.#retireCurrent(false)
       await this.drainRetired()
+    }
+  }
+
+  /**
+   * 替换或删除隔离账号目录前调用（Windows 句柄释放，P1 #12）：
+   * 退位属于 `accountId` 的当前/在途启动进程，并真正等待全部空闲及正在回收中的该账号进程退出。
+   */
+  async retireForAccount(accountId: string): Promise<void> {
+    const inflights = [...this.#inflights].filter((entry) => entry.accountId === accountId && !entry.settled)
+    for (const entry of inflights) {
+      entry.abort.abort(new Error('目标账号正在重登或删除，中止旧账号启动'))
+    }
+    if (this.#current?.accountId === accountId) {
+      this.#retireCurrent(false)
+    }
+    if (inflights.length > 0) {
+      await Promise.allSettled(inflights.map((entry) => entry.promise))
+      if (this.#current?.accountId === accountId) {
+        this.#retireCurrent(false)
+      }
+    }
+    await this.drainRetired()
+    const inFlightRecycles = [...this.#recycling.values()]
+      .filter((item) => item.accountId === accountId)
+      .map((item) => item.promise)
+    if (inFlightRecycles.length > 0) {
+      await Promise.allSettled(inFlightRecycles)
     }
   }
 
@@ -183,7 +222,7 @@ export class AcpRuntimeManager {
     if (!this.#current) return
     const proxyKey = this.#currentProxyKey()
     if (this.#current.proxyKey !== proxyKey) {
-      this.#retireCurrent()
+      this.#retireCurrent(false)
       await this.drainRetired()
     }
   }
@@ -196,7 +235,7 @@ export class AcpRuntimeManager {
    */
   async retireLink(link: AgentLink): Promise<boolean> {
     if (this.#current?.link !== link) return false
-    this.#retireCurrent()
+    this.#retireCurrent(false)
     await this.drainRetired()
     return true
   }
@@ -250,6 +289,7 @@ export class AcpRuntimeManager {
 
     await Promise.allSettled([
       ...toRecycle.map((managed) => this.#recycleManaged(managed)),
+      ...[...this.#recycling.values()].map((item) => item.promise),
       ...inflights.map((inflight) => inflight.promise.then((managed) => this.#recycleManaged(managed), () => undefined)),
     ])
   }
@@ -258,19 +298,25 @@ export class AcpRuntimeManager {
 
   #findInflight(accountId: string, accountRevision: number, proxyKey: string): InflightLaunch | undefined {
     for (const entry of this.#inflights) {
-      if (entry.accountId === accountId && entry.accountRevision === accountRevision && entry.proxyKey === proxyKey) {
+      if (
+        !entry.settled
+        && !entry.abort.signal.aborted
+        && entry.accountId === accountId
+        && entry.accountRevision === accountRevision
+        && entry.proxyKey === proxyKey
+      ) {
         return entry
       }
     }
     return undefined
   }
 
-  #retireCurrent(): void {
+  #retireCurrent(autoDrain = true): void {
     const prev = this.#current
     if (!prev) return
     this.#current = undefined
     this.#retired.set(prev.link, prev)
-    if (prev.link.closed || !this.#options.isLinkBusy?.(prev.link)) {
+    if (autoDrain && (prev.link.closed || !this.#options.isLinkBusy?.(prev.link))) {
       void this.drainRetired()
     }
   }
@@ -282,21 +328,31 @@ export class AcpRuntimeManager {
       return await withAbort(inflight.promise, signal, '等待共享 Antigravity ACP 进程启动时被取消')
     } finally {
       inflight.waiters -= 1
-      // 仅当所有等待者都取消（或插件卸载）时才中止底层启动，绝不因单方取消误杀同行者。
-      if (inflight.waiters === 0 && signal?.aborted) {
+      // 仅当尚未结算且所有等待者都取消时才中止底层启动，绝不因单方取消或已上线后的晚到取消误杀共享进程。
+      if (!inflight.settled && inflight.waiters === 0 && signal?.aborted) {
         inflight.abort.abort(signal.reason ?? new Error('所有等待方已取消'))
       }
     }
   }
 
-  async #recycleManaged(managed: ManagedRuntime): Promise<void> {
-    managed.handle.terminate()
-    await managed.link.close().catch(() => undefined)
-    const exited = await managed.handle.waitForExit(AbortSignal.timeout(10_000)).catch(() => false)
-    if (!exited) {
-      throw new LlmError('Antigravity ACP 受管进程未能在回收期限内退出', AGY_LINK_ERROR.LINK_CLOSED)
-    }
-    await releaseRuntimeDirectory(managed.directory).catch(() => undefined)
+  #recycleManaged(managed: ManagedRuntime): Promise<void> {
+    const existing = this.#recycling.get(managed.link)
+    if (existing) return existing.promise
+    const promise = (async () => {
+      managed.handle.terminate()
+      await managed.link.close().catch(() => undefined)
+      const exited = await managed.handle.waitForExit(AbortSignal.timeout(10_000)).catch(() => false)
+      if (!exited) {
+        throw new LlmError('Antigravity ACP 受管进程未能在回收期限内退出', AGY_LINK_ERROR.LINK_CLOSED)
+      }
+      await releaseRuntimeDirectory(managed.directory).catch(() => undefined)
+    })().finally(() => {
+      if (this.#recycling.get(managed.link)?.promise === promise) {
+        this.#recycling.delete(managed.link)
+      }
+    })
+    this.#recycling.set(managed.link, { accountId: managed.accountId, promise })
+    return promise
   }
 
   async #launch(
@@ -310,12 +366,18 @@ export class AcpRuntimeManager {
     let directory: RuntimeDirectory | undefined
     let handle: SubprocessHandle | undefined
     let link: AgentLink | undefined
+    let launchAbortBound = false
+    const onLaunchAbort = (): void => {
+      handle?.terminate()
+      void link?.close().catch(() => undefined)
+    }
 
     try {
       const proxy = this.#resolveProxyOrThrow(config)
       const binary = await ensureAgentBinary({
         cliPath: config.agyCliPath,
       })
+      launchSignal.throwIfAborted()
 
       const lowIntegrity = this.#options.checkLowIntegrity
         ? await this.#options.checkLowIntegrity(binary.executablePath)
@@ -323,6 +385,7 @@ export class AcpRuntimeManager {
       if (lowIntegrity) {
         throw new LlmError(describeLowIntegrity(binary.executablePath), AGY_BINARY_ERROR.LOW_INTEGRITY)
       }
+      launchSignal.throwIfAborted()
 
       if (account.dir && !hasVerifiedIsolatedSignIn(account.dir)) {
         throw new LlmError(
@@ -339,15 +402,21 @@ export class AcpRuntimeManager {
         try {
           managedAgent = await ensureManagedCustomAgent(this.#options.cacheDir)
         } catch (error) {
-          this.#options.log?.warn?.('antigravity-acp: 准备托管 CustomAgent 失败，将回退到默认 agent 启动', error)
+          const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
+          throw new LlmError(
+            `托管 CustomAgent 初始化失败（缓存目录不可写或无权限，已阻断启动以避免回退默认 Agent 暴露原生工具）：${detail}`,
+            AGY_LINK_ERROR.LAUNCH_FAILED,
+          )
         }
       }
       launchSignal.throwIfAborted()
       directory = await createRuntimeDirectory()
+      launchSignal.throwIfAborted()
       const extraArgs = [
         ...resolveAgentArgs(config.extraArgs, managedAgent ? { managedAgent } : undefined),
         ...isolationArgsForAccount(account.dir),
       ]
+      // 不将一次性启动 launchSignal 直接传给常驻 launchAcpAgent，避免启动结算后的晚到 abort 反向击杀共享进程。
       handle = launchAcpAgent(this.#options.subprocess, {
         executable: binary.executablePath,
         extraArgs,
@@ -355,7 +424,6 @@ export class AcpRuntimeManager {
         proxy,
         ...(otel ? { otel } : {}),
         ...(account.dir ? { homeDir: account.dir, forceFileTokenStorage: true } : {}),
-        signal: launchSignal,
       })
 
       link = new AgentLink({
@@ -365,10 +433,21 @@ export class AcpRuntimeManager {
         handshakeTimeoutMs: config.handshakeTimeoutMs ?? 120_000,
         handlers,
       })
+      launchSignal.addEventListener('abort', onLaunchAbort, { once: true })
+      launchAbortBound = true
+      if (launchSignal.aborted) {
+        onLaunchAbort()
+        throw new LlmError('等待共享 Antigravity ACP 进程启动时被取消', AGY_ABORTED_CODE)
+      }
       link.start()
 
       await link.initialize({ clientCapabilities: AGY_CLIENT_CAPABILITIES })
+      launchSignal.removeEventListener('abort', onLaunchAbort)
+      launchAbortBound = false
 
+      if (launchSignal.aborted) {
+        throw new LlmError('等待共享 Antigravity ACP 进程启动时被取消', AGY_ABORTED_CODE)
+      }
       if (this.#disposed) throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
 
       this.#options.log?.info(`antigravity-acp: 共享 ACP 进程就绪（账号=${account.id}，来源=${binary.source}）`)
@@ -381,6 +460,10 @@ export class AcpRuntimeManager {
         proxyKey,
       }
     } catch (error) {
+      if (launchAbortBound) {
+        launchSignal.removeEventListener('abort', onLaunchAbort)
+        launchAbortBound = false
+      }
       handle?.terminate()
       await link?.close().catch(() => undefined)
       if (directory) {
@@ -389,6 +472,9 @@ export class AcpRuntimeManager {
         }
       }
       if (error instanceof LlmError) throw error
+      if (launchSignal.aborted) {
+        throw new LlmError('等待共享 Antigravity ACP 进程启动时被取消', AGY_ABORTED_CODE)
+      }
       const stderr = handle?.collected.stderr?.readFrom(0).text ?? ''
       const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
       const tail = stderr.trim() ? `（stderr: ${redactSensitiveText(stderr.trim().slice(-240))}）` : ''

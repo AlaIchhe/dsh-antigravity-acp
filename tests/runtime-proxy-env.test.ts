@@ -5,10 +5,14 @@
  */
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
+import { AGY_LINK_ERROR } from '../src/protocol/agent-link.js'
 import {
   ProxyConfigError,
   ambientProxyEnv,
@@ -342,6 +346,239 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     cleaner.dispose()
     await new Promise((r) => setTimeout(r, 30))
     expect(calls).toHaveLength(2)
+  })
+
+  it('ensureManagedCustomAgent writes atomically without leftover .tmp files and AcpRuntimeManager fails closed when cacheDir is unwritable', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-managed-atomic-'))
+    tempDirs.push(dir)
+
+    // 1. 并发冷启 ensureManagedCustomAgent：所有落盘文件完整、权限 0600 且无任何残留 .tmp 文件
+    const profiles = await Promise.all([
+      ensureManagedCustomAgent(dir),
+      ensureManagedCustomAgent(dir),
+      ensureManagedCustomAgent(dir),
+    ])
+    const profile = profiles[0]!
+    expect(readFileSync(profile.agentFile, 'utf8')).toBe(MANAGED_CUSTOM_AGENT_MARKDOWN)
+    expect(() => JSON.parse(readFileSync(profile.hooksFile, 'utf8'))).not.toThrow()
+    if (process.platform !== 'win32') {
+      for (const file of [profile.agentFile, profile.hooksFile, profile.hookScriptFile, profile.denyHookScriptFile]) {
+        expect(statSync(file).mode & 0o777).toBe(0o600)
+      }
+    }
+    const checkNoTmp = (targetDir: string): void => {
+      for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+        expect(entry.name.endsWith('.tmp')).toBe(false)
+        if (entry.isDirectory()) checkNoTmp(join(targetDir, entry.name))
+      }
+    }
+    checkNoTmp(profile.rootDir)
+
+    // 2. 缓存目录不可写（同名普通文件阻塞目录创建，对 root 与普通用户均必然失败）：
+    //    AcpRuntimeManager 必须 fail-closed 拒绝启动，绝不回退默认 Agent 也绝不 spawn 子进程
+    const fakeBin = join(dir, 'agy')
+    writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 })
+    const unwritableCache = join(dir, 'cache-is-a-file')
+    writeFileSync(unwritableCache, 'blocker')
+
+    let spawnCount = 0
+    const subprocess = {
+      spawn() {
+        spawnCount += 1
+        throw new Error('should not spawn when managed custom agent fails')
+      },
+    } as unknown as SubprocessRuntime
+
+    const manager = new AcpRuntimeManager({
+      subprocess,
+      readConfig: () => ({ agyCliPath: fakeBin }),
+      resolveAccount: () => ({ id: 'acc-1', alias: 'System', revision: 1, system: true, home: dir }),
+      cacheDir: unwritableCache,
+      checkLowIntegrity: async () => false,
+    })
+    try {
+      await expect(manager.getLink({})).rejects.toMatchObject({
+        code: AGY_LINK_ERROR.LAUNCH_FAILED,
+        message: expect.stringContaining('托管 CustomAgent 初始化失败'),
+      })
+      expect(spawnCount).toBe(0)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('AcpRuntimeManager avoids killing freshly published link on microtask-slot waiter abort, and aborts/cleans up when sole waiter aborts before init', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-rt-race-'))
+    tempDirs.push(dir)
+    const fakeBin = join(dir, 'agy')
+    writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 })
+
+    interface FakeProc {
+      readonly passedSignal: AbortSignal | undefined
+      terminated: boolean
+      readonly initRequested: Promise<{ id: unknown; protocolVersion: unknown }>
+      replyInitialize: () => void
+    }
+    const procs: FakeProc[] = []
+    const spawnWaiters = new Map<number, Array<(proc: FakeProc) => void>>()
+    const waitForSpawn = (index: number): Promise<FakeProc> => {
+      const existing = procs[index]
+      if (existing) return Promise.resolve(existing)
+      return new Promise<FakeProc>((resolve) => {
+        const list = spawnWaiters.get(index) ?? []
+        list.push(resolve)
+        spawnWaiters.set(index, list)
+      })
+    }
+
+    const subprocess = {
+      spawn(options: Parameters<SubprocessRuntime['spawn']>[0]) {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        let terminated = false
+        let resolveDone!: (outcome: { exitCode: number | null; signal: NodeJS.Signals | null }) => void
+        const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((r) => { resolveDone = r })
+        let resolveInitReq!: (req: { id: unknown; protocolVersion: unknown }) => void
+        const initRequested = new Promise<{ id: unknown; protocolVersion: unknown }>((r) => { resolveInitReq = r })
+        let initReq: { id: unknown; protocolVersion: unknown } | undefined
+
+        let buf = ''
+        stdin.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8')
+          for (;;) {
+            const nl = buf.indexOf('\n')
+            if (nl === -1) break
+            const line = buf.slice(0, nl).trim()
+            buf = buf.slice(nl + 1)
+            if (!line) continue
+            const msg = JSON.parse(line) as { id?: unknown; method?: string; params?: { protocolVersion?: unknown } }
+            if (msg.method === 'initialize') {
+              initReq = { id: msg.id, protocolVersion: msg.params?.protocolVersion ?? 1 }
+              resolveInitReq(initReq)
+            }
+          }
+        })
+
+        const terminate = (): void => {
+          if (terminated) return
+          terminated = true
+          proc.terminated = true
+          stdin.end()
+          stdout.end()
+          resolveDone({ exitCode: 0, signal: 'SIGTERM' })
+        }
+
+        const proc: FakeProc = {
+          passedSignal: options.signal,
+          terminated: false,
+          initRequested,
+          replyInitialize: () => {
+            if (!initReq || terminated) return
+            stdout.write(`${JSON.stringify({
+              jsonrpc: '2.0',
+              id: initReq.id,
+              result: { protocolVersion: initReq.protocolVersion, agentCapabilities: {} },
+            })}\n`)
+          },
+        }
+        const idx = procs.length
+        procs.push(proc)
+        for (const notify of spawnWaiters.get(idx) ?? []) notify(proc)
+        spawnWaiters.delete(idx)
+
+        return {
+          stdin,
+          stdout,
+          stderr: null,
+          control: undefined,
+          collected: {
+            stderr: { readFrom: () => ({ text: '', nextOffset: 0, truncated: false }) },
+          },
+          done,
+          terminate,
+          waitForExit: async () => {
+            if (terminated) return true
+            await done
+            return true
+          },
+        } as unknown as SubprocessHandle
+      },
+    } as unknown as SubprocessRuntime
+
+    // 场景 1：initialize 刚成功并进入 promise.then 发布 #current 的同微任务槽内，原等待方 abort
+    //        -> 不得反向击杀已上线共享进程，后续 getLink 必须直接复用该健康链路
+    const acLate = new AbortController()
+    let resolveAccountCalls = 0
+    const manager1 = new AcpRuntimeManager({
+      subprocess,
+      readConfig: () => ({ agyCliPath: fakeBin }),
+      resolveAccount: () => {
+        resolveAccountCalls += 1
+        // 第 2 次调用恰好发生在 promise.then 发布 this.#current 的微任务槽内
+        if (resolveAccountCalls === 2) {
+          acLate.abort(new Error('waiter aborted at exact publish microtask'))
+        }
+        return { id: 'acc-race', alias: 'Race', revision: 1, system: true, home: dir }
+      },
+      disableManagedAgent: true,
+      checkLowIntegrity: async () => false,
+    })
+
+    try {
+      const p1 = manager1.getLink({}, acLate.signal)
+      const proc0 = await waitForSpawn(0)
+      await proc0.initRequested
+      expect(proc0.passedSignal).toBeUndefined()
+      proc0.replyInitialize()
+
+      await expect(p1).rejects.toThrow(/取消/)
+      // 等待所有微任务/finally 收尾，确认刚上线的共享进程完全未被击杀
+      await new Promise((r) => setTimeout(r, 20))
+      expect(procs).toHaveLength(1)
+      expect(proc0.terminated).toBe(false)
+
+      const reusedLink = await manager1.getLink({})
+      expect(reusedLink.closed).toBe(false)
+      expect(procs).toHaveLength(1)
+    } finally {
+      await manager1.dispose()
+    }
+    expect(procs[0]!.terminated).toBe(true)
+
+    // 场景 2：启动尚未完成时唯一等待方 abort -> 正确中止并回收，绝不写入 #current，后续 getLink 拉起全新进程
+    const acEarly = new AbortController()
+    const manager2 = new AcpRuntimeManager({
+      subprocess,
+      readConfig: () => ({ agyCliPath: fakeBin }),
+      resolveAccount: () => ({ id: 'acc-early', alias: 'Early', revision: 1, system: true, home: dir }),
+      disableManagedAgent: true,
+      checkLowIntegrity: async () => false,
+    })
+
+    try {
+      const pEarly = manager2.getLink({}, acEarly.signal)
+      const proc1 = await waitForSpawn(1)
+      await proc1.initRequested
+      expect(proc1.passedSignal).toBeUndefined()
+      acEarly.abort(new Error('sole waiter cancelled during initialize'))
+
+      await expect(pEarly).rejects.toThrow(/取消/)
+      await new Promise((r) => setTimeout(r, 20))
+      expect(proc1.terminated).toBe(true)
+
+      // 下一次 getLink 必须启动全新进程，绝不复用已中止的旧进程
+      const pFresh = manager2.getLink({})
+      const proc2 = await waitForSpawn(2)
+      await proc2.initRequested
+      proc2.replyInitialize()
+      const freshLink = await pFresh
+      expect(freshLink.closed).toBe(false)
+      expect(procs).toHaveLength(3)
+      expect(proc2.terminated).toBe(false)
+    } finally {
+      await manager2.dispose()
+    }
+    expect(procs[2]!.terminated).toBe(true)
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)('runs real `agy models` and folds real per-family tiers', async () => {

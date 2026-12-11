@@ -17,8 +17,9 @@
  *   `{"decision":"deny"}` hook（上游 `CompileToolMatcher` 自动加 `\A(?:...)\z` 全串锚定，
  *   不会误伤 `mcp_dsh-tools_*` 桥工具）。
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { writeAtomicText } from '../storage/atomic-json.js'
 import { resolveCacheDir } from './binary.js'
 
 export const MANAGED_CUSTOM_AGENT_NAME = 'dsh-bridge'
@@ -95,7 +96,7 @@ export interface ManagedCustomAgentProfile {
 async function writeIfChanged(filePath: string, content: string): Promise<void> {
   const existing = await readFile(filePath, 'utf8').catch(() => undefined)
   if (existing !== content) {
-    await writeFile(filePath, content, { encoding: 'utf8', mode: 0o600 })
+    await writeAtomicText(filePath, content, 0o600)
   }
 }
 

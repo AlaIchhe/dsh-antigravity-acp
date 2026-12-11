@@ -142,6 +142,8 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   let currentQuotaCache: QuotaSnapshot | null = null
   const accountQuotaCache = new Map<string, QuotaSnapshot>()
   let activeAccountIdCache: string | null = null
+  let accountsEpoch = 0
+  let mutationEpoch = 0
   let globalQuotaEpoch = 0
   let currentQuotaEpoch = 0
   const accountQuotaEpochs = new Map<string, number>()
@@ -150,6 +152,18 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   let inflightListAccounts: Promise<AccountsResult> | undefined
 
   const accountEpochFor = (accountId: string): number => accountQuotaEpochs.get(accountId) ?? 0
+
+  const bumpAccountsEpoch = (): number => {
+    accountsEpoch += 1
+    inflightListAccounts = undefined
+    return accountsEpoch
+  }
+
+  const invalidateCurrentQuota = (): void => {
+    currentQuotaEpoch += 1
+    currentQuotaCache = null
+    inflightCurrent.clear()
+  }
 
   const clearInflightForAccount = (accountId: string): void => {
     const prefix = `${accountId}:`
@@ -171,10 +185,12 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     }
   }
 
-  const observeAccounts = (result: AccountsResult): AccountsResult => {
+  const observeAccounts = (result: AccountsResult, options?: { forceSwitch?: boolean }): AccountsResult => {
     const prevActive = activeAccountIdCache
     activeAccountIdCache = result.activeAccountId
-    if (prevActive !== null && result.activeAccountId !== prevActive) {
+    const switched = options?.forceSwitch === true
+      || (prevActive !== null && result.activeAccountId !== prevActive)
+    if (switched) {
       currentQuotaEpoch += 1
       inflightCurrent.clear()
       const cachedForNext = accountQuotaCache.get(result.activeAccountId)
@@ -275,7 +291,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       }
     },
     notifyAccountChanged(options) {
-      inflightListAccounts = undefined
+      bumpAccountsEpoch()
       if (options?.invalidate) {
         globalQuotaEpoch += 1
         currentQuotaEpoch += 1
@@ -293,8 +309,9 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
     listAccounts() {
       if (inflightListAccounts) return inflightListAccounts
+      const startAccountsEpoch = accountsEpoch
       const task = call<AccountsResult>((face) => face.listAccounts?.())
-        .then(observeAccounts)
+        .then((res) => (startAccountsEpoch === accountsEpoch ? observeAccounts(res) : res))
         .finally(() => {
           if (inflightListAccounts === task) inflightListAccounts = undefined
         })
@@ -302,35 +319,67 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       return task
     },
     startAccountLogin: (req) => {
-      inflightListAccounts = undefined
-      return call<AccountsResult>((face) => face.startAccountLogin?.(req)).then(observeAccounts)
+      const startMutationEpoch = ++mutationEpoch
+      bumpAccountsEpoch()
+      return call<AccountsResult>((face) => face.startAccountLogin?.(req)).then((res) => {
+        if (startMutationEpoch !== mutationEpoch) return res
+        bumpAccountsEpoch()
+        return observeAccounts(res)
+      })
     },
     importAccountRefreshToken: (req) => {
-      inflightListAccounts = undefined
-      return call<AccountsResult>((face) => face.importAccountRefreshToken?.(req)).then(observeAccounts)
+      const startMutationEpoch = ++mutationEpoch
+      bumpAccountsEpoch()
+      const wasCold = activeAccountIdCache === null
+      return call<AccountsResult>((face) => face.importAccountRefreshToken?.(req)).then((res) => {
+        if (startMutationEpoch !== mutationEpoch) return res
+        bumpAccountsEpoch()
+        return observeAccounts(res, { forceSwitch: wasCold })
+      })
     },
     submitAccountCallback: (callbackUrl) => {
-      inflightListAccounts = undefined
-      return call<AccountsResult>((face) => face.submitAccountCallback?.({ callbackUrl })).then(observeAccounts)
+      const startMutationEpoch = ++mutationEpoch
+      bumpAccountsEpoch()
+      return call<AccountsResult>((face) => face.submitAccountCallback?.({ callbackUrl })).then((res) => {
+        if (startMutationEpoch !== mutationEpoch) return res
+        bumpAccountsEpoch()
+        return observeAccounts(res)
+      })
     },
     cancelAccountLogin: () => {
-      inflightListAccounts = undefined
-      return call<AccountsResult>((face) => face.cancelAccountLogin?.()).then(observeAccounts)
+      const startMutationEpoch = ++mutationEpoch
+      bumpAccountsEpoch()
+      return call<AccountsResult>((face) => face.cancelAccountLogin?.()).then((res) => {
+        if (startMutationEpoch !== mutationEpoch) return res
+        bumpAccountsEpoch()
+        return observeAccounts(res)
+      })
     },
     activateAccount: (id) => {
-      inflightListAccounts = undefined
-      return call<AccountsResult>((face) => face.activateAccount?.({ id })).then(observeAccounts)
+      const startMutationEpoch = ++mutationEpoch
+      bumpAccountsEpoch()
+      invalidateCurrentQuota()
+      return call<AccountsResult>((face) => face.activateAccount?.({ id })).then((res) => {
+        if (startMutationEpoch !== mutationEpoch) return res
+        bumpAccountsEpoch()
+        return observeAccounts(res, { forceSwitch: true })
+      })
     },
     removeAccount: (id) => {
-      inflightListAccounts = undefined
+      const startMutationEpoch = ++mutationEpoch
+      bumpAccountsEpoch()
       accountQuotaEpochs.set(id, accountEpochFor(id) + 1)
       accountQuotaCache.delete(id)
       clearInflightForAccount(id)
+      const affectedCurrent = activeAccountIdCache === id || activeAccountIdCache === null
+      if (affectedCurrent) invalidateCurrentQuota()
       return call<AccountsResult>((face) => face.removeAccount?.({ id })).then((res) => {
         accountQuotaEpochs.set(id, accountEpochFor(id) + 1)
         accountQuotaCache.delete(id)
         clearInflightForAccount(id)
-        return observeAccounts(res)
+        if (startMutationEpoch !== mutationEpoch) return res
+        bumpAccountsEpoch()
+        return observeAccounts(res, { forceSwitch: affectedCurrent })
       })
     },
     installCli: () => call<InstallCliResult>((face) => face.installCli?.(), 180_000),

@@ -10,7 +10,7 @@
  * - `unrecoverable`：系统提示变化、历史不合法或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
  */
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
-import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { AgentLink } from '../protocol/agent-link.js'
 import { findModelSelector } from './model-router.js'
 import {
@@ -246,6 +246,9 @@ export function evaluateCompactionForkSource(
   if (record.inFlight === true) {
     return { ok: false, reason: '源会话仍在途，跳过压缩分叉' }
   }
+  if (record.cancelled === true) {
+    return { ok: false, reason: '源会话上一轮已取消，跳过压缩分叉' }
+  }
   if (record.cwd !== cwd) {
     return { ok: false, reason: '源会话工作目录已变化' }
   }
@@ -276,12 +279,7 @@ export function evaluateCompactionForkSource(
     return { ok: false, reason: '压缩前缀包含其它 provider 的最新回复' }
   }
   let forkMessageId: string | undefined
-  if (shadowedPrefix.length >= record.sentCount) {
-    const exactPrefix = prefixMatches(shadowedPrefix, record.sentCount, record.sentHash)
-    const matchedOffset = exactPrefix ? record.sentCount : resolveDeveloperRetirementOffset(shadowedPrefix, record)
-    if (matchedOffset === undefined) {
-      return { ok: false, reason: '压缩前缀与源会话历史不连续' }
-    }
+  const verifyExtraMatchesReply = (matchedOffset: number): { ok: true } | { ok: false; reason: string } => {
     const extra = shadowedPrefix.slice(matchedOffset)
     if (extra.length > 0) {
       const onlyMatchingReply = extra.every((m) => m.role === 'assistant')
@@ -290,14 +288,55 @@ export function evaluateCompactionForkSource(
         return { ok: false, reason: '压缩前缀包含源会话未见过的增量消息' }
       }
     }
-  } else if (record.turnMessageIds) {
-    for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
-      const candidate = shadowedPrefix[i]
-      if (!candidate || candidate.role === 'system') continue
-      if (candidate.role === 'assistant') {
-        forkMessageId = record.turnMessageIds[outputHash(candidate.content)]
+    return { ok: true }
+  }
+  if (shadowedPrefix.length >= record.sentCount) {
+    const exactPrefix = prefixMatches(shadowedPrefix, record.sentCount, record.sentHash)
+    const matchedOffset = exactPrefix ? record.sentCount : resolveDeveloperRetirementOffset(shadowedPrefix, record)
+    if (matchedOffset === undefined) {
+      return { ok: false, reason: '压缩前缀与源会话历史不连续' }
+    }
+    const extraCheck = verifyExtraMatchesReply(matchedOffset)
+    if (!extraCheck.ok) return extraCheck
+  } else {
+    // 1. 先排查「仅因历史 developer 快照退休导致条数变短」的完整历史场景，防止夹带未见新消息绕过校验。
+    const retiredOffset = resolveDeveloperRetirementOffset(shadowedPrefix, record)
+    if (retiredOffset !== undefined) {
+      const extraCheck = verifyExtraMatchesReply(retiredOffset)
+      if (!extraCheck.ok) return extraCheck
+    } else {
+      // 2. 真正的保留近期尾巴截断压缩：合并尾部连续 assistant 块校验 turnMessageIds 锚点。
+      const trailingAssistants: RequestMessage[] = []
+      for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
+        const candidate = shadowedPrefix[i]
+        if (!candidate || candidate.role === 'system') continue
+        if (candidate.role === 'assistant') {
+          trailingAssistants.unshift(candidate)
+          continue
+        }
+        break
       }
-      break
+      if (trailingAssistants.length === 0) {
+        return { ok: false, reason: '压缩截断前缀缺少可锚定的助手回复，回退冷重放' }
+      }
+      const trailingBlocks = trailingAssistants.flatMap((m) => [...m.content])
+      const trailingHash = outputHash(trailingBlocks)
+      const knownIds = record.turnMessageIds
+      if (knownIds) {
+        forkMessageId = knownIds[trailingHash]
+      }
+      if (forkMessageId === undefined) {
+        // 含 compact-checkpoint 且未命中源会话锚点（如压缩后进程重启丢失内存 #compactionPendingReset）：
+        // 绝不能分叉压缩前的过期源会话。
+        if (hasCompactionCheckpoint(shadowedPrefix)) {
+          return { ok: false, reason: '压缩前缀包含既有压缩检查点且未命中源会话锚点，跳过分叉' }
+        }
+        // 源会话已记录 turnMessageIds 且未满 LRU 窗口（64）却未命中，说明前缀不属于该源会话。
+        const knownCount = knownIds ? Object.keys(knownIds).length : 0
+        if (knownCount > 0 && knownCount < MAX_TURN_MESSAGE_IDS) {
+          return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
+        }
+      }
     }
   }
   const warmContextTokens = warmContextTokensFromRecord(record)
@@ -789,11 +828,13 @@ export class SessionCoordinator {
     outcome: TurnDeliveryOutcome,
     advanceOptions?: { allowFreshRetry?: boolean; acpMessageId?: string },
   ): void {
+    if (this.#live.get(live.key) !== live) return
     if (outcome === 'failed') {
-      this.drop(live.key, true, { allowFreshRetry: advanceOptions?.allowFreshRetry })
+      // 保留磁盘中已由 markInFlightBeforePrompt 写入的 inFlight: true（不 deletePersisted），
+      // 既防止毒丸会话被复用，又确保跨进程重启后仍可通过 inFlight: true 触发 reset-fresh 自愈。
+      this.drop(live.key, false, { allowFreshRetry: advanceOptions?.allowFreshRetry })
       return
     }
-    if (this.#live.get(live.key) !== live) return
     live.sentCount = options.messages.length
     live.sentHash = prefixHash(options.messages)
     live.coreSentCount = coreMessages(options.messages).length

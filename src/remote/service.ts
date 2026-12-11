@@ -87,7 +87,8 @@ export function registerAntigravityRemote(ctx: Context): void {
       let timer: ReturnType<typeof setTimeout> | undefined
       let attempts = 0
 
-      const tryRegister = (): void => {
+      const tryRegister = (isInitial: boolean): void => {
+        timer = undefined
         if (disposed || registered !== undefined) return
         try {
           registered = registrar.register({
@@ -101,7 +102,8 @@ export function registerAntigravityRemote(ctx: Context): void {
         } catch (error) {
           if (!isAlreadyRegisteredError(error)) {
             ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败', error)
-            throw error
+            if (isInitial) throw error
+            return
           }
           attempts += 1
           if (attempts === 1) {
@@ -111,12 +113,12 @@ export function registerAntigravityRemote(ctx: Context): void {
             ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败（重试次数已耗尽）', error)
             return
           }
-          timer = setTimeout(tryRegister, REGISTER_RETRY_MS)
+          timer = setTimeout(() => tryRegister(false), REGISTER_RETRY_MS)
           timer.unref?.()
         }
       }
 
-      tryRegister()
+      tryRegister(true)
 
       return () => {
         disposed = true

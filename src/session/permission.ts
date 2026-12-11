@@ -174,9 +174,10 @@ function isInsideBrainSteps(
   sessionId: string,
   allowedBrainRoots: readonly string[],
 ): boolean {
-  if (allowedBrainRoots.length === 0) return true
+  if (allowedBrainRoots.length === 0) return false
   const targetComparable = toPosixComparable(resolvedTarget)
   for (const root of allowedBrainRoots) {
+    if (typeof root !== 'string' || root.trim().length === 0) continue
     const resolvedRoot = resolveForContainment(root)
     const expectedSteps = join(resolvedRoot, sessionId, '.system_generated', 'steps')
     if (/^[A-Za-z]:[\\/]/.test(resolvedRoot) || /^[A-Za-z]:[\\/]/.test(resolvedTarget)) {

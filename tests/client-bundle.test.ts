@@ -680,4 +680,126 @@ describe('dist/client.js bundled TSX client', () => {
     expect(finalPill).not.toContain('95%')
     pillTree.unmount()
   })
+
+  it('prevents stale listAccounts from regressing active account and blocks cold-start quota cross-talk on activate/remove', async () => {
+    const snapA = {
+      status: 'ok' as const,
+      updatedAt: '2026-12-11T10:00:00Z',
+      plan: 'Plan A',
+      groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 91, disabled: false }] }],
+    }
+    const snapB = {
+      status: 'ok' as const,
+      updatedAt: '2026-12-11T10:01:00Z',
+      plan: 'Plan B',
+      groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 33, disabled: false }] }],
+    }
+    const accountsWith = (activeAccountId: string) => ({
+      accounts: [
+        { id: 'acc_a', alias: 'A', system: false, active: activeAccountId === 'acc_a', ready: true, createdAt: 1 },
+        { id: 'acc_b', alias: 'B', system: false, active: activeAccountId === 'acc_b', ready: true, createdAt: 2 },
+      ],
+      activeAccountId,
+      auth: { phase: 'idle' as const },
+      cliInstalled: true,
+    })
+
+    // 场景 1：慢 listAccounts(A) 晚于 activateAccount(B) 完成时，绝不倒退活跃账号与串台药丸额度
+    let releaseSlowList!: (val: unknown) => void
+    let listCallCount = 0
+    const face1 = {
+      listAccounts: () => {
+        listCallCount += 1
+        if (listCallCount === 1) return Promise.resolve({ ok: true, value: accountsWith('acc_a') })
+        return new Promise((resolve) => { releaseSlowList = resolve })
+      },
+      activateAccount: async (req: unknown) => ({
+        ok: true,
+        value: accountsWith((req as { id: string }).id),
+      }),
+      readQuota: async (req?: unknown) => {
+        const accountId = (req as { accountId?: string } | undefined)?.accountId
+        return { ok: true, value: accountId === 'acc_b' ? snapB : snapA }
+      },
+    }
+    const api1 = createAntigravityClientApi({
+      get: (name) => (name === 'remote.antigravity' ? face1 : undefined),
+    } satisfies ClientContextLike)
+
+    await api1.listAccounts()
+    await api1.readAccountQuota('acc_a', false)
+    await api1.readAccountQuota('acc_b', false)
+    expect(api1.getCachedCurrentQuota()?.plan).toBe('Plan A')
+
+    // 发起一条慢 listAccounts（最终会带回旧的 activeAccountId='acc_a'）
+    const slowListPromise = api1.listAccounts()
+    const pillPlans1: string[] = []
+    api1.subscribeCurrentQuota((s) => pillPlans1.push(s.plan ?? ''))
+
+    // 在慢 listAccounts 仍在途期间切换到 acc_b
+    await api1.activateAccount('acc_b')
+    expect(api1.getCachedCurrentQuota()?.plan).toBe('Plan B')
+    expect(pillPlans1).toEqual(['Plan B'])
+
+    // 慢 listAccounts 迟到返回 acc_a：不得倒退 activeAccountIdCache 或向药丸推送 Plan A
+    releaseSlowList({ ok: true, value: accountsWith('acc_a') })
+    const slowRes = await slowListPromise
+    expect(slowRes.activeAccountId).toBe('acc_a')
+    expect(api1.getCachedCurrentQuota()?.plan).toBe('Plan B')
+    expect(pillPlans1).toEqual(['Plan B'])
+
+    // 再刷一次非活跃账号 acc_a 额度：因 activeAccountIdCache 仍是 acc_b，不应串写进药丸
+    await api1.readAccountQuota('acc_a', true)
+    expect(api1.getCachedCurrentQuota()?.plan).toBe('Plan B')
+    expect(pillPlans1).toEqual(['Plan B'])
+
+    // 场景 2：冷启 activeAccountIdCache === null 时并发 readCurrentQuota(A) + activateAccount(B) 不串台
+    let releaseColdQuota!: (val: unknown) => void
+    const face2 = {
+      readQuota: () => new Promise((resolve) => { releaseColdQuota = resolve }),
+      activateAccount: async (req: unknown) => ({
+        ok: true,
+        value: accountsWith((req as { id: string }).id),
+      }),
+    }
+    const api2 = createAntigravityClientApi({
+      get: (name) => (name === 'remote.antigravity' ? face2 : undefined),
+    } satisfies ClientContextLike)
+
+    const pillPlans2: string[] = []
+    api2.subscribeCurrentQuota((s) => pillPlans2.push(s.plan ?? ''))
+
+    const coldQuotaTask = api2.readCurrentQuota()
+    await new Promise((r) => setTimeout(r, 10))
+    await api2.activateAccount('acc_b')
+    expect(api2.getCachedCurrentQuota()).toBeNull()
+
+    // 冷启旧账号 A 的额度迟到返回：必须被 currentQuotaEpoch 拦截，不得写进 B 的药丸
+    releaseColdQuota({ ok: true, value: snapA })
+    await coldQuotaTask
+    expect(api2.getCachedCurrentQuota()).toBeNull()
+    expect(pillPlans2).toHaveLength(0)
+
+    // 场景 3：删除当前活跃账号时同步失效在途 readCurrentQuota 与 currentQuotaCache
+    let releaseRemoveQuota!: (val: unknown) => void
+    const face3 = {
+      listAccounts: async () => ({ ok: true, value: accountsWith('acc_a') }),
+      readQuota: () => new Promise((resolve) => { releaseRemoveQuota = resolve }),
+      removeAccount: async () => ({ ok: true, value: accountsWith('acc_b') }),
+    }
+    const api3 = createAntigravityClientApi({
+      get: (name) => (name === 'remote.antigravity' ? face3 : undefined),
+    } satisfies ClientContextLike)
+
+    await api3.listAccounts()
+    const pillPlans3: string[] = []
+    api3.subscribeCurrentQuota((s) => pillPlans3.push(s.plan ?? ''))
+    const inflightBeforeRemove = api3.readCurrentQuota()
+    await new Promise((r) => setTimeout(r, 10))
+    await api3.removeAccount('acc_a')
+    releaseRemoveQuota({ ok: true, value: snapA })
+    await inflightBeforeRemove
+    expect(api3.getCachedCurrentQuota()).toBeNull()
+    expect(pillPlans3).toHaveLength(0)
+  })
 })

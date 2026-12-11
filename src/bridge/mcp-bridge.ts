@@ -572,12 +572,28 @@ export class McpToolBridge {
     }
 
     if (chunks.length > 0 && this.#otelListeners.size > 0) {
+      let body: Buffer = Buffer.concat(chunks)
+      const encoding = typeof req.headers['content-encoding'] === 'string'
+        ? req.headers['content-encoding'].trim().toLowerCase()
+        : ''
+      if (encoding === 'gzip') {
+        try {
+          body = gunzipSync(body, { maxOutputLength: OTEL_MAX_BODY_BYTES })
+        } catch (error) {
+          const code = (error as { code?: unknown } | null)?.code
+          if (code === 'ERR_BUFFER_TOO_LARGE' || error instanceof RangeError) {
+            res.statusCode = 413
+            res.end()
+            return
+          }
+          // 畸形 gzip 追踪帧静默忽略，绝不因观测链路影响主对话与 MCP 桥。
+          res.statusCode = 200
+          res.setHeader('content-type', 'application/json')
+          res.end('{}')
+          return
+        }
+      }
       try {
-        let body: Buffer = Buffer.concat(chunks)
-        const encoding = typeof req.headers['content-encoding'] === 'string'
-          ? req.headers['content-encoding'].trim().toLowerCase()
-          : ''
-        if (encoding === 'gzip') body = gunzipSync(body)
         const parsed = JSON.parse(body.toString('utf8')) as unknown
         for (const sample of parseOtlpTracesPayload(parsed)) {
           for (const listener of this.#otelListeners) {

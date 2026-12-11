@@ -163,6 +163,54 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     expect(warn).toHaveBeenCalledTimes(1)
   })
 
+  it('logs warn and stops retrying without throwing uncaughtException when async HMR retry hits a non-conflict error', async () => {
+    const cleanups: Array<() => void | Promise<void>> = []
+    let attempts = 0
+    const warn = vi.fn()
+    const info = vi.fn()
+    const uncaught: unknown[] = []
+    const onUncaught = (err: unknown) => { uncaught.push(err) }
+
+    const ctx = {
+      subprocess: { spawn: vi.fn() },
+      logger: { info, warn },
+      get: (name: string) => name === 'typert'
+        ? {
+            register: () => {
+              attempts += 1
+              if (attempts === 1) {
+                throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
+              }
+              throw new Error('typert: host fiber inactive')
+            },
+          }
+        : undefined,
+      inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
+      effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
+        const res = cb()
+        if (typeof res === 'function') cleanups.push(res)
+        else cleanups.push(...res)
+      },
+    } as unknown as Context
+
+    process.on('uncaughtException', onUncaught)
+    try {
+      expect(() => registerAntigravityRemote(ctx)).not.toThrow()
+      expect(attempts).toBe(1)
+      expect(info).toHaveBeenCalledTimes(1)
+
+      // 等待重试触发并在非冲突错误后彻底停止（不会继续 100ms 轮询，也不触发未捕获异常）
+      await new Promise((r) => setTimeout(r, 350))
+      expect(uncaught).toHaveLength(0)
+      expect(attempts).toBe(2)
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toContain('注册失败')
+    } finally {
+      process.off('uncaughtException', onUncaught)
+      for (const release of cleanups.reverse()) await release()
+    }
+  })
+
   it('preserves persisted sessions.json mapping on session/disposed and plugin teardown (restart resume)', async () => {
     const dshHome = mkdtempSync(join(tmpdir(), 'agy-dsh-home-'))
     dirs.push(dshHome)

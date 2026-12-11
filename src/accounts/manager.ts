@@ -58,6 +58,12 @@ export interface AccountsManagerOptions {
   authDriver?: AgyAuthDriver
   openBrowser?: (url: string) => Promise<boolean>
   loginTimeoutMs?: number
+  /**
+   * 替换（relogin）或删除隔离账号目录前的退位钩子：
+   * 由宿主负责将持有该账号目录句柄的常驻 ACP 进程优雅退位并等待进程退出，
+   * 避免 Windows 下 `EPERM/EBUSY` 导致替换失败或静默残留凭据目录。
+   */
+  beforeReplaceOrRemoveAccountDir?: (accountId: string) => Promise<void>
   onChange?: () => void
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
@@ -78,6 +84,11 @@ interface ActiveLogin {
 }
 
 interface PendingLoginStart {
+  readonly target: LoginTarget
+  cancelled: boolean
+}
+
+interface ActiveImport {
   readonly target: LoginTarget
   cancelled: boolean
 }
@@ -138,7 +149,7 @@ export class AccountsManager {
   private auth: AccountAuthView = { phase: 'idle' }
   private login: ActiveLogin | undefined
   private startingLogin: PendingLoginStart | undefined
-  private importing = false
+  private importing: ActiveImport | undefined
   private authReset?: ReturnType<typeof setTimeout>
   private disposed = false
   private systemProbedReady = false
@@ -156,6 +167,7 @@ export class AccountsManager {
   private readonly authDriver: AgyAuthDriver | undefined
   private readonly openBrowser: AccountsManagerOptions['openBrowser']
   private readonly loginTimeoutMs: number
+  private readonly beforeReplaceOrRemoveAccountDir: AccountsManagerOptions['beforeReplaceOrRemoveAccountDir']
   private readonly onChange: (() => void) | undefined
   private readonly log: AccountsManagerOptions['log']
 
@@ -167,6 +179,7 @@ export class AccountsManager {
     this.authDriver = options.authDriver
     this.openBrowser = options.openBrowser
     this.loginTimeoutMs = options.loginTimeoutMs ?? 300_000
+    this.beforeReplaceOrRemoveAccountDir = options.beforeReplaceOrRemoveAccountDir
     this.onChange = options.onChange
     this.log = options.log
     this.file = loadAccountsFile(this.baseDir)
@@ -410,16 +423,32 @@ export class AccountsManager {
     }
 
     const staging = target.staging as string
-    this.importing = true
+    const currentImport: ActiveImport = { target, cancelled: false }
+    this.importing = currentImport
     this.setAuth({ phase: 'exchanging', message: '正在交由官方 agy 验证并刷新 refresh_token…', accountId: target.id, startedAt: this.now() })
+
+    let movedToTarget = false
+    const ensureImportStillActive = (): void => {
+      if (this.disposed) throw new Error('插件已停止，导入已取消')
+      if (currentImport.cancelled || this.importing !== currentImport) {
+        throw new Error('导入已取消')
+      }
+      if (target.kind === 'relogin') {
+        this.syncFromDisk()
+        if (!this.file.accounts.some((row) => row.id === target.id)) {
+          throw new Error('目标账号已删除，导入已取消')
+        }
+      }
+    }
 
     try {
       ensureAccountSubdirs(staging)
       markIsolationUnverified(staging)
       await writeRefreshTokenSeed(staging, refreshToken)
+      ensureImportStillActive()
 
       const probe = await driver.probeAccountStatus({ accountDir: staging, timeoutMs: 25_000 })
-      if (this.disposed) throw new Error('插件已停止，导入已取消')
+      ensureImportStillActive()
       if (!probe.signedIn) {
         throw new Error(
           probe.error
@@ -432,20 +461,25 @@ export class AccountsManager {
       }
       clearIsolationUnverified(staging)
 
-      if (target.kind === 'relogin') {
-        this.syncFromDisk()
-        if (!this.file.accounts.some((row) => row.id === target.id)) {
-          throw new Error('目标账号已删除，导入已取消')
+      if (target.kind === 'add') {
+        // 将可能长达 20s 的系统账号探测提前到 replaceAccountDir 之前，避免等待期间取消/卸载时已污染目标目录。
+        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !hasIsolatedStoreFile(this.homeDir) && this.authDriver) {
+          await this.refreshSystemReady(true)
+          ensureImportStillActive()
         }
+      } else {
+        // relogin 替换目录前先递增修订号并触发退位钩子，等待持有旧目录句柄的 ACP 进程退出。
+        this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
+        await this.runBeforeReplaceOrRemoveAccountDir(target.id)
+        ensureImportStillActive()
       }
 
       await this.replaceAccountDir(staging, target.home)
+      movedToTarget = true
+      ensureImportStillActive()
 
       let autoActivated = false
       if (target.kind === 'add') {
-        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !hasIsolatedStoreFile(this.homeDir) && this.authDriver) {
-          await this.refreshSystemReady(true)
-        }
         autoActivated = this.commitNewAccount(target, target.home, probe.email)
       } else {
         this.syncFromDisk()
@@ -463,15 +497,25 @@ export class AccountsManager {
       this.emitChange({ kind: 'login', accountId: target.id })
       return { snapshot: this.snapshot(), message: doneMessage }
     } catch (error) {
-      void this.removePathQuietly(staging)
+      await this.removePathQuietly(staging)
+      if (movedToTarget) {
+        if (target.kind === 'add') {
+          await this.removePathQuietly(target.home)
+        } else {
+          this.syncFromDisk()
+          if (!this.file.accounts.some((row) => row.id === target.id)) {
+            await this.removePathQuietly(target.home)
+          }
+        }
+      }
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
-      if (!this.disposed) {
+      if (!this.disposed && !currentImport.cancelled && this.importing === currentImport) {
         this.setAuth({ phase: 'failed', message, accountId: target.id })
         this.log?.warn?.('antigravity-acp: RT 导入失败', message)
       }
       throw new Error(message)
     } finally {
-      this.importing = false
+      if (this.importing === currentImport) this.importing = undefined
     }
   }
 
@@ -491,6 +535,14 @@ export class AccountsManager {
       this.startingLogin = undefined
       void this.removePathQuietly(starting.target.staging)
       this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: starting.target.id })
+      return { snapshot: this.snapshot(), message: '已取消登录' }
+    }
+    const imp = this.importing
+    if (imp) {
+      imp.cancelled = true
+      this.importing = undefined
+      void this.removePathQuietly(imp.target.staging)
+      this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: imp.target.id })
       return { snapshot: this.snapshot(), message: '已取消登录' }
     }
     return { snapshot: this.snapshot(), message: '当前没有进行中的登录' }
@@ -513,18 +565,25 @@ export class AccountsManager {
     this.syncFromDisk()
     const index = this.file.accounts.findIndex((row) => row.id === id)
     if (index < 0) throw new Error('账号不存在或已删除')
+    let stagingToClean: string | undefined
     if (this.login?.target.id === id) {
       const active = this.login
       active.cancelled = true
       this.login = undefined
       active.session.cancel()
-      await this.removePathQuietly(active.target.staging)
+      stagingToClean = active.target.staging
       this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id })
     } else if (this.startingLogin?.target.id === id) {
       const starting = this.startingLogin
       starting.cancelled = true
       this.startingLogin = undefined
-      await this.removePathQuietly(starting.target.staging)
+      stagingToClean = starting.target.staging
+      this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id })
+    } else if (this.importing?.target.id === id) {
+      const imp = this.importing
+      imp.cancelled = true
+      this.importing = undefined
+      stagingToClean = imp.target.staging
       this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id })
     }
     const [removed] = this.file.accounts.splice(index, 1)
@@ -533,6 +592,8 @@ export class AccountsManager {
     }
     this.persist()
     this.revisions.delete(id)
+    if (stagingToClean) await this.removePathQuietly(stagingToClean)
+    await this.runBeforeReplaceOrRemoveAccountDir(id)
     await this.removePathQuietly(removed?.dir)
     this.emitChange({ kind: 'remove', accountId: id })
     return { snapshot: this.snapshot(), message: `已删除账号「${removed?.alias ?? id}」` }
@@ -554,6 +615,12 @@ export class AccountsManager {
       active.session.cancel()
       await this.removePathQuietly(active.target.staging)
     }
+    const imp = this.importing
+    this.importing = undefined
+    if (imp) {
+      imp.cancelled = true
+      await this.removePathQuietly(imp.target.staging)
+    }
   }
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
@@ -561,6 +628,15 @@ export class AccountsManager {
   private removePathQuietly(path: string | undefined): Promise<void> {
     if (!path) return Promise.resolve()
     return rm(path, { recursive: true, force: true }).catch(() => undefined)
+  }
+
+  private async runBeforeReplaceOrRemoveAccountDir(accountId: string): Promise<void> {
+    if (!this.beforeReplaceOrRemoveAccountDir) return
+    try {
+      await this.beforeReplaceOrRemoveAccountDir(accountId)
+    } catch (error) {
+      this.log?.warn?.(`antigravity-acp: 账号 ${accountId} 替换/删除前退位钩子执行失败`, error)
+    }
   }
 
   private requireAuthDriver(): AgyAuthDriver {
@@ -572,10 +648,23 @@ export class AccountsManager {
 
   private async finishLogin(active: ActiveLogin, beforeStore: ReadonlyMap<string, StoreFileStat>): Promise<void> {
     const { target, workDir } = active
+    let movedToTarget = false
+    const isStale = (): boolean => active.cancelled || this.login !== active || this.disposed
+    const cleanupTargetIfNeeded = async (): Promise<void> => {
+      if (!movedToTarget) return
+      if (target.kind === 'add') {
+        await this.removePathQuietly(target.home)
+        return
+      }
+      this.syncFromDisk()
+      if (!this.file.accounts.some((row) => row.id === target.id)) {
+        await this.removePathQuietly(target.home)
+      }
+    }
     try {
       const outcome = await active.session.result
-      if (active.cancelled || this.login !== active || this.disposed) {
-        void this.removePathQuietly(target.staging)
+      if (isStale()) {
+        await this.removePathQuietly(target.staging)
         return
       }
 
@@ -589,24 +678,52 @@ export class AccountsManager {
       let email = outcome.email
       if (!email && this.authDriver) {
         const probe = await this.authDriver.probeAccountStatus({ accountDir: workDir, timeoutMs: 20_000 })
+        if (isStale()) {
+          await this.removePathQuietly(target.staging)
+          return
+        }
         if (!probe.signedIn) {
           throw new Error(probe.error ? `隔离账号登录后验证失败：${probe.error}` : '隔离账号登录后未检测到有效登录态')
         }
         email = probe.email
       }
 
-      if (active.cancelled || this.login !== active || this.disposed) {
-        void this.removePathQuietly(target.staging)
+      if (isStale()) {
+        await this.removePathQuietly(target.staging)
         return
       }
 
       clearIsolationUnverified(workDir)
 
-      if (target.kind === 'relogin') {
+      if (target.kind === 'add') {
+        // 将可能长达 20s 的系统账号探测提前到 replaceAccountDir 之前，
+        // 并在 await 返回后复检取消/切锁/卸载，避免已取消的账号落盘或抹掉新登录锁。
+        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !hasIsolatedStoreFile(this.homeDir) && this.authDriver) {
+          await this.refreshSystemReady(true)
+          if (isStale()) {
+            await this.removePathQuietly(target.staging)
+            return
+          }
+        }
+      } else {
         this.syncFromDisk()
         if (!this.file.accounts.some((row) => row.id === target.id)) {
           if (this.login === active) this.login = undefined
-          void this.removePathQuietly(target.staging)
+          await this.removePathQuietly(target.staging)
+          this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: target.id })
+          return
+        }
+        // relogin 替换目录前先递增修订号并触发退位钩子，等待持有旧目录句柄的 ACP 进程退出。
+        this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
+        await this.runBeforeReplaceOrRemoveAccountDir(target.id)
+        if (isStale()) {
+          await this.removePathQuietly(target.staging)
+          return
+        }
+        this.syncFromDisk()
+        if (!this.file.accounts.some((row) => row.id === target.id)) {
+          if (this.login === active) this.login = undefined
+          await this.removePathQuietly(target.staging)
           this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: target.id })
           return
         }
@@ -614,24 +731,22 @@ export class AccountsManager {
 
       const finalHome = target.home
       await this.replaceAccountDir(target.staging as string, finalHome)
+      movedToTarget = true
 
-      if (active.cancelled || this.login !== active || this.disposed) {
-        if (target.kind === 'add') void this.removePathQuietly(finalHome)
+      if (isStale()) {
+        await cleanupTargetIfNeeded()
         return
       }
 
       let autoActivated = false
       if (target.kind === 'add') {
-        if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !hasIsolatedStoreFile(this.homeDir) && this.authDriver) {
-          await this.refreshSystemReady(true)
-        }
         autoActivated = this.commitNewAccount(target, finalHome, email)
       } else {
         this.syncFromDisk()
         const record = this.file.accounts.find((row) => row.id === target.id)
         if (!record) {
-          this.login = undefined
-          void this.removePathQuietly(finalHome)
+          if (this.login === active) this.login = undefined
+          await this.removePathQuietly(finalHome)
           this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: target.id })
           return
         }
@@ -640,16 +755,18 @@ export class AccountsManager {
       }
 
       this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
-      this.login = undefined
+      if (this.login === active) this.login = undefined
       const doneMessage = autoActivated
         ? '登录成功，已切换到该账号'
         : '登录成功；点「使用此账号」切换'
       this.setAuth({ phase: 'done', message: doneMessage, accountId: target.id })
       this.emitChange({ kind: 'login', accountId: target.id })
     } catch (error) {
-      if (this.login === active) this.login = undefined
-      void this.removePathQuietly(target.staging)
-      if (active.cancelled || this.disposed) return
+      const ownedLock = this.login === active
+      if (ownedLock) this.login = undefined
+      await this.removePathQuietly(target.staging)
+      await cleanupTargetIfNeeded()
+      if (active.cancelled || this.disposed || !ownedLock) return
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       this.setAuth({ phase: 'failed', message, accountId: target.id })
       this.log?.warn?.('antigravity-acp: 账号登录失败', message)

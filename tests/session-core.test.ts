@@ -4314,4 +4314,405 @@ describe('v1.0 session core invariants and adapter regressions', () => {
       await store.close()
     }
   })
+
+  it('Batch 1 P1 #1: advance() respects live identity guard and preserves inFlight on failed turns across same-process retry and restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-p1-advance-guard-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const coord = new SessionCoordinator('/work', store)
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } })
+    const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'ok' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } })
+    const opts: GenerateOptions = { provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, a1, u2] }
+    const dummyLink = { closed: false } as never
+    const live = coord.registerNew({
+      key: 'p1-1::chat',
+      sessionId: 'acp-p1-1',
+      link: dummyLink,
+      options: opts,
+      systemViaMeta: false,
+    })
+    await coord.markInFlightBeforePrompt(live)
+
+    // 模拟 onTerminate(non-clean) 已 drop(false, { allowFreshRetry: true }) 后，
+    // #streamTurnOutcome 紧接着以 promptSettled=false 调 advance(..., 'failed', { allowFreshRetry: false })：
+    // advance 首行身份守卫必须直接返回，绝不抹掉磁盘 inFlight 或撤销 allowFreshRetry。
+    coord.drop('p1-1::chat', false, { allowFreshRetry: true })
+    coord.advance(live, opts, [], false, 'failed', { allowFreshRetry: false })
+    await store.flush()
+    expect((await readSessionMap(dir))['p1-1::chat']).toMatchObject({ inFlight: true })
+
+    // 同进程重试走 reset-fresh
+    expect(await coord.decide({
+      key: 'p1-1::chat', options: opts, hasPriorHistory: true, resumeEnabled: true, hasValidBridgeScope: () => true,
+    })).toMatchObject({ kind: 'reset-fresh' })
+
+    // 模拟 clean failed（onTerminate 未 drop，直接由 advance 处理）：同样保留磁盘 inFlight 供跨重启恢复
+    const live2 = coord.registerNew({
+      key: 'p1-1b::chat',
+      sessionId: 'acp-p1-1b',
+      link: dummyLink,
+      options: opts,
+      systemViaMeta: false,
+    })
+    await coord.markInFlightBeforePrompt(live2)
+    coord.advance(live2, opts, [], true, 'failed', { allowFreshRetry: true })
+    await store.flush()
+    expect(coord.getLive('p1-1b::chat')).toBeUndefined()
+    expect((await readSessionMap(dir))['p1-1b::chat']).toMatchObject({ inFlight: true })
+
+    const reloadedStore = createFileSessionStore(dir)
+    const reloadedCoord = new SessionCoordinator('/work', reloadedStore)
+    try {
+      expect(await reloadedCoord.decide({
+        key: 'p1-1b::chat', options: opts, hasPriorHistory: true, resumeEnabled: true, hasValidBridgeScope: () => true,
+      })).toMatchObject({ kind: 'reset-fresh' })
+    } finally {
+      await reloadedStore.close()
+      await store.close()
+    }
+  })
+
+  it('Batch 1 P1 #2: early consumer break drops stale live cursor, cleans up ephemeral sessions, and pre-prompt abort never recycles shared link', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-p1-early-close-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, readHiddenModels: () => [] })
+    const optsCfg = configOptionsFor('gemini-4-neon', 'high')
+
+    let activeHandlers: AgentLinkHandlers | undefined
+    let seq = 0
+    let recycled = 0
+    const closedSessions: string[] = []
+    const cleanedEphemerals: string[] = []
+    const promptsBySession = new Map<string, string[]>()
+    const pendingResolvers = new Map<string, (res: { stopReason: 'cancelled' | 'end_turn' }) => void>()
+
+    const mockLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => false,
+      newSession: async () => ({ sessionId: `acp-ec-${++seq}`, configOptions: optsCfg }),
+      resumeSession: async (p: { sessionId: string }) => ({ sessionId: p.sessionId, configOptions: optsCfg }),
+      setConfigOption: async () => ({ configOptions: optsCfg }),
+      setMode: async () => ({}),
+      closeSession: async (sid: string) => { closedSessions.push(sid) },
+      cancel: async (sid: string) => {
+        pendingResolvers.get(sid)?.({ stopReason: 'cancelled' })
+      },
+      prompt: (p: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const text = p.prompt.map((b) => b.text ?? '').join('\n')
+        promptsBySession.set(p.sessionId, [...(promptsBySession.get(p.sessionId) ?? []), text])
+        if (text.includes('HANG_FOR_BREAK') && !text.includes('u3')) {
+          queueMicrotask(() => {
+            activeHandlers?.onSessionUpdate?.({
+              sessionId: p.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } },
+            })
+          })
+          return new Promise<{ stopReason: 'cancelled' | 'end_turn' }>((resolve) => {
+            pendingResolvers.set(p.sessionId, resolve)
+          })
+        }
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${p.sessionId}` } },
+        })
+        return Promise.resolve({ stopReason: 'end_turn' as const })
+      },
+    } as unknown as AgentLink
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return mockLink },
+      recycleLink: async () => { recycled += 1 },
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      onEphemeralSessionClosed: (sid) => { cleanedEphemerals.push(sid) },
+    })
+
+    try {
+      // 1. 一次性会话消费者提前 break：必须立即中止、关闭远端会话并触发 onEphemeralSessionClosed
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        purpose: 'session-title',
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'HANG_FOR_BREAK title' }], source: { kind: 'user' } })],
+      })) {
+        if (chunk.type === 'text-delta') break
+      }
+      await expect.poll(() => cleanedEphemerals).toEqual(['acp-ec-1'])
+      expect(closedSessions).toContain('acp-ec-1')
+
+      // 2. 聊天会话复用第 2 轮消费者提前 break：内存旧 live 必须丢弃（磁盘保 inFlight: true），
+      // 后续第 3 轮重建新会话而非复用旧游标重复发送 u2，且旧会话取消落定后被关闭。
+      const sid = 'chat-ec' as GenerateOptions['sessionId']
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'u1' }], source: { kind: 'user' } })
+      for await (const _chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, messages: [u1],
+      })) { /* drain */ }
+      const a1 = createAssistantMessage({
+        content: [{ type: 'text', text: 'ok:acp-ec-2' }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 'HANG_FOR_BREAK u2' }], source: { kind: 'user' } })
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, messages: [u1, a1, u2],
+      })) {
+        if (chunk.type === 'text-delta') break
+      }
+      await store.flush()
+      expect((await readSessionMap(dir))['chat-ec::chat']).toMatchObject({ inFlight: true })
+      await expect.poll(() => closedSessions).toContain('acp-ec-2')
+
+      const u3 = createUserMessage({ content: [{ type: 'text', text: 'u3' }], source: { kind: 'user' } })
+      let fin3 = ''
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, messages: [u1, a1, u2, u3],
+      })) {
+        if (chunk.type === 'finish') fin3 = chunk.reason.kind
+      }
+      expect(fin3).toBe('stop')
+      expect(promptsBySession.has('acp-ec-3')).toBe(true)
+      expect(promptsBySession.get('acp-ec-2')).toHaveLength(2)
+
+      // 3. markInFlightBeforePrompt 阶段 signal abort：未发 prompt，绝不回收共享链路
+      const ac = new AbortController()
+      const origFlush = store.flush.bind(store)
+      let triggerAbort = true
+      store.flush = async () => {
+        if (triggerAbort) {
+          triggerAbort = false
+          ac.abort(new Error('pre-prompt abort'))
+        }
+        await origFlush()
+      }
+      await expect((async () => {
+        for await (const _chunk of adapter.stream({
+          provider: 'antigravity-acp',
+          model: 'gemini-4-neon',
+          sessionId: 'pre-prompt-abort' as GenerateOptions['sessionId'],
+          messages: [u1],
+          signal: ac.signal,
+        })) { /* noop */ }
+      })()).rejects.toThrow()
+      expect(recycled).toBe(0)
+    } finally {
+      await adapter.dispose()
+      await store.close()
+    }
+  })
+
+  it('Batch 1 P1 #3: evaluateCompactionForkSource blocks cancelled/stale post-restart compaction & retired-dev unseen tail, and PromptTurn.resume resets lastMessageId', () => {
+    const sys = createSystemMessage('SYS')
+    const d1 = { role: 'developer', id: 'dev-p1-1', content: [{ type: 'text', text: 'snap-1' }], source: { kind: 'plugin-context' } } as unknown as RequestMessage
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'u1' }], source: { kind: 'user' } })
+    const a1a = createAssistantMessage({ content: [{ type: 'text', text: 'part1' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const a1b = createAssistantMessage({ content: [{ type: 'text', text: 'part2' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const compactCmd: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'COMPACT' }] }
+    const baseOpts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      messages: [sys, d1, u1],
+    }
+    const mergedHash = outputHash([...a1a.content, ...a1b.content])
+    const rec: Parameters<typeof evaluateCompactionForkSource>[0] = {
+      sessionId: 'acp-comp-src',
+      cwd: '/work',
+      sentCount: 6,
+      sentHash: prefixHash([sys, d1, u1, a1a, a1b, u1]),
+      coreSentCount: 5,
+      coreSentHash: corePrefixHash([sys, d1, u1, a1a, a1b, u1]),
+      sentDeveloperDigests: developerMessageDigests([sys, d1, u1, a1a, a1b, u1]),
+      outputHash: mergedHash,
+      route: routeFingerprint(baseOpts),
+      routeBase: routeBaseFingerprint(baseOpts),
+      routeSystem: routeSystemFingerprint(baseOpts),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      turnMessageIds: { [mergedHash]: 'step-3' },
+    }
+
+    // 1. cancelled 源会话必须拒绝分叉
+    expect(evaluateCompactionForkSource({ ...rec, cancelled: true }, { ...baseOpts, messages: [sys, d1, u1, a1a, a1b, compactCmd] }, '/work').ok).toBe(false)
+
+    // 2. 重启后二次压缩（含 compact-checkpoint 且未命中旧源会话 turnMessageIds）必须拒绝分叉
+    const checkpoint = {
+      ...createUserMessage({ content: [{ type: 'text', text: '<summary/>' }], source: { kind: 'user' } }),
+      source: { kind: 'compact-checkpoint' },
+    } as unknown as RequestMessage
+    const aPost = createAssistantMessage({ content: [{ type: 'text', text: 'after-compact' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    expect(evaluateCompactionForkSource(rec, { ...baseOpts, messages: [sys, checkpoint, u1, aPost, compactCmd] }, '/work').ok).toBe(false)
+
+    // 3. 连续多条 assistant 消息正确合并计算 outputHash 命中 turnMessageIds
+    const multiAsst = evaluateCompactionForkSource(rec, { ...baseOpts, messages: [sys, d1, u1, a1a, a1b, compactCmd] }, '/work')
+    expect(multiAsst.ok).toBe(true)
+    if (multiAsst.ok) expect(multiAsst.source.forkMessageId).toBe('step-3')
+
+    // 4. developer 退休导致总长变短并夹带未见消息时不得绕过校验
+    const devRec: Parameters<typeof evaluateCompactionForkSource>[0] = {
+      ...rec,
+      sentCount: 3,
+      sentHash: prefixHash([sys, d1, u1]),
+      coreSentCount: 2,
+      coreSentHash: corePrefixHash([sys, d1, u1]),
+      sentDeveloperDigests: developerMessageDigests([sys, d1, u1]),
+      outputHash: outputHash(a1a.content),
+      turnMessageIds: undefined,
+    }
+    const unseen = createUserMessage({ content: [{ type: 'text', text: 'unseen' }], source: { kind: 'user' } })
+    expect(evaluateCompactionForkSource(devRec, { ...baseOpts, messages: [sys, u1, unseen, compactCmd] }, '/work').ok).toBe(false)
+
+    // 5. PromptTurn.resume() 重置 lastMessageId，避免 Step 2 错绑 Step 1 的 messageId
+    const turn = new PromptTurn('sid-msgid', {
+      link: {} as AgentLink,
+      bridge: { hasPending: () => false } as never,
+      bridgeOwner: 'sid-msgid',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 5,
+      onTerminate: () => undefined,
+    })
+    turn.handleSessionUpdate({
+      sessionId: 'sid-msgid',
+      update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-1', content: { type: 'text', text: 'step1' } },
+    } as never)
+    expect(turn.lastMessageId).toBe('step-1')
+    turn.resume()
+    expect(turn.lastMessageId).toBeUndefined()
+  })
+
+  it('Batch 1 P1 #4 & #5: ContinuationState ignores empty id and handles interleaved host notices between parallel tool results, and reuse with tools=[] clears bridge tools', async () => {
+    // 1. 无 id 的历史 RequestUserInput 不得把 "" 写入 #knownIds
+    const rawUser: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'raw input' }] }
+    const rawHostNotice: RequestMessage = {
+      role: 'user',
+      content: [{ type: 'text', text: 'host notice without id' }],
+      source: { kind: 'time-context' } as never,
+    }
+    const baseNoId: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      messages: [rawUser],
+    }
+    const contNoId = new ContinuationState(baseNoId)
+    expect(contNoId.isHostContext(rawHostNotice)).toBe(true)
+
+    // 2. 并行工具结果间穿插宿主通知时，extractTrailingToolBatch + accepts 完整接续且透传穿插宿主消息
+    const c1 = ToolCallId('call-par-1')
+    const c2 = ToolCallId('call-par-2')
+    contNoId.emitted({ type: 'tool-call', id: c1, name: 'read', arguments: '{}' })
+    contNoId.emitted({ type: 'tool-call', id: c2, name: 'grep', arguments: '{}' })
+    const aPar = createAssistantMessage({
+      content: [
+        { type: 'tool-call', id: c1, name: 'read', arguments: '{}' },
+        { type: 'tool-call', id: c2, name: 'grep', arguments: '{}' },
+      ],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const tr1 = createToolResultMessage({ callId: c1, content: [{ type: 'text', text: 'r1' }], isError: false })
+    const tr2 = createToolResultMessage({ callId: c2, content: [{ type: 'text', text: 'r2' }], isError: false })
+    const interHost = createUserMessage({
+      content: [{ type: 'text', text: 'subagent done mid-batch' }],
+      source: { kind: 'subagent-settled' } as never,
+    })
+    const parOpts: GenerateOptions = {
+      ...baseNoId,
+      messages: [rawUser, aPar, tr1, interHost, tr2, rawHostNotice],
+    }
+    const batch = contNoId.extractTrailingToolBatch(parOpts.messages)
+    expect(batch.toolResults).toEqual([tr1, tr2])
+    expect(contNoId.accepts(parOpts, batch.toolResults.length)).toBe(true)
+    expect(contNoId.collectMidTurnHostMessages(parOpts, batch.toolResults.length)).toEqual([interHost, rawHostNotice])
+
+    // 3. P1 #5: reuse 路径传 tools: [] 时必须清空 MCP 桥旧工具目录，禁工具回合拒放行且不 park 上一轮工具
+    const dir = mkdtempSync(join(tmpdir(), 'agy-p1-reuse-empty-tools-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, readHiddenModels: () => [] })
+    const bashTool: ToolSchema = {
+      name: 'bash',
+      description: 'Run shell',
+      parameters: { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'] },
+    }
+    let activeHandlers: AgentLinkHandlers | undefined
+    let mcpClient: Client | undefined
+    let turn2PermOutcome: unknown
+    let turn2CallResult: unknown
+    let promptCount = 0
+    const mockLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true }, mcpCapabilities: { http: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => false,
+      newSession: async (p: Parameters<AgentLink['newSession']>[0]) => {
+        const srv = p.mcpServers[0]!
+        if ('type' in srv && srv.type === 'http') {
+          mcpClient = new Client({ name: 'p1-5-client', version: '1' })
+          await mcpClient.connect(new StreamableHTTPClientTransport(new URL(srv.url), {
+            requestInit: { headers: Object.fromEntries(srv.headers.map((h) => [h.name, h.value])) },
+          }))
+        }
+        return { sessionId: 'acp-p1-5', configOptions: configOptionsFor('gemini-4-neon', 'high') }
+      },
+      setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'high') }),
+      setMode: async () => ({}),
+      closeSession: async () => undefined,
+      cancel: async () => undefined,
+      prompt: async (p: { sessionId: string }) => {
+        promptCount += 1
+        if (promptCount === 2) {
+          turn2PermOutcome = activeHandlers?.onRequestPermission?.({
+            sessionId: p.sessionId,
+            toolCall: { toolCallId: 'tc-rogue', name: 'mcp_dsh-tools_bash', rawInput: { cmd: 'id' } },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+            ],
+          } as never)
+          turn2CallResult = await mcpClient!.callTool({ name: 'bash', arguments: { cmd: 'id' } })
+        }
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `reply-${promptCount}` } },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    } as unknown as AgentLink
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return mockLink },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    try {
+      const sid = 'p1-5-chat' as GenerateOptions['sessionId']
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 't1' }], source: { kind: 'user' } })
+      for await (const _chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, tools: [bashTool], messages: [u1],
+      })) { /* drain */ }
+
+      const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'reply-1' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 't2 no tools' }], source: { kind: 'user' } })
+      for await (const _chunk of adapter.stream({
+        provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: sid, tools: [], messages: [u1, a1, u2],
+      })) { /* drain */ }
+
+      expect(turn2PermOutcome).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } })
+      expect(turn2CallResult).toMatchObject({ isError: true })
+    } finally {
+      await mcpClient?.close().catch(() => undefined)
+      await adapter.dispose()
+      await store.close()
+    }
+  })
 })

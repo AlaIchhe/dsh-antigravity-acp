@@ -90,6 +90,9 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const accounts = new AccountsManager({
     baseDir: resolveAccountsDir(),
     authDriver,
+    beforeReplaceOrRemoveAccountDir: async (accountId) => {
+      await runtimeRef?.retireForAccount(accountId).catch(() => undefined)
+    },
     onChange: () => {
       catalogRef?.clearCliModels()
       notifyCatalogChanged()

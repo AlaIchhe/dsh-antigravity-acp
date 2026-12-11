@@ -362,7 +362,7 @@ export class ContinuationState {
       role: message.role,
       value: stableJson(messageValue(message)),
     }))
-    this.#knownIds = new Set(this.#history.map((entry) => entry.id))
+    this.#knownIds = new Set(this.#history.map((entry) => entry.id).filter((id) => id !== ''))
   }
 
   emitted(block: ContentBlock): void {
@@ -383,17 +383,50 @@ export class ContinuationState {
   }
 
   /**
+   * 从消息尾部提取当前批次全部 `role === 'tool'` 结果，跨越其中穿插及尾随的新到达宿主上下文通知。
+   * 遇到任何真实用户输入或非宿主通知消息即停止，保证不跨越回合边界。
+   */
+  extractTrailingToolBatch(messages: readonly RequestMessage[]): {
+    readonly toolResults: RequestMessage[]
+    readonly tailStartIndex: number
+    readonly tailHostMessages: RequestMessage[]
+  } {
+    const toolResults: RequestMessage[] = []
+    let firstToolIndex = -1
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index]
+      if (!message) break
+      if (message.role === 'tool') {
+        toolResults.unshift(message)
+        firstToolIndex = index
+        continue
+      }
+      if (this.isHostContext(message)) continue
+      break
+    }
+    if (firstToolIndex < 0) {
+      return { toolResults: [], tailStartIndex: messages.length, tailHostMessages: [] }
+    }
+    const tailHostMessages: RequestMessage[] = []
+    for (let index = firstToolIndex; index < messages.length; index += 1) {
+      const message = messages[index]
+      if (message && message.role !== 'tool') tailHostMessages.push(message)
+    }
+    return { toolResults, tailStartIndex: firstToolIndex, tailHostMessages }
+  }
+
+  /**
    * 校验当前请求是否严格延续本回合，并在匹配时同时提取所有步间新到达、尚未发给 ACP 的宿主消息
-   * （同时覆盖 `assistant` 与 `tool` 之间夹带的 + `tool` 结果尾部被裁掉的宿主事件与上下文通知）。
+   * （同时覆盖 `assistant` 与 `tool` 之间夹带、并行 `tool` 结果间穿插以及 `tool` 结果尾部追加的宿主事件与上下文通知）。
    */
   #matchContinuation(
     options: GenerateOptions,
     resultCount: number,
   ): { readonly hostMessages: RequestMessage[] } | undefined {
     if (routeBaseFingerprint(options) !== this.#routeBase) return undefined
-    const current = this.trimTrailingHostContext(options.messages)
-    if (resultCount <= 0 || resultCount > current.length) return undefined
-    const prefix = current.slice(0, -resultCount)
+    const batch = this.extractTrailingToolBatch(options.messages)
+    if (resultCount <= 0 || batch.toolResults.length !== resultCount) return undefined
+    const prefix = options.messages.slice(0, batch.tailStartIndex)
 
     // 双指针校验前缀：允许宿主在工具等待期间原地刷新 `role === 'system'`，
     // 以及退休（置空消失）已发送的历史 `role === 'developer'` 注入消息；
@@ -432,10 +465,9 @@ export class ContinuationState {
       return undefined
     }
 
-    const trailingHost = options.messages.slice(current.length)
     const hostMessages: RequestMessage[] = []
     const seen = new Set<string>()
-    for (const message of [...betweenHost, ...trailingHost]) {
+    for (const message of [...betweenHost, ...batch.tailHostMessages]) {
       const id = messageId(message)
       if (id !== '' && seen.has(id)) continue
       if (id !== '') seen.add(id)

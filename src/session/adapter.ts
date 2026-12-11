@@ -164,6 +164,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       modelRecoveryCooldownMs: options.modelRecoveryCooldownMs,
       resolveAccount: options.resolveAccount,
       onTierObserved: options.onTierObserved,
+      onEphemeralSessionClosed: options.onEphemeralSessionClosed,
       log: options.log,
     })
   }
@@ -360,7 +361,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const existing = this.#registry.getByKey(lockKey)
     if (existing) {
       if (!existing.turn.terminated && !existing.turn.promptSettled) {
-        const tail = trailingToolResults(options.messages, existing.continuation)
+        const tail = existing.continuation.extractTrailingToolBatch(options.messages).toolResults
         if (matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
           // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
           const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
@@ -503,8 +504,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           }
         }
         if (live) {
-          if (tools.length > 0) this.#bridge.activateRound(tools, bridgeOwner)
-          else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
+          // 无论 tools 是否为空都必须刷新当前作用域目录：空工具集回合必须清空上一轮残留工具，
+          // 避免禁工具回合仍通过 MCP 桥权限放行并 park 上一轮工具。
+          this.#bridge.activateRound(tools, bridgeOwner)
         }
       } else if (decision.kind === 'resume') {
         live = await this.#lifecycle.resume(chatKey, bridgeOwner, decision.entry, options, settings.promptTimeoutMs, account, decision.needsConfigUpdate)
@@ -645,6 +647,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             // 持有本 turn 的 active 对象而非回查 registry：取消时 onTerminate 可能已注销，
             // 延迟到达的 settle 仍需读取本步 advance 后的状态并落盘。
             if (own === live && active?.checkpointDirty === false) this.#coordinator.persist(own)
+          } else if (own === undefined && settledTurn.terminated && chatKey !== undefined) {
+            // 消费者提前关流已放弃内存句柄（保留磁盘 inFlight），延迟取消落定后静默关闭旧会话避免远端残留。
+            void this.#lifecycle.closeSessionQuietly(link, settledTurn.sessionId)
           } else if (settledTurn.roundEnded && !settledTurn.terminated) {
             // 工具挂起等待 DSH 回喂期间上游 ACP prompt 已提前结束（例如 agy 180s MCP CallTool 超时，Issue #19 / PR #20）：
             // 旧 ACP 会话已与 DSH 历史分叉，绝不 persist(own) 清除 inFlight（否则无 tool 结果时会被误复用），
@@ -672,6 +677,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           void this.#lifecycle.tryRetireLinkForMissingModel(link, options.model, account).catch(() => undefined)
         }
         const active = this.#registry.getBySession(sessionId)
+        if (info?.aborted === true && !turn.promptStarted) {
+          // 在 prompt 发出前（例如 markInFlightBeforePrompt 等待落盘期间）中止：
+          // 未触达 ACP 回合，绝不发送无效 session/cancel 或误杀共享链路，仅做轻量清理。
+          this.#bridge.resetPending(reason, bridgeOwner)
+          if (active) this.#registry.cleanupActive(lockKey, active)
+          if (chatKey !== undefined) {
+            this.#coordinator.drop(chatKey, false)
+            if (!reused) void this.#lifecycle.closeSessionQuietly(link, sessionId)
+          }
+          return
+        }
         const cancelled = info?.aborted === true && turn.promptStarted
         if (cancelled) {
           this.#coordinator.markCancelled(sessionId, turn.promptSettled)
@@ -768,14 +784,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         })
       }
     } catch (error) {
-      this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
       this.#registry.cleanupActive(lockKey, active)
       this.#registry.releaseLinkStream(link)
-      void this.#lifecycle.closeSessionQuietly(link, sessionId)
-      if (chatKey !== undefined && live) this.#coordinator.drop(chatKey, !reused)
+      if (chatKey === undefined) {
+        this.#cleanupEphemeralSession(link, sessionId, bridgeOwner, account)
+      } else {
+        this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
+        void this.#lifecycle.closeSessionQuietly(link, sessionId)
+        if (live) this.#coordinator.drop(chatKey, !reused)
+      }
       throw error
     }
 
+    let sawFinish = false
     try {
       if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live), options.signal)
       if (this.#disposed) {
@@ -800,8 +821,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           void this.#lifecycle.closeSessionQuietly(link, sessionId)
         },
       })) {
-        if (ephemeralForked && chunk.type === 'finish' && (chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens')) {
-          compactionDelivered = true
+        if (chunk.type === 'finish') {
+          sawFinish = true
+          if (ephemeralForked && (chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens')) {
+            compactionDelivered = true
+          }
         }
         yield chunk
       }
@@ -809,13 +833,23 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#coordinator.markCompactionPendingReset(compactionForkSourceKey)
       }
     } finally {
+      if (!sawFinish) {
+        if (!turn.terminated && !turn.promptSettled) {
+          turn.abort('消费者提前关闭流，取消未完成回合')
+        }
+        if (chatKey !== undefined && active.checkpointDirty) {
+          // 消费者在 advance 消费 finish 前提前关闭流：内存 live 游标未推进且不会再被 advance，
+          // 立即丢弃内存句柄（保留磁盘 inFlight: true），防止下轮复用旧游标重复发送本轮消息。
+          this.#coordinator.drop(chatKey, false)
+          if (turn.promptSettled || !turn.promptStarted) {
+            void this.#lifecycle.closeSessionQuietly(link, sessionId)
+          }
+        }
+      }
       if (turn.promptSettled || turn.terminated) {
         this.#registry.cleanupActive(lockKey, active)
         if (chatKey === undefined) {
-          this.#bridge.releaseScope(bridgeOwner)
-          void this.#lifecycle.closeSessionQuietly(link, sessionId).finally(() => {
-            this.#options.onEphemeralSessionClosed?.(sessionId, account)
-          })
+          this.#cleanupEphemeralSession(link, sessionId, bridgeOwner, account)
         }
       }
       this.#registry.releaseLinkStream(link)
@@ -832,6 +866,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const { turn, link } = active
     this.#registry.retainLinkStream(link)
     let failed = false
+    let sawFinish = false
     try {
       this.#bridge.publishTools(options.tools ?? [], turn.bridgeOwner)
       const imageOpts = this.#imageOptions(options.signal)
@@ -874,7 +909,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
       const chatKey = reusableSessionKey(options)
       const live = chatKey ? this.#coordinator.getLive(chatKey) : undefined
-      yield* this.#streamTurnOutcome({
+      for await (const chunk of this.#streamTurnOutcome({
         active,
         live,
         options,
@@ -883,7 +918,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           this.#bridge.invalidateScope(turn.bridgeOwner, '工具续轮失败，清理失效 ACP 会话')
           void this.#lifecycle.closeSessionQuietly(link, turn.sessionId)
         },
-      })
+      })) {
+        if (chunk.type === 'finish') sawFinish = true
+        yield chunk
+      }
     } catch (error) {
       failed = true
       if (!turn.terminated && !turn.promptSettled) {
@@ -891,6 +929,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
       throw error
     } finally {
+      if (!sawFinish && !failed) {
+        if (!turn.terminated && !turn.promptSettled) {
+          turn.abort('消费者提前关闭流，取消未完成回合')
+        }
+        const chatKey = reusableSessionKey(options)
+        if (chatKey !== undefined && active.checkpointDirty) {
+          this.#coordinator.drop(chatKey, false)
+          if (turn.promptSettled) {
+            void this.#lifecycle.closeSessionQuietly(link, turn.sessionId)
+          }
+        }
+      }
       if (failed || turn.promptSettled || turn.terminated) {
         this.#registry.cleanupActive(lockKey, active)
       }
@@ -989,6 +1039,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
   }
 
+  #cleanupEphemeralSession(
+    link: AgentLink,
+    sessionId: string,
+    bridgeOwner: string,
+    account: AdapterAccountRef | undefined,
+  ): void {
+    this.#bridge.releaseScope(bridgeOwner)
+    void this.#lifecycle.closeSessionQuietly(link, sessionId).finally(() => {
+      this.#options.onEphemeralSessionClosed?.(sessionId, account)
+    })
+  }
+
   #recycleLinkQuietly(link: AgentLink): Promise<void> {
     return this.#options.recycleLink(link).catch(() => undefined)
   }
@@ -1055,17 +1117,6 @@ function purposeTimeoutMs(purpose: string | undefined, fallback: number): number
   if (purpose === 'session-title') return Math.min(fallback, 90_000)
   if (purpose === 'compaction') return Math.min(fallback, 600_000)
   return fallback
-}
-
-function trailingToolResults(messages: readonly RequestMessage[], state: ContinuationState): RequestMessage[] {
-  const trimmed = state.trimTrailingHostContext(messages)
-  const tail: RequestMessage[] = []
-  for (let index = trimmed.length - 1; index >= 0; index -= 1) {
-    const message = trimmed[index]
-    if (!message || message.role !== 'tool') break
-    tail.unshift(message)
-  }
-  return tail
 }
 
 function matchesParkedCalls(turn: PromptTurn, tail: readonly RequestMessage[], bridge: McpToolBridge): boolean {

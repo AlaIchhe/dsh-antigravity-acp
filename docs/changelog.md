@@ -4,6 +4,25 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 未发布
+
+- **加固（Batch 1）：系统性修复历史回溯审计确认的全部 12 项 P1 严重缺陷并补齐回归测试**：
+  - **会话状态机与持久化**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+    - `SessionCoordinator.advance()` 将 `this.#live.get(live.key) !== live` 身份守卫移至首行并在 `outcome === 'failed'` 时保留磁盘 `inFlight: true`（不覆写 `onTerminate` 的容错清理），消除同进程与跨重启永久 `AGY_SESSION_UNRECOVERABLE` 死锁；
+    - 消费者提前关闭流（`for await` break）的 `turn.abort()` 下沉至 `#runNewRound` / `#runContinuation` 内部 `finally`，未 `advance` 时丢弃旧内存句柄（防下轮重复投递）并在延迟取消落定后静默关闭旧会话；统一一次性会话清理路径（覆盖提前关流、prompt 构造失败及 `openNew`/`forkEphemeral` 失败重试）；`promptStarted === false` 时中止不发无效 `session/cancel` 且不误杀共享链路；
+    - `evaluateCompactionForkSource()` 拒绝 `record.cancelled === true`，对 `shadowedPrefix.length < record.sentCount` 先核验 `developer` 退休再合并连续 `assistant` 校验 `turnMessageIds` 与 `compact-checkpoint` 锚点，防止重启后二次压缩误分叉过期源会话；`PromptTurn.resume()` 重置 `#lastMessageId` 防止多步工具续轮分叉点错位；
+    - `ContinuationState.#knownIds` 过滤空串 `""`；新增 `extractTrailingToolBatch()` 跨越并行工具结果间穿插的宿主通知并完整透传；
+    - `reuse` 路径无条件调用 `activateRound(tools, bridgeOwner)`、`#prepareBridgeRegistration` 在空工具集时 `invalidateScope()`，杜绝禁工具回合残留上一轮 MCP 工具权限。
+  - **安全边界、进程启动与 OOM 防护**（[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/session/permission.ts](../src/session/permission.ts)、[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)）：
+    - `AcpRuntimeManager` 解除一次性启动 `launchSignal` 与常驻子进程的永久绑定，新增 `InflightLaunch.settled` 标记与 `initialize()` 后中止复检，消除单方等待取消反向击杀已上线共享进程或发布僵尸进程的微任务竞态；
+    - Issue #13 安全边界全部收紧为 fail-closed：`ensureManagedCustomAgent` 失败默认抛错阻断启动（不静默降级默认 Agent），`isInsideBrainSteps()` 在 `allowedBrainRoots` 为空时返回 `false`，`custom-agent.ts` 改用 `writeAtomicText` 原子写入 `hooks.json`/`agent.md`；
+    - OTel `/v1/traces` 的 `gunzipSync` 增加 `maxOutputLength: OTEL_MAX_BODY_BYTES`（超限返 `413`），`agy-cli-install.ts` 同类路径增加 `MAX_BINARY_UNCOMPRESSED_BYTES`（`1 GiB`）解压上限。
+  - **Host HMR、客户端世代守卫与账号生命周期**（[src/remote/service.ts](../src/remote/service.ts)、[src/client/remote.ts](../src/client/remote.ts)、[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/index.ts](../src/index.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)）：
+    - `AntigravityRemoteService` 区分首次同步注册与 `setTimeout` 异步重试，异步重试遇非冲突错误记 warn 并停止重试，不再抛 `uncaughtException` 击穿 Host；
+    - 客户端 `remote.ts` 为 `listAccounts()` 增加 `accountsEpoch` 世代守卫，并在 `activateAccount`/`removeAccount` 入口立即失效 `currentQuotaEpoch` 与缓存，消除慢探针倒退活跃账号及冷启药丸额度串台；
+    - `AccountsManager.finishLogin` 与 `importRefreshToken` 将 `refreshSystemReady(true)` 提前到 `replaceAccountDir` 之前并在每次 `await` 后复检取消/切锁/卸载/删号，新增 `ActiveImport` 取消跟踪与移入后回滚清理；
+    - 新增 `beforeReplaceOrRemoveAccountDir` 钩子与 `AcpRuntimeManager.retireForAccount()`（跟踪 `#recycling` 真正等待子进程退出），在重登替换或删除隔离账号目录前先退位并回收该账号 ACP 进程释放 Windows 文件句柄。
+
 ## 1.3.19 · 2026-12-11（合并 PR #20：收紧迟到工具结果校验、请求来源统一、冷重放整批工具结果保护与取消/重置边界）
 
 - **加固：合并 PR #20 收紧迟到工具结果校验、请求来源统一、冷重放整批工具结果保护与取消/重置边界**（[src/session/message-source.ts](../src/session/message-source.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-registry.ts](../src/session/turn-registry.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)）：

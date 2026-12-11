@@ -2,13 +2,19 @@
  * 官方 CLI 一键安装测试：纯函数校验（平台、白名单、manifest、tar 提取）+ 实机访问官方 manifest 端点。
  */
 import { describe, expect, it } from 'vitest'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import {
+  AGY_CLI_INSTALL_ERROR,
   AGY_CLI_MANIFEST_BASE,
+  AgyCliInstallError,
+  MAX_BINARY_UNCOMPRESSED_BYTES,
   assertAgyCliUrl,
   extractExecutableFromTar,
+  gunzipArchive,
   installAgyCli,
   parseAgyCliManifest,
   resolveAgyCliTarget,
@@ -74,6 +80,53 @@ describe('官方 CLI 一键安装', () => {
       })
       expect(result.installed).toBe(false)
     } finally { await rm(dir, { recursive: true, force: true }) }
+  })
+
+  it('gunzipArchive 与 installAgyCli 强制限制解压输出上限，阻断 gzip 炸弹且不误杀真实二进制', async () => {
+    // 默认上限不低于 512 MiB，确保 320+ MiB 真实官方 agy 二进制不被误杀
+    expect(MAX_BINARY_UNCOMPRESSED_BYTES).toBeGreaterThanOrEqual(512 * 1024 * 1024)
+
+    const small = Buffer.from('hello-agy-archive')
+    expect((await gunzipArchive(gzipSync(small), 1024)).equals(small)).toBe(true)
+
+    // 压缩后仅几百字节、解压后 128 KiB 的全零 gzip 超过 64 KiB 上限时必须抛出 EXTRACT_FAILED
+    const bombGz = gzipSync(Buffer.alloc(128 * 1024))
+    expect(bombGz.byteLength).toBeLessThan(2048)
+    await expect(gunzipArchive(bombGz, 64 * 1024)).rejects.toSatisfy((error: unknown) => (
+      error instanceof AgyCliInstallError && error.code === AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED
+    ))
+
+    // 端到端 installAgyCli：即使 manifest 合法且 sha512 与压缩包匹配，解压超限也必须中止且不落盘
+    const dir = await mkdtemp(join(tmpdir(), 'agy-bomb-'))
+    try {
+      const bombSha512 = createHash('sha512').update(bombGz).digest('hex')
+      const manifestUrl = `${AGY_CLI_MANIFEST_BASE}/manifests/linux_amd64.json`
+      const archiveUrl = 'https://storage.googleapis.com/agy-test/agy-linux-amd64.tar.gz'
+      const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === manifestUrl) {
+          return new Response(JSON.stringify({ version: '9.9.9', url: archiveUrl, sha512: bombSha512 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url === archiveUrl) {
+          return new Response(new Uint8Array(bombGz), { status: 200 })
+        }
+        return new Response('not found', { status: 404 })
+      }) as typeof fetch
+
+      await expect(installAgyCli({
+        targetDir: dir,
+        fetchImpl: fakeFetch,
+        target: { platform: 'linux_amd64', executable: 'agy' },
+        maxUncompressedBytes: 64 * 1024,
+      })).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED })
+
+      await expect(access(join(dir, 'agy'))).rejects.toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it.skipIf(!REAL_TESTS_ENABLED)('实机拉取官方 release manifest 并通过地址白名单与 sha512 校验', async () => {

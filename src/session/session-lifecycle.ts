@@ -55,6 +55,7 @@ export interface SessionLifecycleOptions {
   modelRecoveryCooldownMs?: number
   resolveAccount?: () => LifecycleAccountRef | undefined
   onTierObserved?: (tierName: string, account?: LifecycleAccountRef) => void
+  onEphemeralSessionClosed?: (sessionId: string, account?: LifecycleAccountRef) => void
   log?: LifecycleLog
 }
 
@@ -132,6 +133,21 @@ export class SessionLifecycleService {
     return op
   }
 
+  #closeSessionAndNotifyIfEphemeral(
+    link: AgentLink,
+    sessionId: string | undefined,
+    ephemeral: boolean,
+    account: LifecycleAccountRef | undefined,
+  ): void {
+    if (!sessionId) return
+    const op = this.closeSessionQuietly(link, sessionId)
+    if (ephemeral) {
+      void op.finally(() => {
+        this.#options.onEphemeralSessionClosed?.(sessionId, account)
+      })
+    }
+  }
+
   /* ── 新建 / 恢复 / 分叉 ──────────────────────────────────────────── */
 
   async openNew(
@@ -169,7 +185,7 @@ export class SessionLifecycleService {
 
       if (await this.#shouldRetryMissingModel('session/new', attempt, link, avoidLink, session.configOptions, options.model, account)) {
         if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试')
-        void this.closeSessionQuietly(link, sessionId)
+        this.#closeSessionAndNotifyIfEphemeral(link, sessionId, options.purpose !== undefined, account)
         return await this.openNew(bridgeOwner, options, account, 1, link)
       }
 
@@ -185,7 +201,7 @@ export class SessionLifecycleService {
       const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
       if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
       if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '会话初始化失败')
-      void this.closeSessionQuietly(link, sessionId)
+      this.#closeSessionAndNotifyIfEphemeral(link, sessionId, options.purpose !== undefined, account)
       if (
         missingModel
         && attempt === 0
@@ -435,7 +451,7 @@ export class SessionLifecycleService {
       throwIfAborted(options.signal)
 
       if (await this.#shouldRetryMissingModel('session/fork', attempt, link, avoidLink, response.configOptions, options.model, account)) {
-        void this.closeSessionQuietly(link, forkedSessionId)
+        this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
         return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, 1, link)
       }
 
@@ -460,7 +476,7 @@ export class SessionLifecycleService {
     } catch (error) {
       const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
       if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
-      void this.closeSessionQuietly(link, forkedSessionId)
+      this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
       if (options.signal?.aborted) throwIfAborted(options.signal)
       if (
         missingModel
@@ -498,7 +514,10 @@ export class SessionLifecycleService {
     bridgeOwner: string,
     signal?: AbortSignal,
   ): Promise<AcpMcpServer[]> {
-    if (tools.length === 0) return []
+    if (tools.length === 0) {
+      this.#options.bridge.invalidateScope(bridgeOwner, '本轮未启用工具，作废旧工具作用域')
+      return []
+    }
     this.#options.bridge.beginRound(tools, bridgeOwner)
     if (!this.#options.bridge.listening) await this.#options.bridge.start()
     throwIfAborted(signal)

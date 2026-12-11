@@ -254,6 +254,7 @@ export class PromptTurn {
     this.#stepToolCallIds.clear()
     this.#stepToolCallSeen = false
     this.#stepTextParts = []
+    this.#lastMessageId = undefined
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
     if (signal) this.#attachAbort(signal)
@@ -455,7 +456,7 @@ export class PromptTurn {
     this.dispose()
     this.#deferred = []
     this.#terminated = true
-    if (!this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
+    if (this.#promptStarted && !this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
     this.#callbacks.onTerminate(failure.message, {
       ...(clean ? { clean: true } : {}),
       ...(this.#aborted ? { aborted: true } : {}),

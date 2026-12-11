@@ -179,6 +179,8 @@ export interface AgyCliInstallOptions {
   onStage?: (stage: string) => void
   /** 已存在的二进制探测（默认读文件存在性）。 */
   exists?: (path: string) => Promise<boolean>
+  /** `.tar.gz` 解压输出字节上限（默认 {@link MAX_BINARY_UNCOMPRESSED_BYTES}，测试可覆写）。 */
+  maxUncompressedBytes?: number
 }
 
 /** tar 头长度（USTAR）。 */
@@ -262,6 +264,38 @@ async function fetchManifest(options: AgyCliInstallOptions, target: AgyCliTarget
 
 /** 下载并流式计算 SHA-512；超过上限立即取消流，避免在内存中无界缓冲。 */
 const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
+
+/**
+ * `.tar.gz` 解压后的最大输出字节数。
+ *
+ * 官方 `agy` 二进制现约 320+ MiB，下限不低于 512 MiB 且对齐下载上限（1 GiB），
+ * 既避免误杀真实官方二进制，又阻断数 GB 以上的 gzip 解压炸弹。
+ */
+export const MAX_BINARY_UNCOMPRESSED_BYTES = Math.max(512 * 1024 * 1024, MAX_DOWNLOAD_BYTES)
+
+/** 解压 `.tar.gz` 归档并强制限制解压输出上限，阻断 gzip 炸弹。 */
+export async function gunzipArchive(
+  compressed: Uint8Array,
+  maxOutputLength: number = MAX_BINARY_UNCOMPRESSED_BYTES,
+): Promise<Buffer> {
+  try {
+    return await gunzipAsync(compressed, { maxOutputLength })
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === 'ERR_BUFFER_TOO_LARGE' || error instanceof RangeError) {
+      throw new AgyCliInstallError(
+        AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
+        `安装包解压后体积超过安全上限（>${maxOutputLength} 字节），已中止`,
+        { cause: error },
+      )
+    }
+    throw new AgyCliInstallError(
+      AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
+      `安装包解压失败：${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    )
+  }
+}
 
 async function download(
   options: AgyCliInstallOptions,
@@ -370,7 +404,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
   options.onStage?.('解包…')
   let executable: Buffer
   if (/\.tar\.gz(\?|$)/i.test(manifest.url)) {
-    const unpacked = await gunzipAsync(payload)
+    const unpacked = await gunzipArchive(payload, options.maxUncompressedBytes ?? MAX_BINARY_UNCOMPRESSED_BYTES)
     executable = extractExecutableFromTar(unpacked, ['agy', 'antigravity'])
   } else {
     executable = payload
