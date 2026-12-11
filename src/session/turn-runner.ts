@@ -133,6 +133,7 @@ export class PromptTurn {
 
   get promptSettled(): boolean { return this.#promptSettled }
   get promptStarted(): boolean { return this.#promptStarted }
+  get roundEnded(): boolean { return this.#roundEnded }
   get terminated(): boolean { return this.#terminated }
   get lastMessageId(): string | undefined { return this.#lastMessageId }
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }

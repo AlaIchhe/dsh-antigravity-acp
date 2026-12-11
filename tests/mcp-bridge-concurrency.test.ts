@@ -427,4 +427,11 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
       expect(id.length).toBeLessThanOrEqual(40)
     }
   })
+
+  it('Issue #19: disables Node default 5-minute HTTP requestTimeout on loopback MCP server', async () => {
+    const bridge = new McpToolBridge()
+    bridges.push(bridge)
+    await bridge.start()
+    expect(bridge.requestTimeout).toBe(0)
+  })
 })

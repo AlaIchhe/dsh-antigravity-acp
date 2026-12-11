@@ -358,16 +358,18 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
 
     const existing = this.#registry.getByKey(lockKey)
-    if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
-      const tail = trailingToolResults(options.messages, existing.continuation)
-      if (matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
-        // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
-        const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
-        rotateContinuation(existing, options)
-        yield* this.#runContinuation(lockKey, existing, options, tail, midTurnHostMessages)
-        return
+    if (existing) {
+      if (!existing.turn.terminated && !existing.turn.promptSettled) {
+        const tail = trailingToolResults(options.messages, existing.continuation)
+        if (matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
+          // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
+          const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
+          rotateContinuation(existing, options)
+          yield* this.#runContinuation(lockKey, existing, options, tail, midTurnHostMessages)
+          return
+        }
+        existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
       }
-      existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
       this.#registry.cleanupActive(lockKey, existing)
     }
 
@@ -632,7 +634,20 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#registry.resolvePendingCancel(settledTurn)
         if (response) {
           const own = this.#coordinator.findBySessionId(settledTurn.sessionId)
-          if (own?.cancelled) this.#coordinator.persist(own)
+          if (own?.cancelled) {
+            this.#coordinator.persist(own)
+          } else if (settledTurn.roundEnded && !settledTurn.terminated) {
+            // 工具挂起等待 DSH 回喂期间上游 ACP prompt 已提前结束（例如 agy 180s MCP CallTool 超时，Issue #19）：
+            // 旧 ACP 会话已与 DSH 历史分叉，立即回收注册表与桥挂起项、仅移除内存句柄（保留磁盘 inFlight 标记
+            // 并允许同进程 reset-fresh 重建），避免泄漏 #turnsBySession / isLinkBusy 或把后续续跑判死。
+            const parkedActive = this.#registry.getBySession(settledTurn.sessionId)
+            if (parkedActive) this.#registry.cleanupActive(lockKey, parkedActive)
+            this.#bridge.resetPending('工具等待期间上游 ACP 回合已提前结束，将新建会话续跑', bridgeOwner)
+            if (chatKey !== undefined && own) {
+              this.#coordinator.drop(chatKey, false, { allowFreshRetry: true })
+            }
+            void this.#lifecycle.closeSessionQuietly(link, settledTurn.sessionId)
+          }
         } else if (settledTurn.terminated && (link.closed || !this.isLinkBusy(link))) {
           void this.#recycleLinkQuietly(link)
         }

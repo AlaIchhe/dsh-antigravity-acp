@@ -8,6 +8,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import {
   ReasoningEffortId,
   ToolCallId,
@@ -281,6 +283,20 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     // 无 compact-checkpoint 且条数未增长仍保持 unrecoverable
     expect(evaluateRecordContinuity(compactedRecord, { ...base, reasoningEffort: effort('high'), messages: [u1, u2] }, '/work', 'primary'))
       .toMatchObject({ ok: false, kind: 'unrecoverable' })
+
+    // 9. 新增消息包含未匹配的工具结果（如长挂起审批/ask_user_question 期间上游 ACP 回合提前结束，Issue #19）→ reset-fresh 而非永久锁死
+    const aTool = createAssistantMessage({
+      content: [{ type: 'tool-call', id: ToolCallId('dsh-tools-abc123def456-1'), name: 'ask_user_question', arguments: '{}' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const toolRes = createToolResultMessage({
+      callId: ToolCallId('dsh-tools-abc123def456-1'),
+      content: [{ type: 'text', text: '选择方案 B' }],
+      isError: false,
+    })
+    const toolRecord = { ...record, outputHash: outputHash(aTool.content) }
+    expect(evaluateRecordContinuity(toolRecord, { ...base, reasoningEffort: effort('high'), messages: [u1, aTool, toolRes] }, '/work', 'primary'))
+      .toMatchObject({ ok: false, kind: 'reset-fresh' })
   })
 
   it('drops failed brand-new or consecutively failing ACP sessions without stranding retry as unrecoverable', async () => {
@@ -3415,5 +3431,186 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     await adapter2.dispose()
     await adapter.dispose()
     await store.close()
+  })
+
+  it('Issue #19: recovers via reset-fresh and releases registry/link busy state when upstream prompt settles early while a tool call is parked', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-issue19-parked-timeout-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, readHiddenModels: () => [] })
+    const askTool: ToolSchema = {
+      name: 'ask_user_question',
+      description: 'Ask user a question',
+      parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+    }
+
+    let activeHandlers: AgentLinkHandlers | undefined
+    let newSeq = 0
+    const closedSessions: string[] = []
+    const promptsBySession = new Map<string, string[]>()
+    const mcpConfigs = new Map<string, { url: string; auth: string }>()
+    let releaseParkedPrompt!: (res: { stopReason: 'end_turn' }) => void
+    const mcpClients: Client[] = []
+
+    const mockOpts: SessionConfigOption[] = [
+      { id: 'model', category: 'model', name: 'Model', type: 'select', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+    ] as unknown as SessionConfigOption[]
+
+    const mockLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true }, mcpCapabilities: { http: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => false,
+      async newSession(params: { mcpServers?: Array<{ url?: string; headers?: Array<{ name: string; value: string }> }> }) {
+        newSeq += 1
+        const sid = `acp-issue19-${newSeq}`
+        const srv = params.mcpServers?.[0]
+        const auth = srv?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value
+        if (srv?.url && auth) mcpConfigs.set(sid, { url: srv.url, auth })
+        return { sessionId: sid, configOptions: mockOpts }
+      },
+      async setConfigOption() { return { configOptions: mockOpts } },
+      async setMode() { return {} },
+      async closeSession(sessionId: string) {
+        closedSessions.push(sessionId)
+      },
+      async cancel() {},
+      prompt(params: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) {
+        const text = params.prompt.filter((b) => b.type === 'text').map((b) => b.text ?? '').join('\n')
+        const list = promptsBySession.get(params.sessionId) ?? []
+        list.push(text)
+        promptsBySession.set(params.sessionId, list)
+
+        if (params.sessionId === 'acp-issue19-1') {
+          const cfg = mcpConfigs.get(params.sessionId)!
+          const promise = new Promise<{ stopReason: 'end_turn' }>((resolve) => {
+            releaseParkedPrompt = resolve
+          })
+          // 模拟 agy 收到 prompt 后立即调用 MCP 桥 ask_user_question（随后 hang 住等待用户回答）
+          void (async () => {
+            try {
+              const client = new Client({ name: 'fake-agy', version: '1.5.28' })
+              const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
+                requestInit: { headers: { authorization: cfg.auth } },
+              })
+              await client.connect(transport)
+              mcpClients.push(client)
+              await client.callTool({ name: 'ask_user_question', arguments: { q: '选哪个方案？' } })
+            } catch {
+              // 忽略取消/关闭导致的连接中断
+            }
+          })()
+          return promise
+        }
+
+        // 重建后的新会话 acp-issue19-2 正常完成回复（含续轮复用）
+        const reply = list.length === 1 ? '收到方案 B，已按方案 B 完成。' : '已继续处理后续问题。'
+        return Promise.resolve().then(() => {
+          activeHandlers?.onSessionUpdate?.({
+            sessionId: params.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } },
+          } as never)
+          return { stopReason: 'end_turn' as const }
+        })
+      },
+    } as unknown as AgentLink
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return mockLink },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0, bridgeParkSettleMs: 10 }),
+    })
+
+    try {
+      const sid = 'dsh-issue19-conv' as GenerateOptions['sessionId']
+      const u1 = createUserMessage({ content: [{ type: 'text', text: '请帮我确认方案' }], source: { kind: 'user' } })
+
+      // 1. 第 1 步：模型调用 ask_user_question，adapter 以 tool-calls 挂起等待用户
+      let parkedCallId = ''
+      let finish1 = ''
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        sessionId: sid,
+        tools: [askTool],
+        messages: [u1],
+      })) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') parkedCallId = String(chunk.block.id)
+        if (chunk.type === 'finish') finish1 = chunk.reason.kind
+      }
+      expect(finish1).toBe('tool-calls')
+      expect(parkedCallId).toMatch(/^dsh-tools-/)
+      expect(adapter.isLinkBusy(mockLink)).toBe(true)
+
+      // 2. 模拟用户开会超过 3 分钟：上游 agy 180s MCP 超时并提前以 end_turn 结束 session/prompt
+      releaseParkedPrompt({ stopReason: 'end_turn' })
+      await new Promise((r) => setTimeout(r, 30))
+
+      // 后台落定后必须立刻回收 TurnRegistry 句柄（isLinkBusy 归零）、静默关闭已分叉旧会话，并保留磁盘 inFlight 标记
+      expect(adapter.isLinkBusy(mockLink)).toBe(false)
+      expect(closedSessions).toContain('acp-issue19-1')
+      const diskAfterEarlySettle = (await readSessionMap(dir))[`${sid}::chat`]
+      expect(diskAfterEarlySettle?.inFlight).toBe(true)
+
+      // 3. 用户回来点击回答：DSH 回传 [u1, assistant(tool-call), tool(result)]，不得报 AGY_SESSION_UNRECOVERABLE，应自动 reset-fresh 续跑
+      const a1Tool = createAssistantMessage({
+        content: [{ type: 'tool-call', id: ToolCallId(parkedCallId), name: 'ask_user_question', arguments: JSON.stringify({ q: '选哪个方案？' }) }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const toolResult = createToolResultMessage({
+        callId: ToolCallId(parkedCallId),
+        content: [{ type: 'text', text: '用户选择了方案 B' }],
+        isError: false,
+      })
+      let reply2 = ''
+      let finish2 = ''
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        sessionId: sid,
+        tools: [askTool],
+        messages: [u1, a1Tool, toolResult],
+      })) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'text') reply2 += chunk.block.text
+        if (chunk.type === 'finish') finish2 = chunk.reason.kind
+      }
+      expect(finish2).toBe('stop')
+      expect(reply2).toContain('方案 B')
+      expect(newSeq).toBe(2)
+      expect(promptsBySession.get('acp-issue19-2')?.[0]).toContain('用户选择了方案 B')
+      expect(adapter.isLinkBusy(mockLink)).toBe(false)
+
+      // 4. 后续新消息正常原位复用新会话 acp-issue19-2（不重开会话，也不再卡死）
+      const a2 = createAssistantMessage({
+        content: [{ type: 'text', text: reply2 }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: '继续下一步' }], source: { kind: 'user' } })
+      let reply3 = ''
+      let finish3 = ''
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        sessionId: sid,
+        tools: [askTool],
+        messages: [u1, a1Tool, toolResult, a2, u2],
+      })) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'text') reply3 += chunk.block.text
+        if (chunk.type === 'finish') finish3 = chunk.reason.kind
+      }
+      expect(finish3).toBe('stop')
+      expect(reply3).toContain('后续问题')
+      expect(newSeq).toBe(2)
+      expect(adapter.isLinkBusy(mockLink)).toBe(false)
+    } finally {
+      for (const client of mcpClients) await client.close().catch(() => undefined)
+      await adapter.dispose()
+      await store.close()
+    }
   })
 })

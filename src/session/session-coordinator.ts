@@ -206,7 +206,7 @@ export function evaluateRecordContinuity(
     return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
   }
   if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
-    return { ok: false, kind: 'unrecoverable', reason: '新增消息包含未匹配的工具结果' }
+    return { ok: false, kind: 'reset-fresh', reason: '新增消息包含未匹配的工具结果，按新会话继续（历史保留）' }
   }
   if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults: record.cancelled === true }).length === 0) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }

@@ -4,6 +4,15 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.18 · 2026-12-11（修复 #19 工具长挂起超时后触发 `AGY_SESSION_UNRECOVERABLE` 永久锁死与句柄泄漏）
+
+- **修复：等待 `ask_user_question` 或沙箱审批超过数分钟后触发 `AGY_SESSION_UNRECOVERABLE` 导致会话永久锁死（#19）**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)）：
+  - 反汇编 `agy 1.5.28` 确认其 `mcpcore.(*McpClientSessionInstance).callToolMCP` 在 `TimeoutSeconds == 0` 时硬编码 180 秒（3 分钟）超时且 ACP `mcpServers` 不支持透传超时字段，超时后上游会提前以 `end_turn` 结束该次 `session/prompt`；
+  - 将 `evaluateRecordContinuity` 中「新增消息包含未匹配的工具结果（`role: 'tool'`）」从 `unrecoverable` 改为 `reset-fresh`，丢弃已分叉旧映射并带完整历史重建 ACP 会话无缝续跑，彻底消除会话永久死锁；
+  - 在 `AntigravityAcpAdapter` 的 `onPromptSettled` 与 `#streamSerialized` 中补充后台提前落定清理：当工具挂起期间上游 `session/prompt` 提前结束时，立即执行 `cleanupActive` 回收 `#turnsBySession` / `#turnsByKey` 与 `unsubBridge`（避免 `isLinkBusy` 永久为 `true` 阻塞空闲回收和切账号排空）、释放悬空 MCP `pending`、静默关闭已分叉旧 ACP 会话，并仅移除内存句柄（保留磁盘 `inFlight: true` 且标记允许同进程 `reset-fresh` 重建）；
+  - 在 `McpToolBridge` 的 `createServer(...)` 后设置 `http.requestTimeout = 0`，禁用 Node 默认 5 分钟请求超时，避免误断长挂起 loopback MCP 连接。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #61（`agy 1.5.28` MCP `CallTool` 180 秒默认超时实测）；[tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/mcp-bridge-concurrency.test.ts](../tests/mcp-bridge-concurrency.test.ts) 补齐端到端回归与 `requestTimeout === 0` 单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 160/160）及 `npm run test:real`（`tests/real-session-core.test.ts` 8/8）全绿通过。
+
 ## 1.3.17 · 2026-12-10（修复 #18 Windows 交互登录重复弹浏览器、`&` 截断及隔离环境冷启动损坏浏览器配置）
 
 - **修复：抑制 `agy acp --login` 在隔离环境中自动拉起浏览器，并移除宿主侧 `openExternalUrl`（#18）**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)、[src/index.ts](../src/index.ts)）：
