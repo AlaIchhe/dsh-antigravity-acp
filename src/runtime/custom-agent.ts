@@ -48,7 +48,31 @@ export const MANAGED_FORCE_ASK_HOOK_SCRIPT = 'process.stdout.write(\'{"decision"
 export const MANAGED_DENY_NATIVE_HOOK_SCRIPT =
   'process.stdout.write(\'{"decision":"deny","reason":"Native agy tool is disabled in DSH; use DSH session tools instead."}\\n\')\n'
 
-export function buildManagedHooksJson(nodeExecutable: string = process.execPath): string {
+/**
+ * 按目标平台安全引用可执行文件路径用于 hooks.json 的 Shell 命令：
+ * - POSIX（非 win32）：单引号包裹并把内部 `'` 转义为 `'\''`，彻底阻断 `$`/反引号/`\`/空格展开；
+ * - Windows（win32）：双引号包裹且不把普通路径分隔符 `\` 或 UNC `\\server\share\node.exe` 翻倍，
+ *   仅去除控制字符并按 Windows 规则转义引号前及尾部的反斜杠。
+ */
+export function quoteShellExecutable(
+  execPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const sanitized = execPath.replace(/[\0\r\n]/g, '')
+  if (platform === 'win32') {
+    const escaped = sanitized
+      .replace(/(\\*)"/g, '$1$1\\"')
+      .replace(/(\\+)$/, '$1$1')
+    return `"${escaped}"`
+  }
+  return `'${sanitized.replace(/'/g, "'\\''")}'`
+}
+
+export function buildManagedHooksJson(
+  nodeExecutable: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const quotedNode = quoteShellExecutable(nodeExecutable, platform)
   const payload = {
     'dsh-read-gate': {
       PreToolUse: [
@@ -57,7 +81,7 @@ export function buildManagedHooksJson(nodeExecutable: string = process.execPath)
           hooks: [
             {
               type: 'command',
-              command: `${JSON.stringify(nodeExecutable)} ./hooks/force-ask.mjs`,
+              command: `${quotedNode} ./hooks/force-ask.mjs`,
               timeout: 5,
             },
           ],
@@ -67,7 +91,7 @@ export function buildManagedHooksJson(nodeExecutable: string = process.execPath)
           hooks: [
             {
               type: 'command',
-              command: `${JSON.stringify(nodeExecutable)} ./hooks/deny-native.mjs`,
+              command: `${quotedNode} ./hooks/deny-native.mjs`,
               timeout: 5,
             },
           ],

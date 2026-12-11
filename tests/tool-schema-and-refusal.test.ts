@@ -13,6 +13,7 @@ import {
   MCP_TOOL_MAX_SHORT_NAME_LEN,
   MIN_TEXT_BYTES,
   agyTokens,
+  buildRouterToolSchema,
   cutUtf8Text,
   planExposedTools,
   requiresRouterForNameSafety,
@@ -26,7 +27,7 @@ import {
   parseAgyConversationsList,
 } from '../src/runtime/agy-cli.js'
 import { extractAntigravityTierName } from '../src/session/adapter.js'
-import { extractAutoReviewMeta, matchOffloadedMediaRead } from '../src/session/permission.js'
+import { extractAutoReviewMeta, matchOffloadedMediaRead, stripFileScheme } from '../src/session/permission.js'
 import { OFFLOADED_MEDIA_HINT_TEXT, buildToolResultContent } from '../src/session/transcript.js'
 import { PromptTurn, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
 
@@ -171,6 +172,189 @@ describe('tool-schema compatibility sanitizer', () => {
 
     // 递归 $ref 安全截断不死循环
     expect(props.tree?.type).toBe('object')
+  })
+
+  it('enforces strict Go RE2 rules for empty classes, escape whitelist, hex, repeat <= 1000, shorthand ranges, and unicode properties', () => {
+    // 1. 空/取反空字符类在 Go RE2 非法，但首字符 `]` 闭合的 `[]a]` / `[^]a]` 合法
+    expect(sanitizeRe2Pattern('[]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[^]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^[]$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^[^]+$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[]a]')).toBe('[]a]')
+    expect(sanitizeRe2Pattern('[^]a]')).toBe('[^]a]')
+
+    // 2. \letter 严格白名单：拒绝字符类内 [\b] 与 Annex B 非法转义 \h/\e/\R/\K/\X 等
+    expect(sanitizeRe2Pattern('^\\b\\w+\\B$')).toBe('^\\b\\w+\\B$')
+    expect(sanitizeRe2Pattern('^[\\f\\n\\r\\t\\v\\d\\D\\s\\S\\w\\W]+$')).toBe('^[\\f\\n\\r\\t\\v\\d\\D\\s\\S\\w\\W]+$')
+    expect(sanitizeRe2Pattern('[\\b]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\h+')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\e')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\R')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\K')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\X')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[\\h]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[\\Q]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[\\E]')).toBeUndefined()
+
+    // 3. \x 必须为 \xHH 或 \x{H+} 且 <= 0x10FFFF
+    expect(sanitizeRe2Pattern('^\\x41\\x{42}\\x{10FFFF}$')).toBe('^\\x41\\x{42}\\x{10FFFF}$')
+    expect(sanitizeRe2Pattern('\\x1')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\xGG')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\x{}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\x{110000}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\x{GGGG}')).toBeUndefined()
+
+    // 4. 量词上限 <= 1000
+    expect(sanitizeRe2Pattern('^a{1000}$')).toBe('^a{1000}$')
+    expect(sanitizeRe2Pattern('^a{1,1000}$')).toBe('^a{1,1000}$')
+    expect(sanitizeRe2Pattern('^a{1000,}$')).toBe('^a{1000,}$')
+    expect(sanitizeRe2Pattern('^a{1001}$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^a{1,2000}$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^a{1001,}$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^a{0,1001}?$')).toBeUndefined()
+
+    // 5. 字符类范围两端不能是字符类简写；末尾/开头字面 `-` 与转义 `\-` 保留
+    expect(sanitizeRe2Pattern('[\\w-a]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[a-\\d]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[\\d-\\w]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[\\p{L}-a]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('[a-\\p{L}]')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^[\\w-]+$')).toBe('^[\\w-]+$')
+    expect(sanitizeRe2Pattern('^[-a-z0-9_]+$')).toBe('^[-a-z0-9_]+$')
+    expect(sanitizeRe2Pattern('^[a-z-0]+$')).toBe('^[a-z-0]+$')
+    expect(sanitizeRe2Pattern('^[\\w\\-a]+$')).toBe('^[\\w\\-a]+$')
+
+    // 6. \p{...} / \P{...} 白名单放行 General Category 与常见 Script，拒绝 RE2 不支持的衍生属性
+    expect(sanitizeRe2Pattern('^\\p{L}\\p{Lu}\\p{Nd}\\P{Cc}$')).toBe('^\\p{L}\\p{Lu}\\p{Nd}\\P{Cc}$')
+    expect(sanitizeRe2Pattern('^\\p{Han}\\p{Latin}\\p{Hiragana}\\p{Katakana}\\p{Hangul}\\p{Common}\\p{Inherited}$')).toBe(
+      '^\\p{Han}\\p{Latin}\\p{Hiragana}\\p{Katakana}\\p{Hangul}\\p{Common}\\p{Inherited}$',
+    )
+    expect(sanitizeRe2Pattern('\\p{Alphabetic}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\p{White_Space}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\p{ID_Start}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\p{Emoji}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\p{ASCII}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\p{Assigned}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\p{Script=Han}')).toBeUndefined()
+  })
+
+  it('preserves all valid keywords in allOf without overwriting outer fields and recursively merges colliding properties', () => {
+    const cleaned = sanitizeToolParameters({
+      type: 'object',
+      properties: {
+        mergedObj: {
+          format: 'outer-format',
+          default: { tag: 'outer' },
+          allOf: [
+            {
+              type: 'object',
+              format: 'inner-format',
+              default: { tag: 'inner' },
+              properties: {
+                id: { type: 'string', description: 'Entity identifier' },
+                score: { type: 'number', exclusiveMinimum: 0, multipleOf: 0.5 },
+                tags: { type: 'array', items: { type: 'string' }, minItems: 1, uniqueItems: true },
+              },
+              patternProperties: { '^x-': { type: 'string' } },
+              dependentSchemas: { id: { required: ['score'] } },
+              required: ['id'],
+            },
+            {
+              properties: {
+                id: { minLength: 4, maxLength: 32, format: 'uuid' },
+                score: { exclusiveMinimum: 1, exclusiveMaximum: 100 },
+                tags: { maxItems: 5 },
+              },
+              required: ['tags'],
+            },
+          ],
+        },
+      },
+    } as ToolSchema['parameters']) as Record<string, unknown>
+
+    const props = cleaned.properties as Record<string, Record<string, unknown>>
+    const mergedObj = props.mergedObj!
+    // 外层已有字段不被内层 allOf 分支覆盖
+    expect(mergedObj.format).toBe('outer-format')
+    expect(mergedObj.default).toEqual({ tag: 'outer' })
+    expect(mergedObj.patternProperties).toEqual({ '^x-': { type: 'string' } })
+    expect(mergedObj.dependentSchemas).toEqual({ id: { required: ['score'] } })
+    expect(mergedObj.required).toEqual(['id', 'tags'])
+
+    const subProps = mergedObj.properties as Record<string, Record<string, unknown>>
+    // 同名属性递归合并：保留前分支 type/description 并叠加后分支约束
+    expect(subProps.id).toEqual({
+      type: 'string',
+      description: 'Entity identifier',
+      minLength: 4,
+      maxLength: 32,
+      format: 'uuid',
+    })
+    expect(subProps.score).toEqual({
+      type: 'number',
+      exclusiveMinimum: 1,
+      exclusiveMaximum: 100,
+      multipleOf: 0.5,
+    })
+    expect(subProps.tags).toEqual({
+      type: 'array',
+      items: { type: 'string' },
+      minItems: 1,
+      maxItems: 5,
+      uniqueItems: true,
+    })
+  })
+
+  it('handles root self-$ref, RFC 6901 URI-encoded pointers, dangling/boolean $ref cleanup, and nullable enums', () => {
+    const cleaned = sanitizeToolParameters({
+      type: 'object',
+      $defs: {
+        'User Profile': { type: 'string', format: 'email' },
+        'a/b~c': { type: 'integer', minimum: 1 },
+        AlwaysTrue: true,
+        AlwaysFalse: false,
+      },
+      properties: {
+        self: { $ref: '#' },
+        profile: { $ref: '#/$defs/User%20Profile' },
+        escaped: { $ref: '#/$defs/a~1b~0c' },
+        encodedEscaped: { $ref: '#/$defs/a%7E1b%7E0c' },
+        missing: { $ref: '#/$defs/DoesNotExist', description: 'Keep sibling description' },
+        malformedPtr: { $ref: '#/$defs/%E0%A4%A' },
+        externalRef: { $ref: 'https://example.com/schema.json', type: 'string' },
+        boolTrue: { $ref: '#/$defs/AlwaysTrue' },
+        boolFalse: { $ref: '#/$defs/AlwaysFalse' },
+        nullableEnum: {
+          anyOf: [{ type: 'string', enum: ['a', 'b'] }, { type: 'null' }],
+        },
+        nullableEnumAlreadyHasNull: {
+          oneOf: [{ type: 'string', enum: ['x', null] }, { type: 'null' }],
+        },
+        nullableConst: {
+          anyOf: [{ const: 'fixed' }, { type: 'null' }],
+        },
+      },
+    } as ToolSchema['parameters']) as Record<string, unknown>
+
+    expect(cleaned.$defs).toBeUndefined()
+    // 整个产物中不得残留任何悬空 $ref
+    expect(JSON.stringify(cleaned)).not.toContain('"$ref"')
+
+    const props = cleaned.properties as Record<string, Record<string, unknown>>
+    expect(props.self).toEqual({})
+    expect(props.profile).toEqual({ type: 'string', format: 'email' })
+    expect(props.escaped).toEqual({ type: 'integer', minimum: 1 })
+    expect(props.encodedEscaped).toEqual({ type: 'integer', minimum: 1 })
+    expect(props.missing).toEqual({ description: 'Keep sibling description' })
+    expect(props.malformedPtr).toEqual({})
+    expect(props.externalRef).toEqual({ type: 'string' })
+    expect(props.boolTrue?.$ref).toBeUndefined()
+    expect(props.boolFalse?.$ref).toBeUndefined()
+
+    // 可空枚举折叠必须包含 null 且不重复追加
+    expect(props.nullableEnum).toEqual({ type: ['string', 'null'], enum: ['a', 'b', null] })
+    expect(props.nullableEnumAlreadyHasNull).toEqual({ type: ['string', 'null'], enum: ['x', null] })
+    expect(props.nullableConst).toEqual({ type: ['string', 'null'], enum: ['fixed', null] })
   })
 })
 
@@ -508,6 +692,116 @@ describe('agy verification URL unescaping & refusal classification', () => {
     const plan = planExposedTools(tools)
     expect(plan.routedNames).toEqual([longName, illegalName])
     expect(plan.exposed.map((t) => t.name)).toEqual(['bash', BRIDGE_ROUTER_TOOL_NAME])
+  })
+
+  it('reserves actual router tool size and enforces hardTokens even when forcedRoutedIndices is non-empty', () => {
+    // 10 个超长名强制收口工具，使 buildRouterToolSchema(routedNames) 体积远大于旧硬编码 520 B
+    const forcedLongTools: ToolSchema[] = Array.from({ length: 10 }, (_, i) => ({
+      name: `mcp__jadx__get_main_application_classes_names_${i}`,
+      description: 'Long forced-routed MCP tool',
+      parameters: { type: 'object', properties: { q: { type: 'string' } } },
+    }))
+    const routerAloneBytes = Buffer.byteLength(
+      JSON.stringify(buildRouterToolSchema(forcedLongTools.map((t) => t.name))),
+      'utf8',
+    )
+    expect(routerAloneBytes).toBeGreaterThan(1000)
+
+    // 搭配 30 个常规短名工具，构造总预算卡在边界使旧逻辑因低估 routerReserveBytes 与跳过 hardTokens 检查而超标
+    const normalTools: ToolSchema[] = Array.from({ length: 30 }, (_, i) => ({
+      name: `tool_${i}`,
+      description: `Helper tool ${i}`,
+      parameters: {
+        type: 'object',
+        properties: { arg: { type: 'string' } },
+        required: ['arg'],
+      },
+    }))
+    const allTools = [...forcedLongTools, ...normalTools]
+
+    // 场景 A：严格紧凑预算，含 10 个超长名强制收口工具
+    const hardBudgetA = 12_000
+    const hardTokensA = Math.floor(hardBudgetA / 3)
+    const planA = planExposedTools(allTools, { maxBytes: 11_000, hardBudgetBytes: hardBudgetA })
+    expect(planA.estimatedAgyBytes).toBeLessThanOrEqual(hardBudgetA)
+    expect(planA.estimatedAgyTokens).toBeLessThanOrEqual(hardTokensA)
+    expect(planA.routedNames.length).toBeGreaterThan(forcedLongTools.length)
+
+    // 场景 B：专门触发 estimatedAgyBytes <= hardBudget 但 estimatedAgyTokens > hardTokens（因逐工具 ceil(/3) 累加）
+    const forcedOne: ToolSchema = {
+      name: 'mcp__jadx__get_main_application_classes_names_extra',
+      description: 'Long tool',
+      parameters: { type: 'object', properties: {} },
+    }
+    // 构造单工具 (bytes + overhead) % 3 === 1，使逐工具 Math.ceil(/3) 累加超过 floor(totalBytes / 3)
+    const manyShort: ToolSchema[] = Array.from({ length: 24 }, (_, i) => {
+      const base: ToolSchema = {
+        name: `t_${String(i).padStart(2, '0')}`,
+        description: '',
+        parameters: { type: 'object', properties: { a: { type: 'string' } } },
+      }
+      const rem = (Buffer.byteLength(JSON.stringify(base), 'utf8') + 340) % 3
+      const pad = rem === 1 ? '' : rem === 0 ? 'x' : 'xx'
+      return { ...base, name: `${base.name}${pad}` }
+    })
+    const combinedB = [forcedOne, ...manyShort]
+    // 先测算仅路由 forcedOne 时 remaining + routerTool 的精确字节与 token
+    const routerOnlyB = buildRouterToolSchema([forcedOne.name])
+    const baselineExposed = [...manyShort, routerOnlyB]
+    const baselineBytes = Buffer.byteLength(JSON.stringify(baselineExposed), 'utf8') + baselineExposed.length * 340
+    const baselineTokens = baselineExposed.reduce(
+      (sum, t) => sum + Math.ceil((Buffer.byteLength(JSON.stringify(t), 'utf8') + 340) / 3),
+      0,
+    )
+    // 选择 hardBudget = baselineBytes（字节刚好不超），此时 floor(hardBudget / 3) < baselineTokens（token 超标）
+    expect(baselineTokens).toBeGreaterThan(Math.floor(baselineBytes / 3))
+    const planB = planExposedTools(combinedB, {
+      maxBytes: baselineBytes - 300,
+      hardBudgetBytes: baselineBytes,
+    })
+    expect(planB.estimatedAgyBytes).toBeLessThanOrEqual(baselineBytes)
+    expect(planB.estimatedAgyTokens).toBeLessThanOrEqual(Math.floor(baselineBytes / 3))
+    expect(planB.routedNames.length).toBeGreaterThan(1)
+  })
+
+  it('safely returns undefined from stripFileScheme and denies malformed percent-encoding or foreign file:// hosts without throwing', () => {
+    expect(stripFileScheme('file:///%E0%A4%A')).toBeUndefined()
+    expect(stripFileScheme('file://evil.com/tmp/brain/sess-1/.system_generated/steps/0/media_0.png')).toBeUndefined()
+    expect(stripFileScheme('file://otherhost/etc/passwd')).toBeUndefined()
+    expect(stripFileScheme('file:///tmp/a%00b.png')).toBeUndefined()
+    expect(stripFileScheme('file://localhost/tmp/media_0.png')).toBe('/tmp/media_0.png')
+    expect(stripFileScheme('file:///tmp/media_0.png')).toBe('/tmp/media_0.png')
+
+    const sid = 'sess-malformed-uri'
+    const brainRoot = '/tmp/fake-brain'
+    const mkReq = (pathValue: string) => ({
+      sessionId: sid,
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+      ],
+      toolCall: {
+        toolCallId: 'tc-bad-uri',
+        name: 'read_file',
+        kind: 'read' as const,
+        rawInput: { Path: pathValue },
+      },
+    })
+
+    expect(() => matchOffloadedMediaRead(mkReq('file:///%E0%A4%A'), {
+      sessionId: sid,
+      hasDeliveredImage: true,
+      allowedBrainRoots: [brainRoot],
+    })).not.toThrow()
+    expect(matchOffloadedMediaRead(mkReq('file:///%E0%A4%A'), {
+      sessionId: sid,
+      hasDeliveredImage: true,
+      allowedBrainRoots: [brainRoot],
+    })).toBeUndefined()
+    expect(matchOffloadedMediaRead(
+      mkReq(`file://evil.com/tmp/fake-brain/${sid}/.system_generated/steps/0/media_0.png`),
+      { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+    )).toBeUndefined()
   })
 
   it('parses agy conversations list, validates clean IDs, and runs compact/clean-old', async () => {

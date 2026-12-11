@@ -544,4 +544,44 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('Batch 2 P2 #15: rejects late single-step (generatorIndex=0) OTel span from prior turn before turnStartedAtMs without hijacking executionId', () => {
+    const bound: string[] = []
+    const now = Date.now()
+    const accounting = new TurnUsageAccounting({
+      initialContextTokens: 12_000,
+      turnStartedAtMs: now,
+      onExecutionBound: (id) => bound.push(id),
+    })
+
+    // 前轮单步晚到 span（generatorIndex === 0，startTimeMs 早于本轮启动 5s）必须被拒绝，不能劫持 #executionId
+    expect(accounting.noteOtelUsage({
+      sessionId: 'sid-1',
+      executionId: 'exec-prior-1',
+      generatorIndex: 0,
+      responseId: 'resp-prior',
+      startTimeMs: now - 5_000,
+      inputTokens: 1_000,
+      outputTokens: 50,
+      reasoningTokens: 0,
+      cacheReadTokens: 8_000,
+      cacheWriteTokens: 0,
+    })).toBe(false)
+    expect(bound).toEqual([])
+
+    // 本轮真实 span（exec-curr-2）仍能正常绑定并计入
+    expect(accounting.noteOtelUsage({
+      sessionId: 'sid-1',
+      executionId: 'exec-curr-2',
+      generatorIndex: 0,
+      responseId: 'resp-curr',
+      startTimeMs: now + 100,
+      inputTokens: 200,
+      outputTokens: 80,
+      reasoningTokens: 20,
+      cacheReadTokens: 12_000,
+      cacheWriteTokens: 0,
+    })).toBe(true)
+    expect(bound).toEqual(['exec-curr-2'])
+  })
 })

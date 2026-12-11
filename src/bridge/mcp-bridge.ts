@@ -87,6 +87,7 @@ interface PendingEntry {
 
 interface HttpChannel {
   owner: string
+  generation: number
   server: McpServer
   transport: StreamableHTTPServerTransport
 }
@@ -153,6 +154,8 @@ export class McpToolBridge {
   readonly #instanceId = randomBytes(6).toString('hex')
   readonly #otelToken = randomBytes(32).toString('hex')
   readonly #otelListeners = new Set<(sample: OtelUsageSample) => void>()
+  readonly #deferredCloses = new Map<ReturnType<typeof setImmediate>, HttpChannel[]>()
+  readonly #closingChannels = new Set<Promise<void>>()
   #http: Server | undefined
   #starting: Promise<void> | undefined
   #bound = false
@@ -298,25 +301,44 @@ export class McpToolBridge {
 
   async deliverResults(results: readonly BridgeToolResult[]): Promise<void> {
     if (this.#closed) throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP 桥已关闭，无法回喂工具结果`)
+    // 先同步全量校验再一次性摘除，保证批内原子性，避免半批已投递半批抛错。
+    const seen = new Set<string>()
+    const matched: Array<{ result: BridgeToolResult; scope: BridgeScope; entry: PendingEntry }> = []
     for (const result of results) {
       const owner = this.#callOwners.get(result.callId)
       const scope = owner === undefined ? undefined : this.#scopes.get(owner)
       const entry = scope?.pending.get(result.callId)
-      if (!entry || !scope) {
+      if (!entry || !scope || seen.has(result.callId)) {
         throw new Error(`${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: 未登记的 park 调用 ${result.callId}`)
       }
+      seen.add(result.callId)
+      matched.push({ result, scope, entry })
+    }
+    for (const { result, scope } of matched) {
       scope.pending.delete(result.callId)
       this.#callOwners.delete(result.callId)
+    }
+    for (const { result, scope, entry } of matched) {
       // 真机 1.5.21 实测：`agy` 不维持独立 GET SSE，但在 `tools/call` 响应 SSE 流内推送
       // `notifications/tools/list_changed` 会立刻触发重拉 `tools/list`。
       if (
         entry.sendNotification
+        && !this.#closed
+        && scope.valid
         && scope.lastListedVersion !== undefined
         && scope.toolsVersion > scope.lastListedVersion
-        && scope.lastNotifiedVersion !== scope.toolsVersion
+        && scope.toolsVersion > (scope.lastNotifiedVersion ?? 0)
       ) {
-        scope.lastNotifiedVersion = scope.toolsVersion
-        await entry.sendNotification({ method: 'notifications/tools/list_changed' }).catch(() => undefined)
+        const targetVersion = scope.toolsVersion
+        const targetGeneration = scope.generation
+        try {
+          await entry.sendNotification({ method: 'notifications/tools/list_changed' })
+          if (!this.#closed && scope.valid && scope.generation === targetGeneration && targetVersion > (scope.lastNotifiedVersion ?? 0)) {
+            scope.lastNotifiedVersion = targetVersion
+          }
+        } catch {
+          // 推送失败不推进 lastNotifiedVersion，允许后续调用重试推送。
+        }
       }
       entry.settle({
         content: result.content ?? [{ type: 'text', text: result.text }],
@@ -403,6 +425,11 @@ export class McpToolBridge {
       })
     }
     const channels: HttpChannel[] = []
+    for (const [timer, deferred] of this.#deferredCloses) {
+      clearImmediate(timer)
+      channels.push(...deferred)
+    }
+    this.#deferredCloses.clear()
     for (const scope of this.#scopes.values()) {
       channels.push(...scope.sessions.values())
       scope.sessions.clear()
@@ -411,7 +438,10 @@ export class McpToolBridge {
       scope.tools = []
       scope.exposedPlan = EMPTY_PLAN
     }
-    await Promise.all(channels.map((channel) => this.#closeChannelQuietly(channel)))
+    await Promise.allSettled([
+      ...channels.map((channel) => this.#closeChannelQuietly(channel)),
+      ...this.#closingChannels,
+    ])
     this.#otelListeners.clear()
     this.#otelEndpoint = undefined
     this.#address = undefined
@@ -477,14 +507,25 @@ export class McpToolBridge {
     ]).then(() => undefined)
   }
 
+  #trackChannelClose(channel: HttpChannel): Promise<void> {
+    const task = this.#closeChannelQuietly(channel).finally(() => {
+      this.#closingChannels.delete(task)
+    })
+    this.#closingChannels.add(task)
+    return task
+  }
+
   #closeScopeChannels(scope: BridgeScope): void {
     const channels = [...scope.sessions.values()]
     scope.sessions.clear()
+    if (channels.length === 0) return
     // resetPending() 先 resolve 挂起的 MCP handler；推迟到下一轮再关闭旧传输，
     // 让错误响应有机会写回客户端，同时凭证与 scope 仍在当前轮立即失效。
-    setImmediate(() => {
-      for (const channel of channels) void this.#closeChannelQuietly(channel)
+    const timer = setImmediate(() => {
+      this.#deferredCloses.delete(timer)
+      for (const channel of channels) void this.#trackChannelClose(channel)
     })
+    this.#deferredCloses.set(timer, channels)
   }
 
   #resolveScopeByAuth(header: string | string[] | undefined): BridgeScope | undefined {
@@ -524,6 +565,17 @@ export class McpToolBridge {
       }
     } else {
       channel = await this.#createHttpChannel(scope)
+      if (this.#closed || !scope.valid || channel.generation !== scope.generation) {
+        await this.#closeChannelQuietly(channel)
+        res.statusCode = 401
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          error: { code: -32001, message: this.#closed ? AGY_BRIDGE_ERROR.CLOSED : AGY_BRIDGE_ERROR.UNAUTHORIZED },
+          id: null,
+        }))
+        return
+      }
     }
     try {
       await channel.transport.handleRequest(req, res)
@@ -534,8 +586,15 @@ export class McpToolBridge {
         res.end()
       }
     } finally {
-      if (!channel.transport.sessionId) {
-        await channel.transport.close().catch(() => undefined)
+      const stale = this.#closed || !scope.valid || channel.generation !== scope.generation
+      if (stale) {
+        const activeId = channel.transport.sessionId
+        if (activeId && scope.sessions.get(activeId) === channel) {
+          scope.sessions.delete(activeId)
+        }
+        await this.#closeChannelQuietly(channel)
+      } else if (!channel.transport.sessionId) {
+        await this.#closeChannelQuietly(channel)
       }
     }
   }
@@ -615,15 +674,21 @@ export class McpToolBridge {
   }
 
   async #createHttpChannel(scope: BridgeScope): Promise<HttpChannel> {
-    const server = this.#createServer(scope)
+    const generation = scope.generation
+    const server = this.#createServer(scope, generation)
     let channel: HttpChannel | undefined
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sessionId) => {
-        if (channel) scope.sessions.set(sessionId, channel)
+        if (!channel) return
+        if (this.#closed || !scope.valid || generation !== scope.generation) {
+          void this.#trackChannelClose(channel)
+          return
+        }
+        scope.sessions.set(sessionId, channel)
       },
     })
-    channel = { owner: scope.owner, server, transport }
+    channel = { owner: scope.owner, generation, server, transport }
     transport.onclose = () => {
       const closedId = transport.sessionId
       if (closedId && scope.sessions.get(closedId) === channel) scope.sessions.delete(closedId)
@@ -657,8 +722,7 @@ export class McpToolBridge {
     }
   }
 
-  #createServer(scope: BridgeScope): McpServer {
-    const generation = scope.generation
+  #createServer(scope: BridgeScope, generation: number): McpServer {
     const server = new McpServer({ name: BRIDGE_MCP_SERVER_NAME, version: '1.0.0' }, { capabilities: { tools: { listChanged: true } } })
     server.server.setRequestHandler(ListToolsRequestSchema, () => {
       if (!scope.valid || generation !== scope.generation) return { tools: [] }

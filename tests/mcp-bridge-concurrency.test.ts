@@ -1,7 +1,8 @@
 import { gzipSync } from 'node:zlib'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
@@ -497,5 +498,181 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const client = await connectClient(bridge.url!, bridge.tokenFor('conv-after-bomb'))
     const listed = await client.listTools()
     expect(listed.tools.map((t) => t.name)).toContain('read_note')
+  })
+
+  it('P2 #6: rejects zombie channel re-insertion on generation/validity race and awaits deferred closes in close()', async () => {
+    const bridge = new McpToolBridge()
+    bridges.push(bridge)
+    await bridge.start()
+
+    bridge.beginRound([READ_TOOL], 'conv-zombie')
+    const staleToken = bridge.tokenFor('conv-zombie')
+
+    // 在首条 POST /mcp handleRequest 执行期间轮换 scope 代次，模拟 onsessioninitialized 晚到竞态
+    let rotatedDuringInit = false
+    let closeCount = 0
+    const origHandleRequest = StreamableHTTPServerTransport.prototype.handleRequest
+    const origClose = StreamableHTTPServerTransport.prototype.close
+    const handleSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'handleRequest').mockImplementation(function (this: StreamableHTTPServerTransport, ...args) {
+      if (!rotatedDuringInit) {
+        rotatedDuringInit = true
+        bridge.beginRound([READ_TOOL], 'conv-zombie')
+      }
+      return origHandleRequest.apply(this, args)
+    })
+    const closeSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close').mockImplementation(async function (this: StreamableHTTPServerTransport) {
+      closeCount += 1
+      return origClose.apply(this)
+    })
+
+    try {
+      const initResp = await fetch(bridge.url!, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${staleToken}`,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'zombie-client', version: '1.0.0' },
+          },
+        }),
+      })
+      const zombieSessionId = initResp.headers.get('mcp-session-id')
+      await initResp.text().catch(() => undefined)
+      expect(rotatedDuringInit).toBe(true)
+      expect(closeCount).toBeGreaterThanOrEqual(1)
+
+      // 若 SDK 返回了 sessionId，用最新 token + 该僵尸 sessionId 访问必须返回 404（绝未回插到 scope.sessions）
+      if (zombieSessionId) {
+        const probe = await fetch(bridge.url!, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${bridge.tokenFor('conv-zombie')}`,
+            'mcp-session-id': zombieSessionId,
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+        })
+        expect(probe.status).toBe(404)
+        expect(await probe.text()).toContain(AGY_BRIDGE_ERROR.UNKNOWN_SESSION)
+      }
+    } finally {
+      handleSpy.mockRestore()
+      closeSpy.mockRestore()
+    }
+
+    // 场景 2：#closeScopeChannels 通过 setImmediate 排队的延迟关闭必须在 bridge.close() 中被取消并 await 完成
+    const bridge2 = new McpToolBridge()
+    bridges.push(bridge2)
+    await bridge2.start()
+    bridge2.beginRound([READ_TOOL], 'conv-defer')
+    await connectClient(bridge2.url!, bridge2.tokenFor('conv-defer'))
+
+    let deferredCloseCompleted = false
+    const slowCloseSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close').mockImplementation(async function (this: StreamableHTTPServerTransport) {
+      await new Promise((r) => setTimeout(r, 35))
+      const res = await origClose.apply(this)
+      deferredCloseCompleted = true
+      return res
+    })
+    try {
+      // beginRound 触发 #closeScopeChannels（经 setImmediate 排队），同一 tick 内立刻 close()
+      bridge2.beginRound([READ_TOOL], 'conv-defer')
+      expect(deferredCloseCompleted).toBe(false)
+      await bridge2.close()
+      expect(deferredCloseCompleted).toBe(true)
+    } finally {
+      slowCloseSpy.mockRestore()
+    }
+  })
+
+  it('P2 #7: keeps deliverResults atomic across batch errors and retries tools/list_changed notification after failure', async () => {
+    const bridge = new McpToolBridge()
+    bridges.push(bridge)
+    await bridge.start()
+
+    const SECOND_TOOL: ToolSchema = {
+      name: 'write_note',
+      description: 'Write a note',
+      parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+    }
+
+    bridge.beginRound([READ_TOOL], 'conv-atomic')
+    const parked: BridgeParkedCall[] = []
+    bridge.onParked('conv-atomic', (call) => parked.push(call))
+
+    const client = await connectClient(bridge.url!, bridge.tokenFor('conv-atomic'))
+    let listChangedCount = 0
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      listChangedCount += 1
+    })
+    await client.listTools()
+
+    // 1. 批内原子性：存在无效 callId 或重复 callId 时整批抛错且不摘除/不 settle 任何合法调用
+    const p1 = client.callTool({ name: 'read_note', arguments: { file_path: '1.txt' } })
+    const p2 = client.callTool({ name: 'read_note', arguments: { file_path: '2.txt' } })
+    await vi.waitFor(() => expect(parked).toHaveLength(2))
+    const [call1, call2] = parked as [BridgeParkedCall, BridgeParkedCall]
+
+    await expect(bridge.deliverResults([
+      { callId: call1.callId, text: 'ok1', isError: false },
+      { callId: 'dsh-tools-missing-999', text: 'bad', isError: false },
+    ])).rejects.toThrow(AGY_BRIDGE_ERROR.UNKNOWN_TOOL)
+    expect(bridge.hasPending(call1.callId)).toBe(true)
+    expect(bridge.hasPending(call2.callId)).toBe(true)
+
+    await expect(bridge.deliverResults([
+      { callId: call1.callId, text: 'ok1', isError: false },
+      { callId: call1.callId, text: 'dup', isError: false },
+    ])).rejects.toThrow(AGY_BRIDGE_ERROR.UNKNOWN_TOOL)
+    expect(bridge.hasPending(call1.callId)).toBe(true)
+
+    // 2. 通知版本推进：首次 sendNotification 失败时不推进 lastNotifiedVersion，下次调用重试成功后再推进
+    bridge.publishTools([READ_TOOL, SECOND_TOOL], 'conv-atomic')
+
+    let notifyAttempts = 0
+    const origSend = StreamableHTTPServerTransport.prototype.send
+    const sendSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'send').mockImplementation(async function (this: StreamableHTTPServerTransport, message, options) {
+      if ('method' in message && message.method === 'notifications/tools/list_changed') {
+        notifyAttempts += 1
+        if (notifyAttempts === 1) {
+          throw new Error('transient sse notification failure')
+        }
+      }
+      return origSend.call(this, message, options)
+    })
+
+    try {
+      // 交付 call1：第 1 次通知失败，但 call1 仍正常完成，且 lastNotifiedVersion 未推进
+      await bridge.deliverResults([{ callId: call1.callId, text: 'ok1', isError: false }])
+      const r1 = await p1
+      expect(JSON.stringify(r1.content)).toContain('ok1')
+      expect(notifyAttempts).toBe(1)
+      expect(listChangedCount).toBe(0)
+
+      // 交付 call2：自动重试第 2 次通知并成功，推进 lastNotifiedVersion
+      await bridge.deliverResults([{ callId: call2.callId, text: 'ok2', isError: false }])
+      const r2 = await p2
+      expect(JSON.stringify(r2.content)).toContain('ok2')
+      await vi.waitFor(() => expect(listChangedCount).toBe(1))
+      expect(notifyAttempts).toBe(2)
+
+      // 第 3 次调用同一版本不再重复推送通知
+      const p3 = client.callTool({ name: 'read_note', arguments: { file_path: '3.txt' } })
+      await vi.waitFor(() => expect(parked).toHaveLength(3))
+      await bridge.deliverResults([{ callId: parked[2]!.callId, text: 'ok3', isError: false }])
+      await p3
+      expect(notifyAttempts).toBe(2)
+    } finally {
+      sendSpy.mockRestore()
+    }
   })
 })

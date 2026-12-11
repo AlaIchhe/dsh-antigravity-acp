@@ -215,7 +215,7 @@ export async function fetchAgyModels(run: CliRun, cliPath: string, homeDir?: str
     if (refusal) {
       throw new AgyCliError('cli-failed', refusal.message)
     }
-    throw new AgyCliError('cli-failed', `agy models 退出码 ${result.exitCode}：${result.stderr.slice(-300)}`)
+    throw new AgyCliError('cli-failed', `agy models 退出码 ${result.exitCode}：${redactSensitiveText(result.stderr).slice(-300)}`)
   }
   const models = parseAgyModels(result.stdout)
   if (models.length === 0) {
@@ -335,7 +335,7 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: stri
     }
     if (result.exitCode !== 0) {
       const rawDetail = jsonErrorText || result.stderr.trim() || result.stdout.trim()
-      const detail = redactSensitiveText(rawDetail.slice(-500))
+      const detail = redactSensitiveText(rawDetail).slice(-500)
       const unauth = CLI_USAGE_UNAUTH_RE.test(detail)
       return {
         status: 'error',
@@ -427,7 +427,7 @@ export async function fetchAgyConversationsSummary(
     ...(homeDir ? { homeDir } : {}),
   })
   if (result.exitCode !== 0) {
-    const detail = redactSensitiveText((result.stderr.trim() || result.stdout.trim()).slice(-300))
+    const detail = redactSensitiveText(result.stderr.trim() || result.stdout.trim()).slice(-300)
     throw new AgyCliError('cli-failed', `agy conversations list 失败（退出码 ${result.exitCode}）${detail ? `：${detail}` : ''}`)
   }
   return parseAgyConversationsList(result.stdout)
@@ -554,7 +554,7 @@ export async function maintainAgyConversations(
       ...(homeDir ? { homeDir } : {}),
     })
     if (compacted.exitCode !== 0) {
-      const detail = redactSensitiveText((compacted.stderr.trim() || compacted.stdout.trim()).slice(-300))
+      const detail = redactSensitiveText(compacted.stderr.trim() || compacted.stdout.trim()).slice(-300)
       throw new AgyCliError('cli-failed', `压缩会话失败（退出码 ${compacted.exitCode}）${detail ? `：${detail}` : ''}`)
     }
     // 压缩完成后顺手清理预压缩备份以实际释放磁盘空间（若无备份也会安全退出 0）。
@@ -565,7 +565,7 @@ export async function maintainAgyConversations(
     }).catch(() => undefined)
     const summary = await fetchAgyConversationsSummary(run, cliPath, homeDir)
     const firstLine = compacted.stdout.trim().split('\n')[0]?.trim() || '已完成闲置会话压缩'
-    return { summary, detail: redactSensitiveText(firstLine.slice(0, 200)) }
+    return { summary, detail: redactSensitiveText(firstLine).slice(0, 200) }
   }
 
   const cleaned = await run({
@@ -574,12 +574,12 @@ export async function maintainAgyConversations(
     ...(homeDir ? { homeDir } : {}),
   })
   if (cleaned.exitCode !== 0) {
-    const detail = redactSensitiveText((cleaned.stderr.trim() || cleaned.stdout.trim()).slice(-300))
+    const detail = redactSensitiveText(cleaned.stderr.trim() || cleaned.stdout.trim()).slice(-300)
     throw new AgyCliError('cli-failed', `清理旧会话失败（退出码 ${cleaned.exitCode}）${detail ? `：${detail}` : ''}`)
   }
   const summary = await fetchAgyConversationsSummary(run, cliPath, homeDir)
   const firstLine = cleaned.stdout.trim().split('\n')[0]?.trim() || '已完成旧会话清理'
-  return { summary, detail: redactSensitiveText(firstLine.slice(0, 200)) }
+  return { summary, detail: redactSensitiveText(firstLine).slice(0, 200) }
 }
 
 /* ── Subprocess 实现 ───────────────────────────────────────────────── */

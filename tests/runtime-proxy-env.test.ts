@@ -32,7 +32,9 @@ import {
 import {
   MANAGED_CUSTOM_AGENT_MARKDOWN,
   MANAGED_CUSTOM_AGENT_NAME,
+  buildManagedHooksJson,
   ensureManagedCustomAgent,
+  quoteShellExecutable,
 } from '../src/runtime/custom-agent.js'
 import {
   agyCliCandidates,
@@ -134,6 +136,68 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(env.TMPDIR).toBe('/tmp/run1')
     expect(env.PATH?.startsWith('/opt/agy:')).toBe(true)
     expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
+
+    // P2 #12: Windows 下对 parent 做大小写无关查找（含 Path），规范到标准键名且不出现重复大小写键
+    const winEnv = buildSubprocessEnv({
+      binaryDir: 'C:\\agy\\bin',
+      parent: {
+        Path: 'C:\\Windows\\System32;C:\\Windows',
+        SYSTEMROOT: 'D:\\Windows',
+        COMSPEC: 'D:\\Windows\\System32\\cmd.exe',
+        WINDIR: 'D:\\Windows',
+        DSH_INTERNAL: 'drop-me',
+      },
+      platform: 'win32',
+    })
+    expect(winEnv.PATH).toBe('C:\\agy\\bin;C:\\Windows\\System32;C:\\Windows')
+    expect(winEnv.Path).toBeUndefined()
+    expect(winEnv.SystemRoot).toBe('D:\\Windows')
+    expect(winEnv.SYSTEMROOT).toBeUndefined()
+    expect(winEnv.ComSpec).toBe('D:\\Windows\\System32\\cmd.exe')
+    expect(winEnv.COMSPEC).toBeUndefined()
+    expect(winEnv.windir).toBe('D:\\Windows')
+    expect(winEnv.WINDIR).toBeUndefined()
+    expect(winEnv.DSH_INTERNAL).toBeUndefined()
+    const lowerKeys = Object.keys(winEnv).map((k) => k.toLowerCase())
+    expect(new Set(lowerKeys).size).toBe(lowerKeys.length)
+
+    // P2 #12: 显式传入空白 proxy.url 时正确回退宿主环境代理
+    const blankProxyFallback = buildSubprocessEnv({
+      proxy: { url: '   ' },
+      parent: { HTTPS_PROXY: 'http://host-proxy.local:8080' },
+      platform: 'linux',
+    })
+    expect(blankProxyFallback.HTTPS_PROXY).toBe('http://host-proxy.local:8080')
+    expect(blankProxyFallback.https_proxy).toBe('http://host-proxy.local:8080')
+  })
+
+  it('P2 #8: quoteShellExecutable and buildManagedHooksJson quote POSIX special chars and Windows UNC paths safely', () => {
+    // POSIX：单引号包裹并转义内部单引号，彻底阻断 $ / 反引号 / 反斜杠 / 空格展开
+    const posixExec = "/opt/my $HOME/a'b `id`\\c/node"
+    expect(quoteShellExecutable(posixExec, 'linux')).toBe("'/opt/my $HOME/a'\\''b `id`\\c/node'")
+    expect(quoteShellExecutable(posixExec, 'darwin')).toBe("'/opt/my $HOME/a'\\''b `id`\\c/node'")
+    const posixHooks = JSON.parse(buildManagedHooksJson(posixExec, 'linux')) as {
+      'dsh-read-gate': { PreToolUse: Array<{ hooks: Array<{ command: string }> }> }
+    }
+    expect(posixHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.command)
+      .toBe("'/opt/my $HOME/a'\\''b `id`\\c/node' ./hooks/force-ask.mjs")
+    expect(posixHooks['dsh-read-gate'].PreToolUse[1]!.hooks[0]!.command)
+      .toBe("'/opt/my $HOME/a'\\''b `id`\\c/node' ./hooks/deny-native.mjs")
+
+    // Windows：双引号包裹，不把普通 \ 或 UNC \\server\share\node.exe 翻倍，仅转义引号前/尾部反斜杠并去除控制字符
+    expect(quoteShellExecutable('C:\\Program Files\\nodejs\\node.exe', 'win32'))
+      .toBe('"C:\\Program Files\\nodejs\\node.exe"')
+    expect(quoteShellExecutable('\\\\server\\share\\nodejs\\node.exe', 'win32'))
+      .toBe('"\\\\server\\share\\nodejs\\node.exe"')
+    expect(quoteShellExecutable('C:\\dir\\a"b\\node.exe\r\n', 'win32'))
+      .toBe('"C:\\dir\\a\\"b\\node.exe"')
+    expect(quoteShellExecutable('C:\\dir\\trailing\\', 'win32'))
+      .toBe('"C:\\dir\\trailing\\\\"')
+    const winHooks = JSON.parse(buildManagedHooksJson('\\\\server\\share\\node.exe', 'win32')) as {
+      'dsh-read-gate': { PreToolUse: Array<{ hooks: Array<{ command: string }> }> }
+    }
+    expect(winHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.command)
+      .toBe('"\\\\server\\share\\node.exe" ./hooks/force-ask.mjs')
   })
 
   it('locates official agy CLI from config.agyCliPath, AGY_CLI_BIN, PATH, and default install dirs without downloading', async () => {

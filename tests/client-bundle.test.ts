@@ -89,6 +89,12 @@ function loadClientBundleWithService(
   overrides?: {
     face?: Record<string, (...args: unknown[]) => Promise<unknown>>
     settings?: NonNullable<ClientContextLike['remote']>['settings']
+    store?: {
+      subscribe(listener: () => void): () => void
+      getSnapshot(): { current?: { provider?: string; model?: string } }
+    }
+    setInterval?: typeof setInterval
+    clearInterval?: typeof clearInterval
   },
 ) {
   let loaded: { id: string; factory: (req: (id: string) => unknown) => { name: string; inject: string[]; apply: (ctx: unknown) => void } } | undefined
@@ -97,8 +103,8 @@ function loadClientBundleWithService(
     console,
     setTimeout,
     clearTimeout,
-    setInterval,
-    clearInterval,
+    setInterval: overrides?.setInterval ?? setInterval,
+    clearInterval: overrides?.clearInterval ?? clearInterval,
   })
   if (!loaded) throw new Error('dist/client.js 未调用 window.__ModuleLoader__.load')
 
@@ -145,7 +151,7 @@ function loadClientBundleWithService(
       directoryFor: () => {
         const snap = { current: { provider: 'antigravity-acp', model: 'gemini-4-neon' } }
         return {
-          store: {
+          store: overrides?.store ?? {
             subscribe: () => () => {},
             getSnapshot: () => snap,
           },
@@ -801,5 +807,335 @@ describe('dist/client.js bundled TSX client', () => {
     await inflightBeforeRemove
     expect(api3.getCachedCurrentQuota()).toBeNull()
     expect(pillPlans3).toHaveLength(0)
+  })
+
+  it('clears stale pill quota across provider switch, prevents refreshing lockup, refreshes AccountQuotaBlock on relogin, updates AdvancedTab after background switch, and preserves models on error', async () => {
+    const textOf = (node: TestRenderer.ReactTestInstance | string): string =>
+      typeof node === 'string' ? node : node.children.map(textOf).join('')
+
+    // 1. 药丸切走 Provider → 切到未登录账号 → 切回 Provider 时必须清零旧账号额度，绝不串显
+    let providerSnap = { current: { provider: 'antigravity-acp', model: 'gemini-4-neon' } }
+    const storeListeners = new Set<() => void>()
+    const dynamicStore = {
+      subscribe(fn: () => void) {
+        storeListeners.add(fn)
+        return () => { storeListeners.delete(fn) }
+      },
+      getSnapshot: () => providerSnap,
+    }
+    const setProvider = (provider: string) => {
+      providerSnap = { current: { provider, model: 'gemini-4-neon' } }
+      for (const fn of storeListeners) fn()
+    }
+
+    let pillActiveAcc = 'acc_a'
+    const pollCallbacks: Array<() => void> = []
+    let holdManualRefresh = false
+    let manualResolve!: (val: unknown) => void
+    let silentResolve!: (val: unknown) => void
+    let holdPhase = 0
+
+    const pillFace = {
+      listAccounts: async () => ({
+        ok: true,
+        value: {
+          accounts: [
+            { id: 'acc_a', alias: 'A', system: false, active: pillActiveAcc === 'acc_a', ready: true, createdAt: 1 },
+            { id: 'acc_b', alias: 'B', system: false, active: pillActiveAcc === 'acc_b', ready: false, createdAt: 2 },
+          ],
+          activeAccountId: pillActiveAcc,
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        },
+      }),
+      activateAccount: async (req: unknown) => {
+        pillActiveAcc = (req as { id: string }).id
+        return pillFace.listAccounts()
+      },
+      readQuota: (req?: unknown) => {
+        const parsed = req as { force?: boolean } | undefined
+        if (holdManualRefresh) {
+          holdPhase += 1
+          if (holdPhase === 1 && parsed?.force) {
+            return new Promise((resolve) => { manualResolve = resolve })
+          }
+          if (holdPhase === 2) {
+            return new Promise((resolve) => { silentResolve = resolve })
+          }
+        }
+        if (pillActiveAcc === 'acc_a') {
+          return Promise.resolve({
+            ok: true,
+            value: {
+              status: 'ok',
+              updatedAt: 'now',
+              plan: 'Plan A',
+              groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 88, disabled: false }] }],
+            },
+          })
+        }
+        return Promise.resolve({
+          ok: true,
+          value: {
+            status: 'error',
+            updatedAt: 'now',
+            groups: [],
+            error: { code: 'token-missing', message: '未登录' },
+          },
+        })
+      },
+    }
+
+    const { slots: pillSlots } = loadClientBundleWithService(undefined, {
+      face: pillFace,
+      store: dynamicStore,
+      setInterval: ((fn: () => void) => {
+        pollCallbacks.push(fn)
+        return pollCallbacks.length as unknown as ReturnType<typeof setInterval>
+      }) as typeof setInterval,
+      clearInterval: (() => {}) as typeof clearInterval,
+    })
+    const pillSlot = pillSlots.get('antigravity-quota')!
+    const pillInjected = pillSlot.row.inject!('sess-prov-switch') as { api: ReturnType<typeof createAntigravityClientApi> }
+    let pillTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      await pillInjected.api.listAccounts()
+      pillTree = TestRenderer.create(React.createElement(pillSlot.component, pillInjected))
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    expect(JSON.stringify(pillTree.toJSON())).toContain('88%')
+
+    // 2. 药丸手动刷新（force=true）在途时并发触发静默轮询刷新（force=false）：完成后 refreshing 必须复位，不永久卡死
+    holdManualRefresh = true
+    holdPhase = 0
+    const pillComp = pillTree.root.find((node) => typeof node.props?.onRefresh === 'function')
+    await act(async () => {
+      pillComp.props.onRefresh()
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(pillComp.props.refreshing).toBe(true)
+    await act(async () => {
+      pollCallbacks.at(-1)?.()
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    await act(async () => {
+      manualResolve({
+        ok: true,
+        value: {
+          status: 'ok',
+          updatedAt: 't1',
+          plan: 'Plan A',
+          groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 86, disabled: false }] }],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    await act(async () => {
+      silentResolve({
+        ok: true,
+        value: {
+          status: 'ok',
+          updatedAt: 't2',
+          plan: 'Plan A',
+          groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 85, disabled: false }] }],
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(pillComp.props.refreshing).toBe(false)
+    holdManualRefresh = false
+
+    // 切走 Provider → 切到未登录账号 B → 切回 Provider
+    await act(async () => {
+      setProvider('openai')
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(pillTree.toJSON()).toBeNull()
+    await act(async () => {
+      await pillInjected.api.activateAccount('acc_b')
+      pillInjected.api.notifyAccountChanged()
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    await act(async () => {
+      setProvider('antigravity-acp')
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    const pillAfterReturn = JSON.stringify(pillTree.toJSON())
+    expect(pillAfterReturn).not.toContain('88%')
+    expect(pillAfterReturn).not.toContain('85%')
+    expect(pillAfterReturn).toContain('读取失败')
+    pillTree.unmount()
+
+    // 3 + 4 + 5. 设置页回归：AccountQuotaBlock 原地重登刷新 + refreshing 复位、AdvancedTab 后台切号刷新、SettingsCard models error 保留原列表
+    let activeAcc = 'acc_a'
+    let accAQuotaPct = 75
+    let accAPlan = 'Plan Before Relogin'
+    let storageCalls = 0
+    let failModels = false
+    let pauseAccountRefresh = false
+    let releaseAccRefresh!: (val: unknown) => void
+
+    const settingsFace = {
+      listAccounts: async () => ({
+        ok: true,
+        value: {
+          accounts: [
+            { id: 'acc_a', alias: 'Account A', system: false, active: activeAcc === 'acc_a', ready: true, createdAt: 1 },
+            { id: 'acc_b', alias: 'Account B', system: false, active: activeAcc === 'acc_b', ready: true, createdAt: 2 },
+          ],
+          activeAccountId: activeAcc,
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        },
+      }),
+      activateAccount: async (req: unknown) => {
+        activeAcc = (req as { id: string }).id
+        return settingsFace.listAccounts()
+      },
+      readQuota: (req?: unknown) => {
+        const parsed = req as { accountId?: string; force?: boolean } | undefined
+        if (pauseAccountRefresh && parsed?.accountId === 'acc_a' && parsed?.force) {
+          pauseAccountRefresh = false
+          return new Promise((resolve) => { releaseAccRefresh = resolve })
+        }
+        const id = parsed?.accountId ?? activeAcc
+        if (id === 'acc_a') {
+          return Promise.resolve({
+            ok: true,
+            value: {
+              status: 'ok',
+              updatedAt: `a-${accAQuotaPct}`,
+              plan: accAPlan,
+              groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: accAQuotaPct, disabled: false }] }],
+            },
+          })
+        }
+        return Promise.resolve({
+          ok: true,
+          value: {
+            status: 'ok',
+            updatedAt: 'b-50',
+            plan: 'Plan B',
+            groups: [{ name: 'Gemini', models: ['gemini-4-neon'], buckets: [{ name: '5h', remainingPct: 50, disabled: false }] }],
+          },
+        })
+      },
+      getStorageStats: async () => {
+        storageCalls += 1
+        return {
+          ok: true,
+          value: activeAcc === 'acc_a'
+            ? { status: 'ok', count: 3, totalSize: '1.5 MB' }
+            : { status: 'ok', count: 9, totalSize: '8.2 MB' },
+        }
+      },
+      listModels: async () => {
+        if (failModels) {
+          return { ok: true, value: { status: 'error', models: [], message: 'CLI 临时超时' } }
+        }
+        return {
+          ok: true,
+          value: {
+            status: 'ok',
+            models: [
+              { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+            ],
+          },
+        }
+      },
+    }
+
+    const { slots: settingsSlots } = loadClientBundleWithService(undefined, { face: settingsFace })
+    const settingsSlot = settingsSlots.get('antigravity-acp')!
+    const settingsInjected = settingsSlot.row.inject!() as { api: ReturnType<typeof createAntigravityClientApi> }
+    let settingsTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      settingsTree = TestRenderer.create(React.createElement(settingsSlot.component, settingsInjected))
+      await new Promise((r) => setTimeout(r, 60))
+    })
+    expect(JSON.stringify(settingsTree.toJSON())).toContain('Plan Before Relogin')
+    expect(JSON.stringify(settingsTree.toJSON())).toContain('75%')
+
+    // 3a. AccountQuotaBlock 手动刷新在途切页（触发 cleanup）再切回，刷新按钮绝不卡死在「刷新中…」
+    pauseAccountRefresh = true
+    const refreshQuotaBtns = settingsTree.root.findAllByType('button').filter((b) => textOf(b).includes('刷新额度'))
+    expect(refreshQuotaBtns.length).toBeGreaterThanOrEqual(1)
+    await act(async () => {
+      refreshQuotaBtns[0]!.props.onClick()
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(JSON.stringify(settingsTree.toJSON())).toContain('刷新中…')
+    const advancedTabBtn = settingsTree.root.findAllByType('button').find((b) => textOf(b).includes('连接与高级'))!
+    const accountTabBtn = settingsTree.root.findAllByType('button').find((b) => textOf(b) === '账号')!
+    await act(async () => {
+      advancedTabBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    // 此时 AdvancedTab 首次激活，拉取 Account A 存储统计（3 / 1.5 MB）
+    expect(storageCalls).toBe(1)
+    expect(JSON.stringify(settingsTree.toJSON())).toContain('1.5 MB')
+
+    // 放行迟到的手动刷新响应后切回账号页：刷新按钮必须已恢复可点击，不卡死
+    await act(async () => {
+      releaseAccRefresh({
+        ok: true,
+        value: { status: 'ok', updatedAt: 'late', plan: 'Stale', groups: [] },
+      })
+      accountTabBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    expect(JSON.stringify(settingsTree.toJSON())).not.toContain('刷新中…')
+
+    // 3b. AccountQuotaBlock 原地重登换 Google 账号（id/ready 不变，notifyAccountChanged({ invalidate: true })）自动刷新额度
+    accAQuotaPct = 33
+    accAPlan = 'Plan After Relogin'
+    await act(async () => {
+      settingsInjected.api.notifyAccountChanged({ invalidate: true })
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    const afterReloginJson = JSON.stringify(settingsTree.toJSON())
+    expect(afterReloginJson).toContain('Plan After Relogin')
+    expect(afterReloginJson).toContain('33%')
+    expect(afterReloginJson).not.toContain('Plan Before Relogin')
+
+    // 4. AdvancedTab 在 keepMounted 隐藏期间感知切账号，切回「连接与高级」时立即重拉新账号存储统计
+    const storageCallsBeforeSwitch = storageCalls
+    await act(async () => {
+      await settingsInjected.api.activateAccount('acc_b')
+      settingsInjected.api.notifyAccountChanged()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    // 隐藏期间不抢发存储统计请求
+    expect(storageCalls).toBe(storageCallsBeforeSwitch)
+    await act(async () => {
+      advancedTabBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    expect(storageCalls).toBe(storageCallsBeforeSwitch + 1)
+    const advAfterSwitchJson = JSON.stringify(settingsTree.toJSON())
+    expect(advAfterSwitchJson).toContain('8.2 MB')
+    expect(advAfterSwitchJson).not.toContain('1.5 MB')
+
+    // 5. SettingsCard loadModels 遇到 status='error' 时保留已有模型列表并正常显示错误提示
+    const modelsTabBtn = settingsTree.root.findAllByType('button').find((b) => textOf(b).includes('模型'))!
+    await act(async () => {
+      modelsTabBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(JSON.stringify(settingsTree.toJSON())).toContain('Gemini 4 Neon')
+    failModels = true
+    const refreshModelsBtn = settingsTree.root.findAllByType('button').find((b) => textOf(b).includes('刷新模型目录'))!
+    expect(refreshModelsBtn).toBeDefined()
+    await act(async () => {
+      refreshModelsBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    const modelsAfterErr = JSON.stringify(settingsTree.toJSON())
+    expect(modelsAfterErr).toContain('Gemini 4 Neon')
+    expect(modelsAfterErr).toContain('Claude Opus 5.5')
+    expect(modelsAfterErr).toContain('CLI 临时超时')
+
+    settingsTree.unmount()
   })
 })

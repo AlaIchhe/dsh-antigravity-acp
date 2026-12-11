@@ -809,4 +809,43 @@ describe('AgentLink 活跃续期超时（onTimerControl）', () => {
       await responder
     }
   })
+
+  it('P2 #11: 共享链路极早单方 abort 不误关整条 AgentLink，且仍发送 $/cancel_request 并保留其他并发会话可用', async () => {
+    const pair = fakePair()
+    const cancels: unknown[] = []
+    pumpAgent(pair, async (message, reply) => {
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
+      } else if (message.method === '$/cancel_request') {
+        cancels.push(message.params)
+      } else if (message.method === 'session/list') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { sessions: ['alive'] } })
+      } else if (message.method === 'session/prompt') {
+        // 保持静默，由调用方 abort 取消
+      }
+    })
+
+    const link = new AgentLink({ stream: pair.stream })
+    link.start()
+    try {
+      await link.initialize()
+
+      // 同步立刻 abort（在 this.#write microtask 完成之前），模拟共享链路上单方极早取消
+      const ac = new AbortController()
+      const abortedReq = link.request('session/prompt', { sessionId: 's-cancel', prompt: [] }, { signal: ac.signal })
+      const peerReq = link.request<{ sessions: string[] }>('session/list', {})
+      ac.abort(new Error('user cancelled immediately'))
+
+      await expect(abortedReq).rejects.toMatchObject({ code: AGY_LINK_ERROR.REQUEST_TIMEOUT })
+      expect(link.closed).toBe(false)
+      await expect(peerReq).resolves.toEqual({ sessions: ['alive'] })
+      await vi.waitFor(() => expect(cancels).toHaveLength(1))
+
+      // 后续请求仍可在同一共享链路上正常往返
+      await expect(link.request('session/list', {})).resolves.toEqual({ sessions: ['alive'] })
+      expect(link.closed).toBe(false)
+    } finally {
+      await link.close()
+    }
+  })
 })

@@ -18,12 +18,13 @@ import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
-import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js'
+import { AntigravityRemoteService, registerAntigravityRemote, withStorageDirLock } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
 import { installAgyCli } from './runtime/agy-cli-install.js'
 import { agyCliCandidates, createEphemeralConversationCleaner, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
 import { resolveCacheDir } from './runtime/binary.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
+import type { ProxySettings } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
 import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
@@ -56,8 +57,13 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     },
   }
 
+  const readProxySettings = (): ProxySettings | undefined => {
+    const url = config.proxyUrl?.trim()
+    return url ? { url } : undefined
+  }
+
   const pluginFetch = createLiveProxiedFetch(() =>
-    resolveHttpsProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined),
+    resolveHttpsProxy(readProxySettings()),
   )
 
   const findCli = (): string | undefined =>
@@ -65,10 +71,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const cliRun = createSubprocessCliRun(
     ctx.subprocess,
-    () => (config.proxyUrl ? { url: config.proxyUrl } : undefined),
+    readProxySettings,
   )
   const ephemeralCleaner = createEphemeralConversationCleaner({
-    run: cliRun,
+    run: (req) => withStorageDirLock(req.homeDir, () => cliRun(req)),
     resolveCliPath: findCli,
   })
 
@@ -83,7 +89,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const authDriver = createAgyAuthDriver({
     subprocess: ctx.subprocess,
     resolveCliPath: findCli,
-    readProxy: () => (config.proxyUrl ? { url: config.proxyUrl } : undefined),
+    readProxy: readProxySettings,
     log,
   })
 
@@ -260,6 +266,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         targetDir: join(homedir(), '.local', 'bin'),
         fetchImpl: pluginFetch as unknown as typeof fetch,
       })
+      catalogRef?.clearCliModels()
+      notifyCatalogChanged()
       log.info(`antigravity-acp: 已安装官方 CLI ${outcome.version} → ${outcome.path}`)
       return { installed: true, message: `已安装官方 CLI ${outcome.version}（${outcome.path}）` }
     },

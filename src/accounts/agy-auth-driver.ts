@@ -41,7 +41,7 @@ export interface AgyAccountStatusProbe {
 }
 
 export interface AgyAuthDriver {
-  startInteractiveLogin(options: { accountDir: string; timeoutMs: number }): Promise<AgyInteractiveLoginSession>
+  startInteractiveLogin(options: { accountDir: string; timeoutMs: number; signal?: AbortSignal }): Promise<AgyInteractiveLoginSession>
   probeAccountStatus(options: { accountDir?: string; timeoutMs?: number }): Promise<AgyAccountStatusProbe>
 }
 
@@ -185,7 +185,10 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
     }
   }
 
-  const startInteractiveLogin: AgyAuthDriver['startInteractiveLogin'] = async ({ accountDir, timeoutMs }) => {
+  const startInteractiveLogin: AgyAuthDriver['startInteractiveLogin'] = async ({ accountDir, timeoutMs, signal }) => {
+    if (signal?.aborted) {
+      throw new Error('登录已取消')
+    }
     const cliPath = requireCli()
     ensureAccountSubdirs(accountDir)
     const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-agy-login-'))
@@ -252,8 +255,23 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
     handle.stdout?.on('data', onChunk)
     handle.stderr?.on('data', onChunk)
 
+    const onExternalAbort = () => {
+      cancelled = true
+      if (!urlResolved) {
+        urlResolved = true
+        rejectUrl(new Error('登录已取消'))
+      }
+      controller.abort()
+      handle.terminate()
+    }
+    if (signal) {
+      if (signal.aborted) onExternalAbort()
+      else signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+
     const cleanup = () => {
       clearTimeout(totalTimer)
+      signal?.removeEventListener('abort', onExternalAbort)
       rmSync(tmpDir, { recursive: true, force: true })
     }
 
@@ -261,7 +279,7 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
       (outcome) => {
         if (!urlResolved) {
           urlResolved = true
-          const tail = redactSensitiveText(combined.trim().slice(-300))
+          const tail = redactSensitiveText(combined.trim()).slice(-300)
           rejectUrl(new Error(tail ? `官方 agy 登录进程提前退出（${outcome.exitCode}）：${tail}` : `官方 agy 登录进程提前退出（${outcome.exitCode}）`))
         }
         return outcome
@@ -300,7 +318,7 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
         const outcome = await donePromise
         if (cancelled) throw new Error('登录已取消')
         if (outcome.exitCode !== 0) {
-          const tail = redactSensitiveText(combined.trim().slice(-300))
+          const tail = redactSensitiveText(combined.trim()).slice(-300)
           throw new Error(tail ? `官方 agy 登录失败（退出码 ${outcome.exitCode}）：${tail}` : `官方 agy 登录失败（退出码 ${outcome.exitCode}）`)
         }
         const email = readLogEmail(logFile)

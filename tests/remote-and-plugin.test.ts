@@ -8,8 +8,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AccountsManager } from '../src/accounts/manager.js'
-import { AntigravityRemoteService, registerAntigravityRemote } from '../src/remote/service.js'
-import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'
+import { AntigravityRemoteService, registerAntigravityRemote, withStorageDirLock } from '../src/remote/service.js'
+import { createEphemeralConversationCleaner, createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'
 import { resolveHttpsProxy } from '../src/runtime/proxy.js'
 import { CatalogStore } from '../src/session/catalog-store.js'
 import { ROUTE_FINGERPRINT_VERSION, outputHash, prefixHash, routeBaseFingerprint, routeFingerprint } from '../src/session/session-reuse.js'
@@ -382,6 +382,231 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       cliEvents.indexOf('start:conversations clean --older-than 30d --keep-recent 50 --yes'),
     )
 
+    await accounts.dispose()
+  })
+
+  it('readQuota detects account revision changes (relogin) and deletion in finalizeQuota with bounded retry', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-rev-'))
+    dirs.push(baseDir)
+
+    const driver = {
+      async startInteractiveLogin() {
+        throw new Error('not used')
+      },
+      async probeAccountStatus() {
+        return { signedIn: true, email: 'user@example.com' }
+      },
+    }
+    let seqId = 0
+    const accounts = new AccountsManager({
+      baseDir,
+      homeDir: baseDir,
+      authDriver: driver,
+      randomId: () => `acc_rev_${++seqId}`,
+    })
+    await accounts.importRefreshToken({ mode: 'add', alias: 'RevA', refreshToken: '1//0g-rev-init-12345' })
+    accounts.activate('acc_rev_1')
+    const accId = accounts.active().id
+    expect(accId).toBe('acc_rev_1')
+
+    const usageJson = (plan: string, pct: number) => JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          plan_name: plan,
+          groups: [
+            {
+              display_name: 'Gemini',
+              models: ['gemini-4-neon'],
+              buckets: [{ display_name: '5h', window: '5h', remaining_fraction: pct / 100 }],
+            },
+          ],
+        },
+      },
+    })
+
+    let usageCalls = 0
+    let releaseFirst!: () => void
+    let firstEntered!: () => void
+    let pauseOnCall = 1
+    let currentPlan = 'Plan Old'
+    let currentPct = 80
+
+    const svc = new AntigravityRemoteService(new Context(), {
+      accounts,
+      resolveCli: () => ({
+        cliPath: '/usr/local/bin/agy',
+        run: async () => {
+          usageCalls += 1
+          const snapshotPlan = currentPlan
+          const snapshotPct = currentPct
+          if (usageCalls === pauseOnCall) {
+            firstEntered()
+            await new Promise<void>((r) => { releaseFirst = r })
+          }
+          return { exitCode: 0, stdout: usageJson(snapshotPlan, snapshotPct), stderr: '' }
+        },
+      }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      installCli: async () => ({ installed: false, message: 'ok' }),
+    })
+
+    // 1. 无 requestedId：在途期间活跃账号原地重登（revision 递增），必须重查并返回新账号额度
+    let entered = new Promise<void>((r) => { firstEntered = r })
+    const activeRead = svc.readQuota()
+    await entered
+    currentPlan = 'Plan New'
+    currentPct = 45
+    await accounts.importRefreshToken({ mode: 'relogin', id: accId, refreshToken: '1//0g-rev-relogin-12345' })
+    releaseFirst()
+    const resActive = await activeRead
+    expect(resActive.status).toBe('ok')
+    expect(resActive.plan).toBe('Plan New')
+    expect(usageCalls).toBe(2)
+
+    // 2. 带 requestedId：在途期间该账号原地重登，必须校验 revision 并重查返回新额度
+    pauseOnCall = 3
+    entered = new Promise<void>((r) => { firstEntered = r })
+    const targetedRead = svc.readQuota({ accountId: accId, force: true })
+    await entered
+    currentPlan = 'Plan Relogin 2'
+    currentPct = 22
+    await accounts.importRefreshToken({ mode: 'relogin', id: accId, refreshToken: '1//0g-rev-relogin-2-12345' })
+    releaseFirst()
+    const resTargeted = await targetedRead
+    expect(resTargeted.status).toBe('ok')
+    expect(resTargeted.plan).toBe('Plan Relogin 2')
+    expect(usageCalls).toBe(4)
+
+    // 3. 带 requestedId：在途期间账号被删除，必须抛出账号不存在错误
+    pauseOnCall = 5
+    entered = new Promise<void>((r) => { firstEntered = r })
+    const deletedRead = svc.readQuota({ accountId: accId, force: true })
+    await entered
+    await accounts.remove(accId)
+    releaseFirst()
+    await expect(deletedRead).rejects.toThrow(/账号不存在或已删除/)
+
+    // 4. revision 每次都在途递增时受 depth < 2 上限保护，绝不无限递归
+    let alwaysBumpRev = 0
+    let boundedUsageCalls = 0
+    const bumpingAccounts = {
+      active: () => ({ id: 'primary', alias: 'sys', system: true, home: baseDir, revision: alwaysBumpRev }),
+      resolve: () => ({ id: 'primary', alias: 'sys', system: true, home: baseDir, revision: alwaysBumpRev }),
+      subscribe: () => () => {},
+      snapshot: () => ({ accounts: [], activeAccountId: 'primary', auth: { phase: 'idle' as const } }),
+    } as unknown as AccountsManager
+    const boundedSvc = new AntigravityRemoteService(new Context(), {
+      accounts: bumpingAccounts,
+      resolveCli: () => ({
+        cliPath: '/usr/local/bin/agy',
+        run: async () => {
+          boundedUsageCalls += 1
+          alwaysBumpRev += 1
+          return { exitCode: 0, stdout: usageJson(`Plan-${boundedUsageCalls}`, 50), stderr: '' }
+        },
+      }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      installCli: async () => ({ installed: false, message: 'ok' }),
+    })
+    const boundedRes = await boundedSvc.readQuota()
+    expect(boundedRes.status).toBe('ok')
+    expect(boundedUsageCalls).toBe(3) // 初始 1 次 + 最多重试 2 次
+
+    await accounts.dispose()
+  })
+
+  it('getStorageStats re-checks active account after waiting on lock, and shares directory lock with ephemeralCleaner', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-stor-'))
+    dirs.push(baseDir)
+
+    const driver = {
+      async startInteractiveLogin() { throw new Error('not used') },
+      async probeAccountStatus() { return { signedIn: true, email: 'stor@example.com' } },
+    }
+    let seqId = 0
+    const accounts = new AccountsManager({
+      baseDir,
+      homeDir: baseDir,
+      authDriver: driver,
+      randomId: () => `acc_stor_${++seqId}`,
+    })
+    await accounts.importRefreshToken({ mode: 'add', alias: 'StorA', refreshToken: '1//0g-stor-a-12345' })
+    await accounts.importRefreshToken({ mode: 'add', alias: 'StorB', refreshToken: '1//0g-stor-b-12345' })
+    accounts.activate('acc_stor_1')
+    const dirA = accounts.resolve('acc_stor_1')!.dir!
+    const dirB = accounts.resolve('acc_stor_2')!.dir!
+
+    const activePerDir = new Map<string, number>()
+    const maxPerDir = new Map<string, number>()
+    const statsHomes: Array<string | undefined> = []
+    let cleanEntered!: () => void
+    const cleanEnteredPromise = new Promise<void>((r) => { cleanEntered = r })
+    let releaseClean!: () => void
+    const cleanGate = new Promise<void>((r) => { releaseClean = r })
+
+    const rawRun = async ({ argv, homeDir }: { argv: readonly string[]; homeDir?: string }) => {
+      const key = homeDir ?? '__system__'
+      const activeNow = (activePerDir.get(key) ?? 0) + 1
+      activePerDir.set(key, activeNow)
+      maxPerDir.set(key, Math.max(maxPerDir.get(key) ?? 0, activeNow))
+      try {
+        const sub = argv.slice(1).join(' ')
+        if (sub.startsWith('conversations clean --yes')) {
+          cleanEntered()
+          await cleanGate
+          return { exitCode: 0, stdout: 'Cleaned\n', stderr: '' }
+        }
+        if (sub.startsWith('conversations list')) {
+          statsHomes.push(homeDir)
+          if (homeDir === dirB) {
+            return { exitCode: 0, stdout: 'Saved conversations: 9 (total 8.2 MB)\n', stderr: '' }
+          }
+          return { exitCode: 0, stdout: 'Saved conversations: 3 (total 1.5 MB)\n', stderr: '' }
+        }
+        return { exitCode: 0, stdout: 'OK\n', stderr: '' }
+      } finally {
+        activePerDir.set(key, (activePerDir.get(key) ?? 1) - 1)
+      }
+    }
+
+    const cleaner = createEphemeralConversationCleaner({
+      run: (req) => withStorageDirLock(req.homeDir, () => rawRun(req)),
+      resolveCliPath: () => '/usr/local/bin/agy',
+      debounceMs: 0,
+    })
+
+    const svc = new AntigravityRemoteService(new Context(), {
+      accounts,
+      resolveCli: () => ({ cliPath: '/usr/local/bin/agy', run: rawRun }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      installCli: async () => ({ installed: false, message: 'ok' }),
+    })
+
+    // 1. 后台 ephemeralCleaner 持有 dirA 目录锁期间，用户调用 maintainStorage 与 getStorageStats 必须与它串行互斥
+    cleaner.enqueue('ephemeral-sess-1', dirA)
+    const flushPromise = cleaner.flush()
+    await cleanEnteredPromise
+
+    // 2. 等待锁期间把活跃账号从 acc_stor_1 切到 acc_stor_2：getStorageStats 等锁释放后应复核并查询 acc_stor_2
+    const statsDuringClean = svc.getStorageStats()
+    const maintDuringClean = svc.maintainStorage({ action: 'compact' })
+    await new Promise((r) => setTimeout(r, 15))
+    expect(maxPerDir.get(dirA)).toBe(1)
+    accounts.activate('acc_stor_2')
+
+    releaseClean()
+    const [, statsRes, maintRes] = await Promise.all([flushPromise, statsDuringClean, maintDuringClean])
+    expect(maxPerDir.get(dirA)).toBe(1)
+    expect(maxPerDir.get(dirB)).toBe(1)
+    expect(maintRes.status).toBe('ok')
+    expect(statsRes.status).toBe('ok')
+    expect(statsRes.count).toBe(9)
+    expect(statsRes.totalSize).toBe('8.2 MB')
+    expect(statsHomes).toContain(dirB)
+
+    cleaner.dispose()
     await accounts.dispose()
   })
 

@@ -254,6 +254,8 @@ export class PromptTurn {
     this.#stepToolCallIds.clear()
     this.#stepToolCallSeen = false
     this.#stepTextParts = []
+    this.#hasOutput = false
+    this.#nativeRefusals = 0
     this.#lastMessageId = undefined
     this.#abortCleanup?.()
     this.#abortCleanup = undefined

@@ -490,31 +490,50 @@ export class AgentLink {
     // 它的 rejection 都不会变成 unhandledRejection（那会终止宿主进程）。
     // 正常路径仍用 `await pending` 取到同一 rejection，语义不变。
     void pending.catch(() => undefined)
+    let writeCompleted = false
+    let writeFailed = false
+    let abortedByCaller = false
+    let raceSettled = false
     const abortHandler = () => {
       const entry = this.#pending.get(id)
       if (!entry) return
+      abortedByCaller = true
       this.#pending.delete(id)
       clearTimeout(entry.timer)
       void this.#write({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }).catch(() => undefined)
       entry.reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求被中止: ${method}`, { cause: options.signal?.reason }))
     }
     options.signal?.addEventListener('abort', abortHandler, { once: true })
-    let writeCompleted = false
     try {
-      const sent = this.#write({ jsonrpc: '2.0', id, method, params }).then(() => {
-        writeCompleted = true
-        return pending
-      })
+      const sent = this.#write({ jsonrpc: '2.0', id, method, params }).then(
+        () => {
+          writeCompleted = true
+          return pending
+        },
+        (writeError) => {
+          writeFailed = true
+          // 若 request() 已先因调用方 abort 结束，则在写失败真正发生时补关已损坏链路；
+          // 否则交由 catch 块关闭，避免 #rejectAllPending 抢先覆盖原始 writeError。
+          if (raceSettled) void this.close()
+          throw writeError
+        },
+      )
+      // 防止 pending 先于 sent 结束（如调用方 abort）后，sent 自身再 reject 导致 unhandledRejection。
+      void sent.catch(() => undefined)
       // 响应 deadline 同时覆盖管道 backpressure；不能先无限等待 write。
       return await Promise.race([sent, pending])
     } catch (error) {
+      raceSettled = true
       // 写入是否已完整送达无法确认时，不允许复用这条连接。但「对端已经回过帧」
       // 本身就是送达证据：AGENT_REFUSED 与 PROTOCOL_VIOLATION 只可能来自收到的
       // 响应（哪怕形状非法）。不排除这两种时，一个畸形响应会在 write 尚未落定
       // 的时序下把链路误关掉，等于把这次修复又撤销了。
       const answeredByPeer = error instanceof AgentLinkError
         && (error.code === AGY_LINK_ERROR.AGENT_REFUSED || error.code === AGY_LINK_ERROR.PROTOCOL_VIOLATION)
-      if (!writeCompleted && !answeredByPeer) void this.close()
+      // 调用方单方 abort 时，ndJsonStream 内部按整行原子串行写出，不会破坏帧边界；
+      // 仅在写出自身 reject 或非调用方中止（如超时）导致写出未完成时才关闭整条共享链路。
+      const cancelledByCaller = abortedByCaller || (options.signal?.aborted === true)
+      if (writeFailed || (!writeCompleted && !answeredByPeer && !cancelledByCaller)) void this.close()
       // 写出失败（对端断流、链路关闭）时 pending 条目没有人消费：必须当场摘除并
       // 清掉超时定时器，否则它会一直留在表里，定时器到期后写出多余的
       // $/cancel_request，并 reject 一个无人等待的 promise。

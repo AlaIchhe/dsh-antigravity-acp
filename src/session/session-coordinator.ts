@@ -423,6 +423,11 @@ export class SessionCoordinator {
     this.#compactionPendingReset.add(sourceKey)
   }
 
+  /** 允许下一次对该键的请求走干净 `reset-fresh`（例如 `openNew()` 或 `buildFullPrompt()` 瞬态失败后保留重试令牌）。 */
+  markAllowFreshRetry(key: string): void {
+    this.#recoverableFreshResets.add(key)
+  }
+
   /**
    * 决定本轮聊天对指定 `key` 应走哪条路径。
    */
@@ -437,6 +442,8 @@ export class SessionCoordinator {
     lastAssistantForeign?: boolean
     resumeEnabled: boolean
     hasValidBridgeScope: (key: string) => boolean
+    /** 检查父会话是否处于在途回合或取消宽限期，防止 seeded `session/fork` 与活跃父会话竞态。 */
+    isParentBusy?: (parentKey: string) => boolean
     currentAccountId?: string
     currentAccountRevision?: number
     log?: { info(msg: string): void }
@@ -450,6 +457,7 @@ export class SessionCoordinator {
       lastAssistantForeign = false,
       resumeEnabled,
       hasValidBridgeScope,
+      isParentBusy,
       currentAccountId,
       currentAccountRevision,
       log,
@@ -531,6 +539,7 @@ export class SessionCoordinator {
     // 3. 有历史：尝试从磁盘映射恢复（分叉会话无自身映射时优先尝试 `session/fork` 父会话）
     const tryForkFromParent = async (): Promise<SessionDecision | undefined> => {
       if (!isSeededSession || !parentKey || parentKey === key) return undefined
+      if (isParentBusy?.(parentKey)) return undefined
       const parentLive = this.#live.get(parentKey)
       if (
         parentLive
@@ -653,6 +662,7 @@ export class SessionCoordinator {
     accountRevision?: number
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
+    this.#compactionPendingReset.delete(input.key)
     const resolvedAccountId = input.entry.accountId ?? input.accountId
     const resolvedRoute = input.route ?? input.entry.route
     const resolvedRouteBase = input.routeBase ?? input.entry.routeBase
@@ -705,6 +715,7 @@ export class SessionCoordinator {
     accountRevision?: number
   }): LiveSession {
     this.#recoverableFreshResets.delete(input.key)
+    this.#compactionPendingReset.delete(input.key)
     const resolvedAccountId = input.parentEntry.accountId ?? input.accountId
     const live: LiveSession = {
       key: input.key,

@@ -133,8 +133,10 @@ export class CatalogStore {
   #cacheLoaded = false
   #hasDiskCache = false
   #initialCliUnionDone = false
+  #cliRefreshRequested = false
   #cacheLoading: Promise<void> | undefined
   #cliRefreshing: Promise<void> | undefined
+  #cliRefreshForced = false
   #cliEpoch = 0
   /** 检测到 ACP 模型目录收缩或磁盘缓存疑似残缺时置位，促使 `listAllModels` 触发 CLI 补齐。 */
   #catalogShrinkDetected = false
@@ -162,7 +164,9 @@ export class CatalogStore {
   clearCliModels(): void {
     this.#cliEpoch += 1
     this.#cliRefreshing = undefined
+    this.#cliRefreshForced = false
     this.#initialCliUnionDone = false
+    this.#cliRefreshRequested = true
     if (this.#cliModels.size === 0 && this.#cliFamilyTiers.size === 0) return
     this.#cliModels.clear()
     this.#cliFamilyTiers.clear()
@@ -351,15 +355,25 @@ export class CatalogStore {
     if (!this.#options.loadCliModels) return
     if (!force && this.#cliModels.size > 0) return
     let inflight = this.#cliRefreshing
+    // 若当前在途是非强制刷新，显式 force=true 必须等其结束后独立发起强制刷新，
+    // 避免降级并入 force=false 而跳过退役模型收敛。
+    if (inflight && force && !this.#cliRefreshForced) {
+      await inflight
+      inflight = this.#cliRefreshing
+    }
     if (!inflight) {
       const epoch = this.#cliEpoch
+      this.#cliRefreshForced = force
       let run!: Promise<void>
       run = (async () => {
         let changed = false
         try {
           changed = await this.#loadCliModels(force, epoch)
         } finally {
-          if (this.#cliRefreshing === run) this.#cliRefreshing = undefined
+          if (this.#cliRefreshing === run) {
+            this.#cliRefreshing = undefined
+            this.#cliRefreshForced = false
+          }
         }
         if (changed && epoch === this.#cliEpoch) this.#options.onCatalogChanged?.()
       })()
@@ -385,16 +399,22 @@ export class CatalogStore {
       if (!sameModelMap(this.#cliModels, next) || tiersChanged) {
         this.#cliModels = next
         this.#cliFamilyTiers = nextTiers
-        if (next.size > 0) this.#catalogShrinkDetected = false
+        if (next.size > 0) {
+          this.#catalogShrinkDetected = false
+          this.#initialCliUnionDone = true
+          this.#cliRefreshRequested = false
+        }
         if (force && next.size > 0) {
-          await this.#pruneRetiredAcpEntriesAgainstCli(next)
+          await this.#pruneRetiredAcpEntriesAgainstCli(next, epoch)
         }
         return true
       }
       if (next.size > 0) {
         this.#catalogShrinkDetected = false
+        this.#initialCliUnionDone = true
+        this.#cliRefreshRequested = false
         if (force) {
-          return await this.#pruneRetiredAcpEntriesAgainstCli(next)
+          return await this.#pruneRetiredAcpEntriesAgainstCli(next, epoch)
         }
       }
     } catch {
@@ -407,8 +427,9 @@ export class CatalogStore {
    * 用户显式强制刷新（`agy models` 返回非空权威清单）时，收敛真正已下线的历史 ACP 缓存条目，
    * 避免防收缩保护把官方已退役的模型永久钉死在 `catalog.json` 中。
    */
-  async #pruneRetiredAcpEntriesAgainstCli(cliModels: ReadonlyMap<string, CatalogModelEntry>): Promise<boolean> {
+  async #pruneRetiredAcpEntriesAgainstCli(cliModels: ReadonlyMap<string, CatalogModelEntry>, epoch: number): Promise<boolean> {
     await this.#ensureCacheLoaded()
+    if (epoch !== this.#cliEpoch) return false
     let pruned = false
     for (const id of [...this.#acpModels.keys()]) {
       if (!cliModels.has(id)) {
@@ -419,6 +440,18 @@ export class CatalogStore {
     for (const id of [...this.#acpFamilyTiers.keys()]) {
       if (!cliModels.has(id)) {
         this.#acpFamilyTiers.delete(id)
+        pruned = true
+      }
+    }
+    for (const id of [...this.#modelThoughtLevels.keys()]) {
+      if (!cliModels.has(id)) {
+        this.#modelThoughtLevels.delete(id)
+        pruned = true
+      }
+    }
+    for (const id of [...this.#contextWindows.keys()]) {
+      if (!cliModels.has(id)) {
+        this.#contextWindows.delete(id)
         pruned = true
       }
     }
@@ -436,9 +469,9 @@ export class CatalogStore {
   /** 给设置页展示的完整模型列表（不含隐藏过滤，以便重新启用）。 */
   async listAllModels(provider = PROVIDER_ID): Promise<LlmModelInfo[]> {
     await this.#ensureCacheLoaded()
-    const needsColdStartUnion = !this.#hasDiskCache && !this.#initialCliUnionDone && this.#options.loadCliModels !== undefined
-    if ((this.#acpModels.size === 0 || this.#catalogShrinkDetected || needsColdStartUnion) && this.#cliModels.size === 0) {
-      this.#initialCliUnionDone = true
+    const needsCliUnion = ((!this.#hasDiskCache && !this.#initialCliUnionDone) || this.#cliRefreshRequested)
+      && this.#options.loadCliModels !== undefined
+    if ((this.#acpModels.size === 0 || this.#catalogShrinkDetected || needsCliUnion) && this.#cliModels.size === 0) {
       await this.refreshCliModels(false)
     }
     const merged = new Map<string, CatalogModelEntry>()

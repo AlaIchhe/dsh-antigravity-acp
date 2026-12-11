@@ -26,15 +26,21 @@ function AccountQuotaBlock({
   const [data, setData] = React.useState<QuotaSnapshot | null>(() => api.getCachedAccountQuota(account.id))
   const [refreshing, setRefreshing] = React.useState(false)
   const versionRef = React.useRef(0)
+  const aliveRef = React.useRef(true)
+
+  React.useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
 
   const load = React.useCallback(async (force: boolean) => {
     const version = ++versionRef.current
     if (force) setRefreshing(true)
     try {
       const value = await api.readAccountQuota(account.id, force)
-      if (version === versionRef.current) setData((prev) => mergeQuotaUpdate(prev, value))
+      if (aliveRef.current && version === versionRef.current) setData((prev) => mergeQuotaUpdate(prev, value))
     } catch (error) {
-      if (version === versionRef.current) {
+      if (aliveRef.current && version === versionRef.current) {
         const failure: QuotaSnapshot = {
           status: 'error',
           updatedAt: new Date().toISOString(),
@@ -44,20 +50,37 @@ function AccountQuotaBlock({
         setData((prev) => mergeQuotaUpdate(prev, failure))
       }
     } finally {
-      if (version === versionRef.current && force) setRefreshing(false)
+      if (aliveRef.current && version === versionRef.current) setRefreshing(false)
     }
   }, [api, account.id])
 
-  // 订阅同账号额度更新（例如药丸刷新），并仅在账号标签可见且账号已登录时静默校验，避免切页闪烁。
+  // 订阅同账号额度更新（例如药丸刷新）与账号变更（例如原地重登换号），
+  // 并仅在账号标签可见且账号已登录时静默校验，避免切页闪烁。
   React.useEffect(() => {
+    let alive = true
     const cached = api.getCachedAccountQuota(account.id)
-    if (cached) setData(cached)
-    const off = api.subscribeAccountQuota(account.id, (next) => setData(next))
-    if (!active || !account.ready) return off
-    void load(false)
-    return () => {
-      off()
+    setData(cached)
+    const offQuota = api.subscribeAccountQuota(account.id, (next) => {
+      if (alive) setData(next)
+    })
+    const offAccount = api.subscribeAccountChanged(() => {
+      if (!alive) return
       versionRef.current += 1
+      setRefreshing(false)
+      setData(api.getCachedAccountQuota(account.id))
+      if (active && account.ready) {
+        void load(false)
+      }
+    })
+    if (active && account.ready) {
+      void load(false)
+    }
+    return () => {
+      alive = false
+      offQuota()
+      offAccount()
+      versionRef.current += 1
+      setRefreshing(false)
     }
   }, [active, account.id, account.ready, api, load])
 

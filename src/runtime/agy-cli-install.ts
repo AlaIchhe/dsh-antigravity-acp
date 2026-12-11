@@ -72,6 +72,30 @@ export interface AgyCliTarget {
   executable: string
 }
 
+/** Linux 下通过 `process.report.getReport()` 自动探测当前运行时是否为 musl libc。 */
+function detectLinuxMusl(): boolean {
+  if (process.platform !== 'linux') return false
+  try {
+    const report = process.report?.getReport?.() as
+      | { header?: { glibcVersionRuntime?: unknown }; sharedObjects?: unknown }
+      | undefined
+    if (!report || typeof report !== 'object') return false
+    if (
+      Array.isArray(report.sharedObjects)
+      && report.sharedObjects.some((item) => typeof item === 'string' && /musl/i.test(item))
+    ) {
+      return true
+    }
+    if (report.header && typeof report.header === 'object') {
+      const glibc = report.header.glibcVersionRuntime
+      return typeof glibc !== 'string' || glibc.trim() === ''
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 /**
  * 按 OS / 架构 / libc 决定要下载哪个平台包。
  *
@@ -106,12 +130,16 @@ export function resolveAgyCliTarget(input: {
   if (platform === 'darwin') {
     return { platform: `darwin_${normalizedArch}`, executable: 'agy' }
   }
+  if (platform === 'android') {
+    return { platform: `android_${normalizedArch}`, executable: 'agy' }
+  }
   if (platform === 'linux') {
     if (input.isAndroid === true) {
       return { platform: `android_${normalizedArch}`, executable: 'agy' }
     }
+    const isMusl = input.isMusl ?? detectLinuxMusl()
     return {
-      platform: input.isMusl === true ? `linux_${normalizedArch}_musl` : `linux_${normalizedArch}`,
+      platform: isMusl ? `linux_${normalizedArch}_musl` : `linux_${normalizedArch}`,
       executable: 'agy',
     }
   }

@@ -303,7 +303,7 @@ export class SessionLifecycleService {
       // 仅当远端明确返回 `-32002`（会话不存在）时才删除磁盘 `sessions.json` 映射；
       // 其余失败（Unknown model ID、超时、断链等）只丢弃内存句柄并保留磁盘映射，避免瞬时故障永久掐断历史会话（Issue #15）。
       const notFound = isResourceNotFoundError(error)
-      this.#options.coordinator.drop(chatKey, notFound)
+      this.#options.coordinator.drop(chatKey, notFound, notFound ? { allowFreshRetry: true } : undefined)
       const detail = notFound
         ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
         : `session/resume 失败：${error instanceof Error ? error.message : String(error)}`
@@ -325,6 +325,11 @@ export class SessionLifecycleService {
     attempt = 0,
     avoidLink?: AgentLink,
   ): Promise<LiveSession | undefined> {
+    const parentClosing = this.#pendingCloses.get(parentEntry.sessionId)
+    if (parentClosing) {
+      await parentClosing
+      throwIfAborted(options.signal)
+    }
     const link = await this.#options.getLink(this.#options.handlers, options.signal)
     this.#options.observeLink(link)
 

@@ -124,7 +124,9 @@ export function AntigravitySettingsCard({
     try {
       const result = await api.listModels(force)
       if (!alive.current || reqId !== modelsReqRef.current) return
-      setModels(result.models)
+      if (result.status !== 'error' || result.models.length > 0) {
+        setModels(result.models)
+      }
       if (result.status === 'error' && result.message) {
         setModelsError(result.message)
       } else {

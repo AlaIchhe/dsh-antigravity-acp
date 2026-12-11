@@ -477,7 +477,7 @@ export class AcpRuntimeManager {
       }
       const stderr = handle?.collected.stderr?.readFrom(0).text ?? ''
       const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
-      const tail = stderr.trim() ? `（stderr: ${redactSensitiveText(stderr.trim().slice(-240))}）` : ''
+      const tail = stderr.trim() ? `（stderr: ${redactSensitiveText(stderr.trim()).slice(-240)}）` : ''
       throw new LlmError(`启动 Antigravity ACP 失败：${detail}${tail}`, AGY_LINK_ERROR.LAUNCH_FAILED)
     }
   }

@@ -790,6 +790,180 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     await mgr.dispose()
   })
 
+  it('AgyAuthDriver redacts secrets before slicing tail and aborts interactive login immediately via signal', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'agy-driver-abort-'))
+    dirs.push(workDir)
+
+    // 1. 先脱敏后截断：跨越 -300 截断边界的 refresh_token 绝不能泄露后半段
+    const leakedToken = '1//0gSuperSecretTokenValueThatCrossesTheThreeHundredCharBoundary9876543210'
+    const earlyExitSubprocess: SubprocessRuntime = {
+      spawn: () => {
+        const stdout = new EventEmitter()
+        const stderr = new EventEmitter()
+        let resolveDone!: (v: { exitCode: number | null }) => void
+        const done = new Promise<{ exitCode: number | null }>((res) => { resolveDone = res })
+        queueMicrotask(() => {
+          // 构造使 "refresh_token=" 位于 -300 之前、但 token 后半段落在 -300 之内的输出
+          const prefix = 'x'.repeat(80)
+          const suffix = 'y'.repeat(260)
+          stderr.emit('data', `${prefix} refresh_token=${leakedToken} ${suffix}`)
+          resolveDone({ exitCode: 1 })
+        })
+        return {
+          stdin: { write: () => true },
+          stdout,
+          stderr,
+          done,
+          collected: {},
+          terminate: () => {},
+          waitForExit: async () => ({ exitCode: 1 }),
+        } as unknown as ReturnType<SubprocessRuntime['spawn']>
+      },
+    } as unknown as SubprocessRuntime
+
+    const redactDriver = createAgyAuthDriver({
+      subprocess: earlyExitSubprocess,
+      resolveCliPath: () => '/usr/local/bin/agy',
+    })
+    await expect(
+      redactDriver.startInteractiveLogin({ accountDir: workDir, timeoutMs: 5_000 }),
+    ).rejects.toSatisfy((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      return !msg.includes('Boundary9876543210') && !msg.includes('SuperSecretToken')
+    })
+
+    // 2. 预中止 signal：直接抛取消错误，绝不 spawn 子进程
+    let spawnCount = 0
+    let terminateCalls = 0
+    let spawnSignalAborted = false
+    let releasePendingDone!: (v: { exitCode: number | null }) => void
+    const abortableSubprocess: SubprocessRuntime = {
+      spawn: (opts: { signal?: AbortSignal }) => {
+        spawnCount += 1
+        opts.signal?.addEventListener('abort', () => { spawnSignalAborted = true })
+        const done = new Promise<{ exitCode: number | null }>((res) => { releasePendingDone = res })
+        return {
+          stdin: { write: () => true },
+          stdout: new EventEmitter(),
+          stderr: new EventEmitter(),
+          done,
+          collected: {},
+          terminate: () => {
+            terminateCalls += 1
+            releasePendingDone({ exitCode: null })
+          },
+          waitForExit: async () => ({ exitCode: null }),
+        } as unknown as ReturnType<SubprocessRuntime['spawn']>
+      },
+    } as unknown as SubprocessRuntime
+
+    const abortDriver = createAgyAuthDriver({
+      subprocess: abortableSubprocess,
+      resolveCliPath: () => '/usr/local/bin/agy',
+    })
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await expect(
+      abortDriver.startInteractiveLogin({ accountDir: workDir, timeoutMs: 5_000, signal: preAborted.signal }),
+    ).rejects.toThrow(/取消/)
+    expect(spawnCount).toBe(0)
+
+    // 3. 启动等待 URL 期间中止 signal：立即 terminate 子进程并中止内部 controller
+    const liveAbort = new AbortController()
+    const startPromise = abortDriver.startInteractiveLogin({
+      accountDir: workDir,
+      timeoutMs: 15_000,
+      signal: liveAbort.signal,
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(spawnCount).toBe(1)
+    const t0 = Date.now()
+    liveAbort.abort()
+    await expect(startPromise).rejects.toThrow(/取消/)
+    expect(Date.now() - t0).toBeLessThan(1_000)
+    expect(terminateCalls).toBeGreaterThanOrEqual(1)
+    expect(spawnSignalAborted).toBe(true)
+  })
+
+  it('AccountsManager aborts startingLogin signal on cancel/remove/dispose, syncs disk in startLogin, and clears stale systemEmail on sign-out', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-p2-18-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-p2-18-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    let lastSignal: AbortSignal | undefined
+    let enteredStart!: () => void
+    let probeOutcome: { signedIn: boolean; email?: string } = { signedIn: true, email: 'sys-old@example.com' }
+
+    const driver: AgyAuthDriver = {
+      startInteractiveLogin({ signal }) {
+        lastSignal = signal
+        enteredStart()
+        return new Promise<AgyInteractiveLoginSession>((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(new Error('登录已取消'))
+            return
+          }
+          signal?.addEventListener('abort', () => reject(new Error('登录已取消')), { once: true })
+        })
+      },
+      async probeAccountStatus() {
+        return probeOutcome
+      },
+    }
+
+    const mgr = new AccountsManager({ baseDir, homeDir: sysHome, authDriver: driver })
+
+    // 1. 系统账号登出后清空残留旧邮箱
+    expect(await mgr.refreshSystemReady(true)).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.email).toBe('sys-old@example.com')
+    probeOutcome = { signedIn: false }
+    expect(await mgr.refreshSystemReady(true)).toBe(false)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(false)
+    expect(mgr.snapshot().accounts[0]?.email).toBeUndefined()
+
+    // 2. 占位启动期 cancelLogin 立即触发 signal.abort
+    let enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    const addPending = mgr.startLogin({ mode: 'add', alias: 'PendingCancel' })
+    const addAssertion = expect(addPending).rejects.toThrow(/取消/)
+    await enteredPromise
+    expect(lastSignal?.aborted).toBe(false)
+    await mgr.cancelLogin()
+    expect(lastSignal?.aborted).toBe(true)
+    await addAssertion
+
+    // 3. startLogin 入口 syncFromDisk：外部实例写入磁盘的新账号可被 relogin 识别，且 remove 同目标时立即 abort
+    const peer = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      authDriver: {
+        startInteractiveLogin: driver.startInteractiveLogin,
+        probeAccountStatus: async () => ({ signedIn: true, email: 'disk@example.com' }),
+      },
+      randomId: () => 'acc_from_disk',
+    })
+    await peer.importRefreshToken({ mode: 'add', alias: 'DiskAcc', refreshToken: '1//0g-disk-rt-12345' })
+    await peer.dispose()
+
+    enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    const reloginPending = mgr.startLogin({ mode: 'relogin', id: 'acc_from_disk' })
+    const reloginAssertion = expect(reloginPending).rejects.toThrow(/取消/)
+    await enteredPromise
+    expect(lastSignal?.aborted).toBe(false)
+    await mgr.remove('acc_from_disk')
+    expect(lastSignal?.aborted).toBe(true)
+    await reloginAssertion
+
+    // 4. 占位启动期 dispose 立即触发 signal.abort
+    enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    const disposePending = mgr.startLogin({ mode: 'add', alias: 'PendingDispose' })
+    const disposeAssertion = expect(disposePending).rejects.toThrow(/取消|卸载/)
+    await enteredPromise
+    expect(lastSignal?.aborted).toBe(false)
+    await mgr.dispose()
+    expect(lastSignal?.aborted).toBe(true)
+    await disposeAssertion
+  })
+
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
     'real agy 1.5+: interactive --login prints official URL, empty --gemini-dir is isolated, system probe reads email, and /usage aborts fast when unauthenticated',
     async () => {

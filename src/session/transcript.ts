@@ -271,7 +271,19 @@ export function fitMessagesToBudget(
   if (!Number.isFinite(budget) || originalBytes <= budget) return { messages: [...messages], report }
 
   const latest = latestUserRequest(messages)
-  const latestIndex = latest ? messages.lastIndexOf(latest) : messages.length
+  let latestIndex = latest ? messages.lastIndexOf(latest) : -1
+  if (latestIndex < 0) {
+    // 会话无显式直接用户请求（例如仅含子智能体/宿主事件驱动的消息）时，回退锚定到最后一条 user 或 assistant，
+    // 绝不令 latestIndex = messages.length 导致整段对话被清空。
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const role = messages[index]?.role
+      if (role === 'user' || role === 'assistant') {
+        latestIndex = index
+        break
+      }
+    }
+    if (latestIndex < 0) latestIndex = 0
+  }
   const working: (RequestMessage | undefined)[] = [...messages]
   const workingSizes = [...sizes]
   let total = originalBytes

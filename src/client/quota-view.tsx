@@ -180,7 +180,7 @@ export function AgYQuotaPill({
     let lastAttemptAt = 0
     let loadSeq = 0
     const cached = api.getCachedCurrentQuota()
-    if (cached) setData(cached)
+    setData(cached)
     const load = async (force: boolean) => {
       const seq = ++loadSeq
       lastAttemptAt = Date.now()
@@ -199,7 +199,7 @@ export function AgYQuotaPill({
           setData((prev) => mergeQuotaUpdate(prev, failure))
         }
       } finally {
-        if (alive && force && seq === loadSeq) setRefreshing(false)
+        if (alive && seq === loadSeq) setRefreshing(false)
       }
     }
     const isPageHidden = (): boolean =>
@@ -228,6 +228,7 @@ export function AgYQuotaPill({
     return () => {
       alive = false
       loadRef.current = undefined
+      setRefreshing(false)
       offQuota()
       offAccount()
       clearInterval(timer)

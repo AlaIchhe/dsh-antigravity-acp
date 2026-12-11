@@ -6,15 +6,15 @@
  * - 隔离账号覆盖 HOME / ANTIGRAVITY_GEMINI_DIR / ANTIGRAVITY_APP_DATA_DIR / USERPROFILE 等变量（不碰 DBUS_SESSION_BUS_ADDRESS）；
  * - 出网代理最后合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
  */
-import { delimiter, join } from 'node:path'
+import { join } from 'node:path'
 import { buildOtelSubprocessEnv } from '../bridge/otel-receiver.js'
 import type { OtelBridgeConfig } from '../bridge/otel-receiver.js'
 import { ambientProxyEnv, buildProxyEnv } from './proxy.js'
 import type { ProxySettings } from './proxy.js'
 
 const FORWARD_SYSTEM_KEYS = [
-  'SystemRoot', 'SYSTEMROOT', 'SystemDrive', 'windir', 'WINDIR',
-  'COMSPEC', 'ComSpec', 'PATHEXT', 'PATH',
+  'SystemRoot', 'SystemDrive', 'windir',
+  'ComSpec', 'PATHEXT', 'PATH',
   'USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH',
   'USERNAME', 'USER', 'USERDOMAIN',
   'LOCALAPPDATA', 'APPDATA',
@@ -67,13 +67,28 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): Record<s
   const platform = options.platform ?? process.platform
   const env: Record<string, string> = {}
 
-  for (const key of FORWARD_SYSTEM_KEYS) {
-    const value = parent[key]
-    if (value !== undefined && value !== '') env[key] = value
+  if (platform === 'win32') {
+    // Windows 环境变量名大小写无关（例如默认键名为 Path）；统一查找并规范化到标准键名，避免对象里出现重复大小写键。
+    const parentLower = new Map<string, string>()
+    for (const [key, value] of Object.entries(parent)) {
+      if (value === undefined || value === '') continue
+      const lower = key.toLowerCase()
+      if (!parentLower.has(lower)) parentLower.set(lower, value)
+    }
+    for (const key of FORWARD_SYSTEM_KEYS) {
+      const exact = parent[key]
+      const value = exact !== undefined && exact !== '' ? exact : parentLower.get(key.toLowerCase())
+      if (value !== undefined && value !== '') env[key] = value
+    }
+  } else {
+    for (const key of FORWARD_SYSTEM_KEYS) {
+      const value = parent[key]
+      if (value !== undefined && value !== '') env[key] = value
+    }
   }
 
   if (options.binaryDir) {
-    const pathPrefix = `${options.binaryDir}${delimiter}`
+    const pathPrefix = `${options.binaryDir}${platform === 'win32' ? ';' : ':'}`
     const parentPath = env.PATH ?? ''
     env.PATH = parentPath.startsWith(pathPrefix) ? parentPath : `${pathPrefix}${parentPath}`
   }
@@ -107,7 +122,7 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): Record<s
     Object.assign(env, buildOtelSubprocessEnv(options.otel))
   }
 
-  const proxyEnv = options.proxy ? buildProxyEnv(options.proxy) : ambientProxyEnv(parent)
+  const proxyEnv = (options.proxy ? buildProxyEnv(options.proxy) : undefined) ?? ambientProxyEnv(parent)
   if (proxyEnv) {
     for (const [key, value] of Object.entries(proxyEnv)) {
       if (typeof value === 'string' && value !== '') env[key] = value

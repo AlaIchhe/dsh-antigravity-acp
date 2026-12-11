@@ -29,6 +29,7 @@ export interface PendingCancel {
   readonly sessionId: string
   readonly promise: Promise<void>
   readonly timer: ReturnType<typeof setTimeout> | undefined
+  readonly resolve?: () => void
 }
 
 export interface TurnRegistryOptions {
@@ -160,8 +161,10 @@ export class TurnRegistry {
     }
 
     let timer: ReturnType<typeof setTimeout> | undefined
+    let resolvePending!: () => void
     const promise = new Promise<void>((resolve) => {
       let finished = false
+      let reclaiming = false
       const done = () => {
         if (finished) return
         finished = true
@@ -173,18 +176,24 @@ export class TurnRegistry {
         this.notifyIdleIfUnused(link)
         resolve()
       }
-      void turn.settled().then(done)
+      resolvePending = done
+      void turn.settled().then(() => {
+        // 若宽限超时已开始异步 forceReclaim，必须等待 forceReclaim 完成再唤醒下一轮，
+        // 避免 closeSession/recycle 触发 settled() 提前抢跑唤醒等待方。
+        if (!reclaiming) done()
+      })
       timer = setTimeout(() => {
         timer = undefined
         if (turn.promptSettled) {
           done()
           return
         }
+        reclaiming = true
         void forceReclaim().finally(done)
       }, graceMs)
       timer.unref?.()
     })
-    this.#pendingCancels.set(sessionId, { turn, link, sessionId, promise, timer })
+    this.#pendingCancels.set(sessionId, { turn, link, sessionId, promise, timer, resolve: resolvePending })
   }
 
   resolvePendingCancel(turn: PromptTurn): void {
@@ -197,10 +206,12 @@ export class TurnRegistry {
   /* ── 卸载清理 ────────────────────────────────────────────────────── */
 
   dispose(): void {
-    for (const pending of this.#pendingCancels.values()) {
-      if (pending.timer) clearTimeout(pending.timer)
-    }
+    const pendings = [...this.#pendingCancels.values()]
     this.#pendingCancels.clear()
+    for (const pending of pendings) {
+      if (pending.timer) clearTimeout(pending.timer)
+      pending.resolve?.()
+    }
     for (const active of [...this.#turnsBySession.values()]) {
       active.turn.abort('adapter 已卸载')
       active.unsubBridge()

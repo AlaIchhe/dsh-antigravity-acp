@@ -326,9 +326,7 @@ export function incrementalMessages(
     if (id !== '') seen.add(id)
     result.push(message)
   }
-  const latestUser = result.findLastIndex((message) =>
-    message.role === 'user' && (messageSourceKind(message) === undefined || messageSourceKind(message) === 'user'),
-  )
+  const latestUser = result.findLastIndex((message) => isDirectUserRequest(message))
   if (latestUser >= 0 && latestUser < result.length - 1) result.push(...result.splice(latestUser, 1))
   return result
 }

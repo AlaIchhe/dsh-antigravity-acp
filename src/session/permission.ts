@@ -138,16 +138,29 @@ const NATIVE_MEDIA_READ_TOOLS = new Set(['read_file', 'view_file'])
 const MEDIA_PATH_FIELDS = ['Path', 'path', 'file_path', 'filePath', 'AbsolutePath', 'absolute_path'] as const
 const OFFLOADED_MEDIA_TAIL_RE = /(?:^|\/)brain\/([^/]+)\/\.system_generated\/steps\/\d+\/media_\d+(?:_[0-9a-f]+)?\.(?:png|jpe?g|webp|gif)$/i
 
-function stripFileScheme(raw: string): string | undefined {
+export function stripFileScheme(raw: string): string | undefined {
   const trimmed = raw.trim()
   if (!trimmed || trimmed.includes('\0')) return undefined
   if (!/^file:\/\//i.test(trimmed)) return trimmed
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'file:') return undefined
+  if (parsed.hostname !== '' && parsed.hostname.toLowerCase() !== 'localhost') return undefined
   let out: string
   try {
-    out = fileURLToPath(trimmed)
+    out = fileURLToPath(parsed)
   } catch {
-    out = decodeURIComponent(trimmed.replace(/^file:\/\//i, ''))
+    try {
+      out = decodeURIComponent(parsed.pathname)
+    } catch {
+      return undefined
+    }
   }
+  if (!out || out.includes('\0')) return undefined
   const winDrive = /^\/([A-Za-z]:[\\/].*)$/.exec(out)
   return winDrive ? winDrive[1]! : out
 }

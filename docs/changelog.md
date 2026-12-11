@@ -22,6 +22,26 @@
     - 客户端 `remote.ts` 为 `listAccounts()` 增加 `accountsEpoch` 世代守卫，并在 `activateAccount`/`removeAccount` 入口立即失效 `currentQuotaEpoch` 与缓存，消除慢探针倒退活跃账号及冷启药丸额度串台；
     - `AccountsManager.finishLogin` 与 `importRefreshToken` 将 `refreshSystemReady(true)` 提前到 `replaceAccountDir` 之前并在每次 `await` 后复检取消/切锁/卸载/删号，新增 `ActiveImport` 取消跟踪与移入后回滚清理；
     - 新增 `beforeReplaceOrRemoveAccountDir` 钩子与 `AcpRuntimeManager.retireForAccount()`（跟踪 `#recycling` 真正等待子进程退出），在重登替换或删除隔离账号目录前先退位并回收该账号 ACP 进程释放 Windows 文件句柄。
+- **加固（Batch 2 + 3）：清零历史回溯审计剩余全部 P2（18 项）与 P3（8 项）边界缺陷并补齐回归测试**：
+  - **会话/目录/OTel**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/turn-registry.ts](../src/session/turn-registry.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/usage-accounting.ts](../src/session/usage-accounting.ts)、[src/session/catalog-store.ts](../src/session/catalog-store.ts)）：
+    - `#runContinuation` 入口即置 `checkpointDirty = true`、`onTerminate` 调 `markCancelled` 加 `checkpointDirty === false` 守卫；`session/resume` 遇 `-32002` 与 `openNew`/`buildFullPrompt` 瞬态失败保留 `allowFreshRetry`；
+    - `fitMessagesToBudget` 在无直接用户请求时锚定最后一条 `user`/`assistant` 防清空对话；`incrementalMessages` 统一改用 `isDirectUserRequest`；
+    - seeded `fork` 补齐父会话活跃/取消/`#pendingCloses` 守卫；`TurnRegistry` 宽限强回收期间不被 `settled()` 抢跑且 `dispose()` 解除全部挂起等待；`PromptTurn.resume()` 重置 `#hasOutput`/`#nativeRefusals` 捕获续轮空回复；
+    - OTel `noteOtelUsage` 拦截晚到单步 span（`generatorIndex === 0`）防劫持 `#executionId`，`#handleOtelUsage` 活跃回合被拒 span 不再倒灌覆盖 `lastContextTokens`；
+    - `CatalogStore` 强制刷新同步裁剪 `#modelThoughtLevels`/`#contextWindows` 并复检 `#cliEpoch`，`refreshCliModels(true)` 不再降级并入 `force=false`，`clearCliModels()` 经 `#cliRefreshRequested` 解耦 `#hasDiskCache` 触发重并集；`discoverModels` 收缩补标 `configDirty` 并按账号中止旧探针；`registerResumed`/`registerForked` 同步清理 `#compactionPendingReset`。
+  - **MCP 桥/协议/脱敏/运行时**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/protocol/agent-link.ts](../src/protocol/agent-link.ts)、[src/runtime/redact.ts](../src/runtime/redact.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/runtime/process-env.ts](../src/runtime/process-env.ts)、[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)）：
+    - `McpToolBridge` 校验 `generation`/`#closed` 防僵尸通道回插，`bridge.close()` 统一取消并等待 `setImmediate` 延迟关闭通道；`deliverResults` 批前同步摘除整批 `pending` 并仅在 `sendNotification` 成功后推进 `lastNotifiedVersion`；
+    - `AgentLink.request()` 单方 `signal` 极早 abort 不再误关共享链路；
+    - `redactSensitiveText` 补齐 `\u0026` 参数与 `Basic` 代理头脱敏，全仓 9 处错误尾部截取统一改为先脱敏再 `.slice`；
+    - `custom-agent.ts` 引入平台安全 `quoteShellExecutable`（POSIX 单引号 / Windows 双引号不翻倍 UNC 反斜杠）；`buildSubprocessEnv` 修复 Windows `Path` 大小写转发与空白 `proxyUrl` 回退；`resolveAgyCliTarget()` 自动探测 `android` 与 Linux `musl`。
+  - **工具 Schema/预算与权限**（[src/session/tool-schema.ts](../src/session/tool-schema.ts)、[src/session/tool-args.ts](../src/session/tool-args.ts)、[src/session/permission.ts](../src/session/permission.ts)）：
+    - `sanitizeRe2Pattern` 收紧 Go RE2 ∩ ECMA-262 严格白名单（空字符类、`\letter`、`\xHH`、`{n,m} <= 1000`、简写范围与 Unicode 属性）；`mergeAllOfBranches` 保留全部合法关键字并递归合并同名属性；支持 `"#"`/RFC 6901 URI 解码并彻底清除未解析 `$ref`；可空枚举 `[enum, null]` 折叠追加 `null`；
+    - `planExposedTools` 动态按实际 `buildRouterToolSchema` 估算路由工具字节/token，且 `forcedRoutedIndices.size > 0` 时严格校验 `hardTokens`；
+    - `stripFileScheme` 捕获 `URIError` 并拒绝非空/非 `localhost` 主机回退。
+  - **账号/额度/存储与客户端 UI**（[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)、[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/index.ts](../src/index.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[src/client/settings/SettingsCard.tsx](../src/client/settings/SettingsCard.tsx)）：
+    - `startInteractiveLogin` 支持 `AbortSignal` 使占位期取消/删号/卸载立即终止子进程；`startLogin` 入口补 `syncFromDisk()`；系统账号登出清空 `systemEmail`；
+    - `readQuota`/`finalizeQuota` 校验 `account.revision` 防原地重登窗口返回旧额度；`getStorageStats` 等锁后复核活跃账号，并与 `ephemeralCleaner` 共享 `withStorageDirLock` 目录互斥；`installCli` 成功后刷新模型目录缓存；
+    - 客户端修复药丸切 Provider 漏清零、`AccountQuotaBlock` 重登不刷、`refreshing` 按钮并发静默刷新卡死、`AdvancedTab` 后台切号统计陈旧及 `SettingsCard` 报错清空模型列表。
 
 ## 1.3.19 · 2026-12-11（合并 PR #20：收紧迟到工具结果校验、请求来源统一、冷重放整批工具结果保护与取消/重置边界）
 

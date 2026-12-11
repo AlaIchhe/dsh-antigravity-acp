@@ -89,9 +89,49 @@ function parseJsUnicodeEscape(source: string, index: number): { cp: number; end:
 /**
  * 将 ECMA-262 正则改写为 Go RE2 兼容正则；无法安全表达时返回 `undefined`。
  */
+const RE2_OUTSIDE_CLASS_LETTER_ESCAPES = new Set([
+  'f', 'n', 'r', 't', 'v',
+  'd', 'D', 's', 'S', 'w', 'W',
+  'b', 'B',
+])
+
+const RE2_INSIDE_CLASS_LETTER_ESCAPES = new Set([
+  'f', 'n', 'r', 't', 'v',
+  'd', 'D', 's', 'S', 'w', 'W',
+])
+
+const RE2_CLASS_SHORTHAND_ESCAPES = new Set(['d', 'D', 's', 'S', 'w', 'W'])
+
+const RE2_UNICODE_PROPERTIES = new Set([
+  // Unicode General Categories
+  'L', 'Lu', 'Ll', 'Lt', 'Lm', 'Lo',
+  'M', 'Mn', 'Mc', 'Me',
+  'N', 'Nd', 'Nl', 'No',
+  'P', 'Pc', 'Pd', 'Ps', 'Pe', 'Pi', 'Pf', 'Po',
+  'S', 'Sm', 'Sc', 'Sk', 'So',
+  'Z', 'Zs', 'Zl', 'Zp',
+  'C', 'Cc', 'Cf', 'Cs', 'Co', 'Cn',
+  // Common Unicode Scripts supported by Go RE2 (unicode.Scripts)
+  'Latin', 'Han', 'Hiragana', 'Katakana', 'Hangul',
+  'Cyrillic', 'Greek', 'Arabic', 'Hebrew', 'Devanagari', 'Thai',
+  'Common', 'Inherited',
+  'Armenian', 'Bengali', 'Bopomofo', 'Braille', 'Canadian_Aboriginal',
+  'Cherokee', 'Coptic', 'Ethiopic', 'Georgian', 'Gujarati', 'Gurmukhi',
+  'Kannada', 'Khmer', 'Lao', 'Malayalam', 'Mongolian', 'Myanmar',
+  'Ogham', 'Oriya', 'Runic', 'Sinhala', 'Syriac', 'Tamil', 'Telugu',
+  'Thaana', 'Tibetan', 'Yi',
+])
+
+const RE2_POSIX_CLASSES = new Set([
+  'alnum', 'alpha', 'ascii', 'blank', 'cntrl', 'digit', 'graph',
+  'lower', 'print', 'punct', 'space', 'upper', 'word', 'xdigit',
+])
+
+const RE2_MAX_REPEAT = 1000
+
 export function sanitizeRe2Pattern(source: string): string | undefined {
   if (typeof source !== 'string') return undefined
-  // 先确认是合法 JS 正则（至少不破坏基本结构）；unicode 模式下若失败也尝试普通模式
+  // 先确认是合法 JS 正则（至少不破坏基本结构）
   try {
     new RegExp(source)
   } catch {
@@ -99,8 +139,33 @@ export function sanitizeRe2Pattern(source: string): string | undefined {
   }
 
   let out = ''
-  let inCharClass = false
+  const charClass: {
+    active: boolean
+    first: boolean
+    lastToken: 'none' | 'char' | 'shorthand' | 'range'
+    pendingDash: boolean
+    dashLeftShorthand: boolean
+  } = {
+    active: false,
+    first: false,
+    lastToken: 'none',
+    pendingDash: false,
+    dashLeftShorthand: false,
+  }
   let parenDepth = 0
+
+  const pushCharClassToken = (kind: 'char' | 'shorthand'): boolean => {
+    charClass.first = false
+    if (charClass.pendingDash) {
+      if (charClass.dashLeftShorthand || kind === 'shorthand') return false
+      charClass.pendingDash = false
+      charClass.dashLeftShorthand = false
+      charClass.lastToken = 'range'
+      return true
+    }
+    charClass.lastToken = kind
+    return true
+  }
 
   for (let i = 0; i < source.length; i += 1) {
     const ch = source[i]!
@@ -110,12 +175,14 @@ export function sanitizeRe2Pattern(source: string): string | undefined {
     if (isHighSurrogate(code) && i + 1 < source.length) {
       const nextEsc = parseJsUnicodeEscape(source, i + 1)
       if (nextEsc && isLowSurrogate(nextEsc.cp)) {
+        if (charClass.active && !pushCharClassToken('char')) return undefined
         out += emitRe2Hex(joinSurrogates(code, nextEsc.cp))
         i = nextEsc.end
         continue
       }
       const nextCode = source.charCodeAt(i + 1)
       if (isLowSurrogate(nextCode)) {
+        if (charClass.active && !pushCharClassToken('char')) return undefined
         out += emitRe2Hex(joinSurrogates(code, nextCode))
         i += 1
         continue
@@ -136,11 +203,13 @@ export function sanitizeRe2Pattern(source: string): string | undefined {
           const after = parsed.end + 1
           const nextEsc = parseJsUnicodeEscape(source, after)
           if (nextEsc && isLowSurrogate(nextEsc.cp)) {
+            if (charClass.active && !pushCharClassToken('char')) return undefined
             out += emitRe2Hex(joinSurrogates(parsed.cp, nextEsc.cp))
             i = nextEsc.end
             continue
           }
           if (after < source.length && isLowSurrogate(source.charCodeAt(after))) {
+            if (charClass.active && !pushCharClassToken('char')) return undefined
             out += emitRe2Hex(joinSurrogates(parsed.cp, source.charCodeAt(after)))
             i = after
             continue
@@ -148,6 +217,7 @@ export function sanitizeRe2Pattern(source: string): string | undefined {
           return undefined
         }
         if (isLowSurrogate(parsed.cp)) return undefined
+        if (charClass.active && !pushCharClassToken('char')) return undefined
         out += emitRe2Hex(parsed.cp)
         i = parsed.end
         continue
@@ -155,46 +225,127 @@ export function sanitizeRe2Pattern(source: string): string | undefined {
 
       // 反向引用 \1-\9、命名反向引用 \k<...> 在 RE2 中均非法
       if (/^[1-9]$/.test(next)) return undefined
-      if (next === 'k') return undefined
 
-      // 在 RE2 与 ECMA-262 语义不同或 RE2 特有语法的转义，保守降级
-      if (next === 'a' || next === 'A' || next === 'z' || next === 'Z' || next === 'G' || next === 'Q' || next === 'E' || next === 'c') {
-        return undefined
-      }
       // \0 后若跟数字（八进制），RE2 语义有差异
       if (next === '0') {
         if (i + 2 < source.length && /[0-7]/.test(source[i + 2]!)) return undefined
+        if (charClass.active && !pushCharClassToken('char')) return undefined
         out += '\\x00'
         i += 1
         continue
       }
-      // Unicode 属性转义 \p{...} / \P{...}：RE2 不支持带 `=` 的 JS 写法（如 \p{Script=Han}）与部分 Emoji 属性
+
+      // 十六进制转义 \xHH 或 \x{H+}（值 <= 0x10FFFF）
+      if (next === 'x') {
+        if (source[i + 2] === '{') {
+          const close = source.indexOf('}', i + 3)
+          if (close === -1 || close === i + 3) return undefined
+          const hex = source.slice(i + 3, close)
+          if (!/^[0-9a-fA-F]+$/.test(hex)) return undefined
+          const trimmedHex = hex.replace(/^0+/, '') || '0'
+          if (trimmedHex.length > 6) return undefined
+          const cp = Number.parseInt(trimmedHex, 16)
+          if (!Number.isFinite(cp) || cp > 0x10ffff) return undefined
+          if (charClass.active && !pushCharClassToken('char')) return undefined
+          out += source.slice(i, close + 1)
+          i = close
+          continue
+        }
+        const hex = source.slice(i + 2, i + 4)
+        if (!/^[0-9a-fA-F]{2}$/.test(hex)) return undefined
+        if (charClass.active && !pushCharClassToken('char')) return undefined
+        out += source.slice(i, i + 4)
+        i += 3
+        continue
+      }
+
+      // Unicode 属性转义 \p{...} / \P{...}：仅放行 Go RE2 支持的 General Category 与常见 Script
       if (next === 'p' || next === 'P') {
         if (source[i + 2] !== '{') return undefined
         const close = source.indexOf('}', i + 3)
         if (close === -1) return undefined
         const prop = source.slice(i + 3, close)
-        if (!/^[A-Za-z_]{1,24}$/.test(prop) || /Emoji|ASCII|Assigned/i.test(prop)) {
-          return undefined
-        }
+        if (!RE2_UNICODE_PROPERTIES.has(prop)) return undefined
+        if (charClass.active && !pushCharClassToken('shorthand')) return undefined
         out += source.slice(i, close + 1)
         i = close
         continue
       }
 
+      // 其余 \letter 走 Go RE2 ∩ ECMA-262 严格白名单（拒绝 [\b]、\h/\e/\R/\K/\X 以及语义迥异的 \a/\A/\z/\Q/\E）
+      if (/^[A-Za-z]$/.test(next)) {
+        const allowed = charClass.active
+          ? RE2_INSIDE_CLASS_LETTER_ESCAPES.has(next)
+          : RE2_OUTSIDE_CLASS_LETTER_ESCAPES.has(next)
+        if (!allowed) return undefined
+        if (charClass.active) {
+          const kind = RE2_CLASS_SHORTHAND_ESCAPES.has(next) ? 'shorthand' : 'char'
+          if (!pushCharClassToken(kind)) return undefined
+        }
+        out += ch + next
+        i += 1
+        continue
+      }
+
+      // 非字母数字转义：Go RE2 仅接受 ASCII 可打印非字母数字字符
+      const nextCode = next.charCodeAt(0)
+      if (nextCode < 0x20 || nextCode > 0x7e) return undefined
+      if (charClass.active && !pushCharClassToken('char')) return undefined
       out += ch + next
       i += 1
       continue
     }
 
-    if (inCharClass) {
-      if (ch === ']') inCharClass = false
+    if (charClass.active) {
+      if (ch === ']') {
+        if (charClass.first) {
+          // POSIX/RE2 中字符类开头首个 `]` 视作字面量，不闭合字符类；因此 `[]` / `[^]` 最终保持未闭合而被拒绝
+          if (!pushCharClassToken('char')) return undefined
+          out += ch
+          continue
+        }
+        charClass.active = false
+        charClass.pendingDash = false
+        charClass.dashLeftShorthand = false
+        charClass.lastToken = 'none'
+        out += ch
+        continue
+      }
+      if (ch === '[' && source[i + 1] === ':') {
+        const close = source.indexOf(':]', i + 2)
+        if (close !== -1) {
+          const rawName = source.slice(i + 2, close)
+          const name = rawName.startsWith('^') ? rawName.slice(1) : rawName
+          if (!RE2_POSIX_CLASSES.has(name)) return undefined
+          if (!pushCharClassToken('shorthand')) return undefined
+          out += source.slice(i, close + 2)
+          i = close + 1
+          continue
+        }
+      }
+      if (ch === '-' && !charClass.pendingDash && (charClass.lastToken === 'char' || charClass.lastToken === 'shorthand')) {
+        charClass.pendingDash = true
+        charClass.dashLeftShorthand = charClass.lastToken === 'shorthand'
+        charClass.first = false
+        out += ch
+        continue
+      }
+      if (!pushCharClassToken('char')) return undefined
       out += ch
       continue
     }
 
     if (ch === '[') {
-      inCharClass = true
+      charClass.active = true
+      charClass.first = true
+      charClass.lastToken = 'none'
+      charClass.pendingDash = false
+      charClass.dashLeftShorthand = false
+      if (source[i + 1] === '^') {
+        out += '[^'
+        i += 1
+        continue
+      }
       out += ch
       continue
     }
@@ -229,10 +380,26 @@ export function sanitizeRe2Pattern(source: string): string | undefined {
       continue
     }
 
+    // Go RE2 量词重复上限为 1000（超出时 regexp.Compile 直接报错）
+    if (ch === '{') {
+      const quant = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(i))
+      if (quant) {
+        const min = Number(quant[1])
+        if (!Number.isSafeInteger(min) || min > RE2_MAX_REPEAT) return undefined
+        if (quant[2] !== undefined && quant[2].length > 0) {
+          const max = Number(quant[2])
+          if (!Number.isSafeInteger(max) || max > RE2_MAX_REPEAT || max < min) return undefined
+        }
+        out += quant[0]
+        i += quant[0].length - 1
+        continue
+      }
+    }
+
     out += ch
   }
 
-  if (inCharClass || parenDepth !== 0) return undefined
+  if (charClass.active || parenDepth !== 0) return undefined
   return out
 }
 
@@ -244,12 +411,29 @@ interface ExpandContext {
 }
 
 function resolveLocalPointer(root: JsonRecord, ref: string): unknown {
+  if (ref === '#') return root
   if (!ref.startsWith('#/')) return undefined
-  const segments = ref.slice(2).split('/').map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
+  const rawSegments = ref.slice(2).split('/')
+  const segments: string[] = []
+  for (const part of rawSegments) {
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(part)
+    } catch {
+      return undefined
+    }
+    segments.push(decoded.replace(/~1/g, '/').replace(/~0/g, '~'))
+  }
   let current: unknown = root
   for (let i = 0; i < segments.length; i += 1) {
-    if (!isRecord(current)) return undefined
     const seg = segments[i]!
+    if (Array.isArray(current) && /^(?:0|[1-9]\d*)$/.test(seg)) {
+      const idx = Number(seg)
+      if (idx >= current.length) return undefined
+      current = current[idx]
+      continue
+    }
+    if (!isRecord(current)) return undefined
     if (!Object.hasOwn(current, seg)) return undefined
     current = current[seg]
     if (POINTER_MAP_KEYWORDS.has(seg) && i === segments.length - 1) return undefined
@@ -297,12 +481,29 @@ function summarizeVariant(node: unknown): string {
   return 'any'
 }
 
-function mergeAllOfBranches(branches: readonly JsonRecord[]): JsonRecord {
+const ALLOF_HANDLED_KEYS = new Set<string>([
+  'description',
+  'type',
+  'properties',
+  'required',
+  'patternProperties',
+  'dependentSchemas',
+  'items',
+  'additionalProperties',
+  'allOf',
+  ...NUMBER_BOUNDS,
+])
+
+function mergeAllOfBranches(branches: readonly JsonRecord[], depth = 0): JsonRecord {
   const merged: JsonRecord = {}
   const descriptions: string[] = []
   const mergedProps: JsonRecord = {}
+  const mergedPatternProps: JsonRecord = {}
+  const mergedDepSchemas: JsonRecord = {}
   const mergedRequired = new Set<string>()
   let hasProps = false
+  let hasPatternProps = false
+  let hasDepSchemas = false
 
   for (const branch of branches) {
     if (typeof branch.description === 'string' && branch.description.trim()) {
@@ -315,7 +516,34 @@ function mergeAllOfBranches(branches: readonly JsonRecord[]): JsonRecord {
     if (isRecord(branch.properties)) {
       hasProps = true
       for (const [k, v] of Object.entries(branch.properties)) {
-        mergedProps[k] = v
+        const prev = mergedProps[k]
+        if (isRecord(prev) && isRecord(v) && depth < MAX_DEPTH) {
+          mergedProps[k] = mergeAllOfBranches([prev, v], depth + 1)
+        } else if (prev === undefined) {
+          mergedProps[k] = v
+        }
+      }
+    }
+    if (isRecord(branch.patternProperties)) {
+      hasPatternProps = true
+      for (const [k, v] of Object.entries(branch.patternProperties)) {
+        const prev = mergedPatternProps[k]
+        if (isRecord(prev) && isRecord(v) && depth < MAX_DEPTH) {
+          mergedPatternProps[k] = mergeAllOfBranches([prev, v], depth + 1)
+        } else if (prev === undefined) {
+          mergedPatternProps[k] = v
+        }
+      }
+    }
+    if (isRecord(branch.dependentSchemas)) {
+      hasDepSchemas = true
+      for (const [k, v] of Object.entries(branch.dependentSchemas)) {
+        const prev = mergedDepSchemas[k]
+        if (isRecord(prev) && isRecord(v) && depth < MAX_DEPTH) {
+          mergedDepSchemas[k] = mergeAllOfBranches([prev, v], depth + 1)
+        } else if (prev === undefined) {
+          mergedDepSchemas[k] = v
+        }
       }
     }
     if (Array.isArray(branch.required)) {
@@ -323,17 +551,19 @@ function mergeAllOfBranches(branches: readonly JsonRecord[]): JsonRecord {
         if (typeof r === 'string') mergedRequired.add(r)
       }
     }
-    if (branch.items !== undefined && merged.items === undefined) {
-      merged.items = branch.items
+    if (branch.items !== undefined) {
+      if (merged.items === undefined) {
+        merged.items = branch.items
+      } else if (isRecord(merged.items) && isRecord(branch.items) && depth < MAX_DEPTH) {
+        merged.items = mergeAllOfBranches([merged.items, branch.items], depth + 1)
+      }
     }
-    if (branch.enum !== undefined && merged.enum === undefined) {
-      merged.enum = branch.enum
-    }
-    if (branch.pattern !== undefined && merged.pattern === undefined) {
-      merged.pattern = branch.pattern
-    }
-    if (branch.additionalProperties !== undefined && merged.additionalProperties === undefined) {
-      merged.additionalProperties = branch.additionalProperties
+    if (branch.additionalProperties !== undefined) {
+      if (merged.additionalProperties === undefined) {
+        merged.additionalProperties = branch.additionalProperties
+      } else if (isRecord(merged.additionalProperties) && isRecord(branch.additionalProperties) && depth < MAX_DEPTH) {
+        merged.additionalProperties = mergeAllOfBranches([merged.additionalProperties, branch.additionalProperties], depth + 1)
+      }
     }
     for (const bound of NUMBER_BOUNDS) {
       const val = branch[bound]
@@ -347,11 +577,25 @@ function mergeAllOfBranches(branches: readonly JsonRecord[]): JsonRecord {
         merged[bound] = Math.min(prev, val)
       }
     }
+    // 保留其余所有合法关键字（format、default、multipleOf、uniqueItems、anyOf、oneOf、prefixItems、enum、pattern 等）
+    for (const [key, val] of Object.entries(branch)) {
+      if (val === undefined || ALLOF_HANDLED_KEYS.has(key) || DECORATIVE_KEYWORDS.has(key)) continue
+      if (key === '$defs' || key === 'definitions' || key === '$ref') continue
+      if (!Object.hasOwn(merged, key)) {
+        merged[key] = val
+      }
+    }
   }
 
   if (hasProps) {
     merged.type = merged.type ?? 'object'
     merged.properties = mergedProps
+  }
+  if (hasPatternProps) {
+    merged.patternProperties = mergedPatternProps
+  }
+  if (hasDepSchemas) {
+    merged.dependentSchemas = mergedDepSchemas
   }
   if (mergedRequired.size > 0) {
     merged.required = [...mergedRequired]
@@ -375,35 +619,50 @@ function expandNode(
     return { ...(typeof raw.type === 'string' ? { type: raw.type } : {}), description: 'Schema depth limit reached.' }
   }
 
-  // 解析本地 $ref
-  if (typeof raw.$ref === 'string' && raw.$ref.startsWith('#/')) {
+  // 解析本地 $ref（含根自引用 "#"；无法解析时绝不在输出中残留悬空 $ref）
+  if (typeof raw.$ref === 'string') {
     const ref = raw.$ref
-    if (visiting.has(ref) || ctx.inlinedNodes >= MAX_INLINED_NODES) {
-      const fallback: JsonRecord = { description: 'Recursive schema; follow the tool argument contract.' }
-      if (typeof raw.description === 'string' && raw.description.trim()) {
-        fallback.description = raw.description.trim()
+    if (ref === '#' || ref.startsWith('#/')) {
+      if (visiting.has(ref) || ctx.inlinedNodes >= MAX_INLINED_NODES) {
+        const fallback: JsonRecord = {}
+        if (typeof raw.description === 'string' && raw.description.trim()) {
+          fallback.description = raw.description.trim()
+        } else if (ref !== '#') {
+          fallback.description = 'Recursive schema; follow the tool argument contract.'
+        }
+        return fallback
       }
-      return fallback
-    }
-    const target = resolveLocalPointer(ctx.root, ref)
-    if (isRecord(target)) {
-      ctx.inlinedNodes += 1
-      const nextVisiting = new Set(visiting)
-      nextVisiting.add(ref)
-      const sibling: JsonRecord = {}
-      for (const [k, v] of Object.entries(raw)) {
-        if (k === '$ref') continue
-        sibling[k] = v
+      const target = resolveLocalPointer(ctx.root, ref)
+      if (typeof target === 'boolean') {
+        const boolExpanded = expandNode(target, ctx, depth + 1, visiting) as JsonRecord
+        const sibling: JsonRecord = {}
+        for (const [k, v] of Object.entries(raw)) {
+          if (k === '$ref') continue
+          sibling[k] = v
+        }
+        if (Object.keys(sibling).length === 0) return boolExpanded
+        const expandedSibling = expandNode(sibling, ctx, depth + 1, visiting)
+        return isRecord(expandedSibling) ? { ...boolExpanded, ...expandedSibling } : boolExpanded
       }
-      const combined = Object.keys(sibling).length > 0 ? { ...target, ...sibling } : target
-      return expandNode(combined, ctx, depth + 1, nextVisiting)
+      if (isRecord(target)) {
+        ctx.inlinedNodes += 1
+        const nextVisiting = new Set(visiting)
+        nextVisiting.add(ref)
+        const sibling: JsonRecord = {}
+        for (const [k, v] of Object.entries(raw)) {
+          if (k === '$ref') continue
+          sibling[k] = v
+        }
+        const combined = Object.keys(sibling).length > 0 ? { ...target, ...sibling } : target
+        return expandNode(combined, ctx, depth + 1, nextVisiting)
+      }
     }
   }
 
   const out: JsonRecord = {}
   for (const [key, value] of Object.entries(raw)) {
     if (DECORATIVE_KEYWORDS.has(key)) continue
-    if (key === '$defs' || key === 'definitions') continue
+    if (key === '$defs' || key === 'definitions' || key === '$ref') continue
     if (key === 'properties' && isRecord(value)) {
       const props: JsonRecord = {}
       for (const [propName, propSchema] of Object.entries(value)) {
@@ -496,7 +755,7 @@ function expandNode(
     delete out.allOf
     if (branches.length > 0) {
       const baseWithoutAllOf: JsonRecord = { ...out }
-      const merged = mergeAllOfBranches([...branches, baseWithoutAllOf])
+      const merged = mergeAllOfBranches([baseWithoutAllOf, ...branches])
       for (const k of Object.keys(out)) delete out[k]
       Object.assign(out, merged)
     }
@@ -521,6 +780,9 @@ function expandNode(
       } else if (Array.isArray(sole.type)) {
         const list = sole.type.filter((t): t is string => typeof t === 'string')
         merged.type = list.includes('null') ? list : [...list, 'null']
+      }
+      if (Array.isArray(merged.enum) && !merged.enum.includes(null)) {
+        merged.enum = [...merged.enum, null]
       }
       if (ownDesc) merged.description = ownDesc
       for (const k of Object.keys(out)) delete out[k]
@@ -655,7 +917,7 @@ function ensureArrayItemsWalk(node: unknown): void {
 export function sanitizeToolParameters(parameters: ToolSchema['parameters']): ToolSchema['parameters'] {
   if (!isRecord(parameters)) return parameters
   const ctx: ExpandContext = { root: parameters, inlinedNodes: 0 }
-  const expanded = expandNode(parameters, ctx, 0, new Set())
+  const expanded = expandNode(parameters, ctx, 0, new Set(['#']))
   if (!isRecord(expanded)) return parameters
   ensureArrayItemsWalk(expanded)
   return expanded as ToolSchema['parameters']

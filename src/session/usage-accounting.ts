@@ -261,9 +261,7 @@ export class TurnUsageAccounting {
     } else if (sample.executionId) {
       if (this.#isPriorExecution?.(sample.executionId)) return false
       if (
-        sample.generatorIndex !== undefined
-        && sample.generatorIndex > 0
-        && sample.startTimeMs !== undefined
+        sample.startTimeMs !== undefined
         && sample.startTimeMs < this.#turnStartedAtMs - TURN_START_CLOCK_SKEW_MS
       ) {
         return false

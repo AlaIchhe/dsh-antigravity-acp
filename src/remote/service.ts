@@ -3,6 +3,7 @@
  *
  * 注意：Cordis Service 方法经 Proxy 调度，成员字段必须使用 TS `private` 而非 ES `#private`。
  */
+import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol'
@@ -138,6 +139,8 @@ export interface AntigravityRemoteOptions {
   resolveCli?: () => { run: CliRun; cliPath: string } | undefined
   /** 从活跃 ACP `session/new` 的 `_meta.antigravity.tier.name` 补齐 `agy usage --json` 缺失的套餐名。 */
   readPlanName?: (accountId: string) => string | undefined
+  /** 可选自定义按目录存储互斥锁；默认使用模块共享锁，与后台一次性会话清理串行互斥。 */
+  storageLock?: StorageDirLock
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
 
@@ -155,15 +158,75 @@ interface StorageLockEntry {
   maintenanceCount: number
 }
 
+function normalizeStorageLockKey(dir: string | undefined): string {
+  const trimmed = dir?.trim()
+  return trimmed ? resolve(trimmed) : '__system__'
+}
+
+export interface StorageDirLock {
+  /** 独占串行执行指定账号目录的存储写操作（compact / clean / 后台一次性会话清理）。 */
+  runExclusive<T>(dir: string | undefined, fn: () => Promise<T>): Promise<T>
+  /** 内部/读取侧访问目录锁条目（供 getStorageStats 等待写操作并单飞）。 */
+  lockFor(dir: string | undefined): StorageLockEntry
+  prune(dir: string | undefined, lock: StorageLockEntry): void
+}
+
+/** 创建按账号存储目录串行互斥的锁容器（写操作之间严格串行，读写互斥且读可单飞）。 */
+export function createStorageDirLock(): StorageDirLock {
+  const locks = new Map<string, StorageLockEntry>()
+  const lockFor = (dir: string | undefined): StorageLockEntry => {
+    const key = normalizeStorageLockKey(dir)
+    let lock = locks.get(key)
+    if (!lock) {
+      lock = { maintenanceTail: Promise.resolve(), maintenanceCount: 0 }
+      locks.set(key, lock)
+    }
+    return lock
+  }
+  const prune = (dir: string | undefined, lock: StorageLockEntry): void => {
+    const key = normalizeStorageLockKey(dir)
+    if (lock.maintenanceCount === 0 && !lock.statsInflight && locks.get(key) === lock) {
+      locks.delete(key)
+    }
+  }
+  const runExclusive = async <T>(dir: string | undefined, fn: () => Promise<T>): Promise<T> => {
+    const lock = lockFor(dir)
+    const previous = lock.maintenanceTail
+    let release!: () => void
+    const current = new Promise<void>((resolveLock) => { release = resolveLock })
+    const nextTail = previous.then(() => current)
+    lock.maintenanceTail = nextTail
+    lock.maintenanceCount += 1
+    try {
+      await previous
+      if (lock.statsInflight) await lock.statsInflight.catch(() => undefined)
+      return await fn()
+    } finally {
+      lock.maintenanceCount -= 1
+      release()
+      prune(dir, lock)
+    }
+  }
+  return { runExclusive, lockFor, prune }
+}
+
+const defaultStorageDirLock = createStorageDirLock()
+
+/** 跨模块共享的按目录存储互斥入口：让后台 `agy conversations clean` 与用户手动维护/统计严格互斥。 */
+export function withStorageDirLock<T>(dir: string | undefined, fn: () => Promise<T>): Promise<T> {
+  return defaultStorageDirLock.runExclusive(dir, fn)
+}
+
 export class AntigravityRemoteService extends TypertRemoteService {
   private readonly _entries = new Map<string, QuotaCacheEntry>()
-  private readonly _storageLocks = new Map<string, StorageLockEntry>()
+  private readonly _storageLock: StorageDirLock
   private _installInflight: Promise<InstallCliResult> | undefined
   private readonly _options: AntigravityRemoteOptions
 
   constructor(ctx: Context, options: AntigravityRemoteOptions) {
     super(ctx, REMOTE_SERVICE_NAME)
     this._options = options
+    this._storageLock = options.storageLock ?? defaultStorageDirLock
     const unsub = options.accounts.subscribe((event) => {
       if (event.kind === 'remove' || event.kind === 'login') {
         this.invalidateQuotaCache(event.accountId)
@@ -245,6 +308,10 @@ export class AntigravityRemoteService extends TypertRemoteService {
   /* ── CLI 会话磁盘存储统计与维护 RPC ──────────────────────────────── */
 
   async getStorageStats(): Promise<StorageStatsResult> {
+    return this.getStorageStatsInternal(0)
+  }
+
+  private async getStorageStatsInternal(depth: number): Promise<StorageStatsResult> {
     const cli = this._options.resolveCli?.()
     if (!cli) {
       return { status: 'error', count: 0, totalSize: '0 B', message: '未找到官方 agy CLI' }
@@ -260,16 +327,31 @@ export class AntigravityRemoteService extends TypertRemoteService {
         message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
       }
     }
-    let lock = this.storageLockFor(account.id)
+    const cliHome = account.system ? undefined : account.home
+    let lock = this._storageLock.lockFor(cliHome)
     // 若同账号正在执行维护写操作，先等维护完成再读，避免与 compact/clean 争抢 SQLite 会话库。
     while (lock.maintenanceCount > 0) {
       await lock.maintenanceTail
-      lock = this.storageLockFor(account.id)
+      // 等待维护锁期间用户可能已切换活跃账号：复核一次并按最新活跃账号查询（限重试 1 次）。
+      try {
+        const current = this.resolveAccount()
+        if (current.id !== account.id) {
+          if (depth < 1) return this.getStorageStatsInternal(depth + 1)
+          break
+        }
+      } catch (error) {
+        return {
+          status: 'error',
+          count: 0,
+          totalSize: '0 B',
+          message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+        }
+      }
+      lock = this._storageLock.lockFor(cliHome)
     }
     if (lock.statsInflight) return lock.statsInflight
     const run = (async (): Promise<StorageStatsResult> => {
       try {
-        const cliHome = account.system ? undefined : account.home
         const summary = await fetchAgyConversationsSummary(cli.run, cli.cliPath, cliHome)
         return {
           status: 'ok',
@@ -291,7 +373,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
       return await run
     } finally {
       if (lock.statsInflight === run) lock.statsInflight = undefined
-      this.pruneStorageLock(account.id, lock)
+      this._storageLock.prune(cliHome, lock)
     }
   }
 
@@ -312,28 +394,21 @@ export class AntigravityRemoteService extends TypertRemoteService {
         message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
       }
     }
-    const lock = this.storageLockFor(account.id)
-    const previous = lock.maintenanceTail
-    let release!: () => void
-    const current = new Promise<void>((resolve) => { release = resolve })
-    const nextTail = previous.then(() => current)
-    lock.maintenanceTail = nextTail
-    lock.maintenanceCount += 1
+    const cliHome = account.system ? undefined : account.home
     try {
-      await previous
-      if (lock.statsInflight) await lock.statsInflight.catch(() => undefined)
-      const cliHome = account.system ? undefined : account.home
-      const outcome = await maintainAgyConversations(cli.run, cli.cliPath, parsed.action, cliHome)
-      this._options.log?.info(
-        `antigravity-acp: 会话存储维护完成（action=${parsed.action}，账号=${account.id}，剩余=${outcome.summary.count}/${outcome.summary.totalSize}）`,
-      )
-      return {
-        status: 'ok',
-        count: outcome.summary.count,
-        totalSize: outcome.summary.totalSize,
-        ...(outcome.summary.backupsSize ? { backupsSize: outcome.summary.backupsSize } : {}),
-        message: outcome.detail,
-      }
+      return await this._storageLock.runExclusive(cliHome, async () => {
+        const outcome = await maintainAgyConversations(cli.run, cli.cliPath, parsed.action, cliHome)
+        this._options.log?.info(
+          `antigravity-acp: 会话存储维护完成（action=${parsed.action}，账号=${account.id}，剩余=${outcome.summary.count}/${outcome.summary.totalSize}）`,
+        )
+        return {
+          status: 'ok',
+          count: outcome.summary.count,
+          totalSize: outcome.summary.totalSize,
+          ...(outcome.summary.backupsSize ? { backupsSize: outcome.summary.backupsSize } : {}),
+          message: outcome.detail,
+        }
+      })
     } catch (error) {
       return {
         status: 'error',
@@ -341,16 +416,16 @@ export class AntigravityRemoteService extends TypertRemoteService {
         totalSize: '0 B',
         message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
       }
-    } finally {
-      lock.maintenanceCount -= 1
-      release()
-      this.pruneStorageLock(account.id, lock)
     }
   }
 
   /* ── 套餐额度 RPC ────────────────────────────────────────────────── */
 
   async readQuota(request?: ReadQuotaRequest): Promise<QuotaSnapshot> {
+    return this.readQuotaInternal(request, 0)
+  }
+
+  private async readQuotaInternal(request: ReadQuotaRequest | undefined, depth: number): Promise<QuotaSnapshot> {
     const parsed = parseReadQuotaRequest(request)
     const requestedId = parsed?.accountId
     const account = this.resolveAccount(requestedId)
@@ -361,23 +436,22 @@ export class AntigravityRemoteService extends TypertRemoteService {
       const existing = entry.inflight
       if (!force || entry.inflightForced) {
         const result = await existing
-        return this.finalizeQuota(result, parsed, requestedId, account.id)
+        return this.finalizeQuota(result, parsed, requestedId, account.id, account.revision, depth)
       }
       await existing.catch(() => undefined)
     }
 
-    const run = this.fetchQuotaForAccount(account, entry, force)
-    entry.inflight = run
-    entry.inflightForced = force
-    try {
-      const result = await run
-      return await this.finalizeQuota(result, parsed, requestedId, account.id)
-    } finally {
+    let run!: Promise<QuotaSnapshot>
+    run = this.fetchQuotaForAccount(account, entry, force).finally(() => {
       if (entry.inflight === run) {
         entry.inflight = undefined
         entry.inflightForced = false
       }
-    }
+    })
+    entry.inflight = run
+    entry.inflightForced = force
+    const result = await run
+    return this.finalizeQuota(result, parsed, requestedId, account.id, account.revision, depth)
   }
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
@@ -406,29 +480,27 @@ export class AntigravityRemoteService extends TypertRemoteService {
     return entry
   }
 
-  private storageLockFor(accountId: string): StorageLockEntry {
-    let lock = this._storageLocks.get(accountId)
-    if (!lock) {
-      lock = { maintenanceTail: Promise.resolve(), maintenanceCount: 0 }
-      this._storageLocks.set(accountId, lock)
-    }
-    return lock
-  }
-
-  private pruneStorageLock(accountId: string, lock: StorageLockEntry): void {
-    if (lock.maintenanceCount === 0 && !lock.statsInflight && this._storageLocks.get(accountId) === lock) {
-      this._storageLocks.delete(accountId)
-    }
-  }
-
   private async finalizeQuota(
     result: QuotaSnapshot,
     request: ReadQuotaRequest | undefined,
     requestedId: string | undefined,
     accountId: string,
+    accountRevision: number,
+    depth: number,
   ): Promise<QuotaSnapshot> {
-    if (requestedId === undefined && this._options.accounts.active().id !== accountId) {
-      return this.readQuota(request)
+    if (requestedId === undefined) {
+      const active = this._options.accounts.active()
+      if ((active.id !== accountId || active.revision !== accountRevision) && depth < 2) {
+        return this.readQuotaInternal(request, depth + 1)
+      }
+    } else {
+      const resolved = this._options.accounts.resolve(requestedId)
+      if (!resolved) {
+        throw new Error('账号不存在或已删除')
+      }
+      if (resolved.revision !== accountRevision && depth < 2) {
+        return this.readQuotaInternal(request, depth + 1)
+      }
     }
     const plan = result.status === 'ok' && !result.plan
       ? this._options.readPlanName?.(accountId)
@@ -470,13 +542,15 @@ export class AntigravityRemoteService extends TypertRemoteService {
       const cliHome = account.system ? undefined : account.home
       const freshQuota = await fetchAgyUsage(cli.run, cli.cliPath, cliHome)
 
-      entry.revision = account.revision
-      if (freshQuota.status === 'ok') {
-        entry.quota = freshQuota
-        entry.quotaAt = now
-      } else if (!sameRevision || !entry.quota || entry.quota.status !== 'ok') {
-        entry.quota = freshQuota
-        delete entry.quotaAt
+      if (entry.revision === undefined || account.revision >= entry.revision) {
+        entry.revision = account.revision
+        if (freshQuota.status === 'ok') {
+          entry.quota = freshQuota
+          entry.quotaAt = now
+        } else if (!sameRevision || !entry.quota || entry.quota.status !== 'ok') {
+          entry.quota = freshQuota
+          delete entry.quotaAt
+        }
       }
 
       return freshQuota

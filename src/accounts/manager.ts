@@ -85,6 +85,7 @@ interface ActiveLogin {
 
 interface PendingLoginStart {
   readonly target: LoginTarget
+  readonly abort: AbortController
   cancelled: boolean
 }
 
@@ -209,6 +210,7 @@ export class AccountsManager {
     }
     if (!this.authDriver) {
       this.systemProbedReady = filePresent
+      if (!filePresent) this.systemEmail = undefined
       return filePresent
     }
     if (!force && this.systemCheckedAt > 0 && this.now() - this.systemCheckedAt < SYSTEM_PROBE_CACHE_MS) {
@@ -218,8 +220,13 @@ export class AccountsManager {
     const probe = (async () => {
       try {
         const outcome = await this.authDriver!.probeAccountStatus({})
-        this.systemProbedReady = outcome.signedIn || hasIsolatedStoreFile(this.homeDir)
-        if (outcome.email) this.systemEmail = outcome.email
+        const hasStore = hasIsolatedStoreFile(this.homeDir)
+        this.systemProbedReady = outcome.signedIn || hasStore
+        if (outcome.email) {
+          this.systemEmail = outcome.email
+        } else if (!outcome.signedIn && !hasStore) {
+          this.systemEmail = undefined
+        }
       } catch (error) {
         this.log?.warn?.('antigravity-acp: 系统账号登录态探测失败', error)
         this.systemProbedReady = hasIsolatedStoreFile(this.homeDir)
@@ -286,6 +293,7 @@ export class AccountsManager {
   }
 
   async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string }): Promise<AccountActionResult> {
+    this.syncFromDisk()
     if (this.disposed) throw new Error('账号服务已卸载')
     if (this.login || this.startingLogin || this.importing) {
       throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录')
@@ -312,7 +320,7 @@ export class AccountsManager {
     const workDir = target.staging as string
     // 在首个 await 前同步占位，杜绝并发 startLogin / importRefreshToken 双开登录进程，
     // 并让启动等待期间的 cancelLogin / remove / dispose 能可靠中止后续流程。
-    const pendingStart: PendingLoginStart = { target, cancelled: false }
+    const pendingStart: PendingLoginStart = { target, abort: new AbortController(), cancelled: false }
     this.startingLogin = pendingStart
     this.setAuth({ phase: 'preparing', message: '正在启动官方 agy 登录流程…', accountId: target.id, startedAt: this.now() })
 
@@ -322,7 +330,11 @@ export class AccountsManager {
       ensureAccountSubdirs(workDir)
       beforeStore = snapshotIsolatedStoreFiles(workDir)
       markIsolationUnverified(workDir)
-      session = await driver.startInteractiveLogin({ accountDir: workDir, timeoutMs: this.loginTimeoutMs })
+      session = await driver.startInteractiveLogin({
+        accountDir: workDir,
+        timeoutMs: this.loginTimeoutMs,
+        signal: pendingStart.abort.signal,
+      })
     } catch (error) {
       if (this.startingLogin === pendingStart) this.startingLogin = undefined
       void this.removePathQuietly(target.staging)
@@ -533,6 +545,7 @@ export class AccountsManager {
     if (starting) {
       starting.cancelled = true
       this.startingLogin = undefined
+      starting.abort.abort()
       void this.removePathQuietly(starting.target.staging)
       this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: starting.target.id })
       return { snapshot: this.snapshot(), message: '已取消登录' }
@@ -577,6 +590,7 @@ export class AccountsManager {
       const starting = this.startingLogin
       starting.cancelled = true
       this.startingLogin = undefined
+      starting.abort.abort()
       stagingToClean = starting.target.staging
       this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id })
     } else if (this.importing?.target.id === id) {
@@ -606,6 +620,7 @@ export class AccountsManager {
     this.startingLogin = undefined
     if (starting) {
       starting.cancelled = true
+      starting.abort.abort()
       await this.removePathQuietly(starting.target.staging)
     }
     const active = this.login

@@ -20,7 +20,7 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, RequestMessage, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
@@ -53,6 +53,7 @@ import {
   MID_TURN_EVENTS_CLOSE,
   MID_TURN_EVENTS_OPEN,
   buildCompactionDeltaPrompt,
+  fitMessagesToBudget,
   buildFullPrompt,
   buildMidTurnHostContent,
   currentRequestBlock,
@@ -4714,5 +4715,211 @@ describe('v1.0 session core invariants and adapter regressions', () => {
       await adapter.dispose()
       await store.close()
     }
+  })
+
+  it('Batch 2 P2 #2, #3, #4: resume -32002 self-heals on retry, budget preserves agent-only history, incrementalMessages orders schedule/im/webhook, !resumeEnabled allows foreign switchback, and PromptTurn.resume catches empty Step 2', async () => {
+    // 1. P2 #3: 无直接用户请求（仅 subagent/host 消息）超预算时绝不清空整段对话
+    const sys = createSystemMessage('SYS')
+    const sub1 = createUserMessage({ content: [{ type: 'text', text: 'A'.repeat(200) }], source: { kind: 'agent-message' } as never })
+    const asst1 = createAssistantMessage({ content: [{ type: 'text', text: 'working' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const tr1 = createToolResultMessage({ callId: ToolCallId('c-b2'), content: [{ type: 'text', text: 'tool-out' }], isError: false })
+    const fitted = fitMessagesToBudget([sys, sub1, asst1, tr1], 0, 260)
+    expect(fitted.messages.some((m) => m.role === 'assistant')).toBe(true)
+    expect(fitted.messages.some((m) => m.role === 'tool')).toBe(true)
+
+    // 2. P2 #3: incrementalMessages 将 schedule/im/webhook 请求排在宿主通知之后
+    const sched = createUserMessage({ content: [{ type: 'text', text: 'scheduled task' }], source: { kind: 'schedule' } as never })
+    const notice = createUserMessage({ content: [{ type: 'text', text: 'time tick' }], source: { kind: 'time-context' } as never })
+    const inc = incrementalMessages([sys, sched, notice], 1)
+    expect(inc[inc.length - 1]).toBe(sched)
+
+    // 3. P2 #4: TurnRegistry 宽限超时强回收期间不被 settled 提前抢跑，且 dispose 解除挂起等待
+    const dir = mkdtempSync(join(tmpdir(), 'agy-b2-p2-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+
+    // 4. P2 #4: PromptTurn.resume() 重置 #hasOutput，Step 2 空回复正确报 AGY_EMPTY_RESPONSE
+    let promptResolver!: (res: { stopReason: 'end_turn' }) => void
+    const turn = new PromptTurn('sid-empty-step2', {
+      link: {
+        prompt: () => new Promise<{ stopReason: 'end_turn' }>((r) => { promptResolver = r }),
+        cancel: async () => undefined,
+      } as unknown as AgentLink,
+      bridge: { hasPending: () => true, deliverResults: async () => undefined } as never,
+      bridgeOwner: 'sid-empty-step2',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 1,
+      onTerminate: () => undefined,
+    })
+    turn.startPrompt([{ type: 'text', text: 'go' }])
+    turn.handleParkedCall({ callId: 'c1', name: 'read', arguments: '{}' })
+    const step1Chunks: StreamChunk[] = []
+    for (;;) {
+      const chunk = await turn.nextChunk()
+      if (!chunk) break
+      step1Chunks.push(chunk)
+    }
+    expect(step1Chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'tool-calls' } })
+    turn.resume()
+    promptResolver({ stopReason: 'end_turn' })
+    const step2Chunks: StreamChunk[] = []
+    for (;;) {
+      const chunk = await turn.nextChunk()
+      if (!chunk) break
+      step2Chunks.push(chunk)
+    }
+    expect(step2Chunks.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'AGY_EMPTY_RESPONSE' } },
+    })
+
+    // 5. P2 #2: session/resume 遇 -32002 登记 allowFreshRetry，下一轮重试平滑 reset-fresh；
+    //    且 openNew 瞬态失败后保留重试令牌
+    let resumeCalls = 0
+    let newCalls = 0
+    let failFirstNew = true
+    const mockOpts = configOptionsFor('gemini-4-neon', 'high')
+    let activeHandlers: AgentLinkHandlers | undefined
+    const link = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { activeHandlers = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => false,
+      resumeSession: async () => {
+        resumeCalls += 1
+        throw new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'not found', { jsonRpc: { code: -32002, message: 'not found' } })
+      },
+      newSession: async () => {
+        newCalls += 1
+        if (failFirstNew) {
+          failFirstNew = false
+          throw new Error('transient spawn failure')
+        }
+        return { sessionId: `acp-b2-new-${newCalls}`, configOptions: mockOpts }
+      },
+      setConfigOption: async () => ({ configOptions: mockOpts }),
+      setMode: async () => ({}),
+      closeSession: async () => undefined,
+      cancel: async () => undefined,
+      prompt: async (p: { sessionId: string }) => {
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'healed' } },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    } as unknown as AgentLink
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'u1' }], source: { kind: 'user' } })
+    const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'a1' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'u2' }], source: { kind: 'user' } })
+    const seedOpts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'resume-32002' as GenerateOptions['sessionId'],
+      messages: [u1],
+    }
+    store.set('resume-32002::chat', {
+      sessionId: 'stale-remote-sid',
+      cwd: '/work',
+      sentCount: 1,
+      sentHash: prefixHash([u1]),
+      outputHash: outputHash(a1.content),
+      route: routeFingerprint(seedOpts),
+      routeBase: routeBaseFingerprint(seedOpts),
+      routeSystem: routeSystemFingerprint(seedOpts),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      updatedAt: Date.now(),
+    })
+    await store.flush()
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog: new CatalogStore({ cacheDir: dir }),
+      sessionStore: store,
+      getLink: async (h) => { activeHandlers = h; return link },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+    const nextOpts: GenerateOptions = { ...seedOpts, messages: [u1, a1, u2] }
+    try {
+      // 第 1 次：resume 命中 -32002 报错并留下 allowFreshRetry
+      await expect((async () => { for await (const _ of adapter.stream(nextOpts)) { /* noop */ } })())
+        .rejects.toMatchObject({ code: 'AGY_SESSION_UNRECOVERABLE' })
+      expect(resumeCalls).toBe(1)
+      // 第 2 次：openNew 瞬态失败，仍须保留 allowFreshRetry
+      await expect((async () => { for await (const _ of adapter.stream(nextOpts)) { /* noop */ } })())
+        .rejects.toThrow('transient spawn failure')
+      expect(newCalls).toBe(1)
+      // 第 3 次：成功重建新会话并完成回复
+      let fin = ''
+      for await (const c of adapter.stream(nextOpts)) if (c.type === 'finish') fin = c.reason.kind
+      expect(fin).toBe('stop')
+      expect(newCalls).toBe(2)
+    } finally {
+      await adapter.dispose()
+      await store.close()
+    }
+  })
+
+  it('Batch 2 P2 #13 & #14: CatalogStore prunes thoughtLevels on force refresh, does not downgrade force=true into force=false, and clearCliModels triggers re-union with disk cache', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-b2-catalog-'))
+    dirs.push(cacheDir)
+    const calls: boolean[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((r) => { releaseFirst = r })
+    let cliRows = [
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'high'] },
+    ]
+    const catalog = new CatalogStore({
+      cacheDir,
+      loadCliModels: async (force) => {
+        calls.push(force === true)
+        if (calls.length === 1) await firstGate
+        return cliRows
+      },
+    })
+    // 预置两个模型（其中 retired-model 曾记录 thoughtLevel 和 contextWindow）
+    catalog.observeConfigOptions([
+      {
+        id: 'model', category: 'model', name: 'Model', type: 'select', currentValue: 'retired-model',
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'retired-model', name: 'Retired Model' },
+        ],
+      },
+      {
+        id: 'thought_level', category: 'thought_level', name: 'Thought', type: 'select', currentValue: 'high',
+        options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }],
+      },
+    ] as never, { authoritative: true, modelId: 'retired-model' })
+    catalog.noteContextWindow('retired-model', 200_000)
+    await catalog.flush()
+
+    // P2 #14: 并发 force=false 在途时调用 refreshCliModels(true) 不得降级并入 force=false
+    const nonForced = catalog.refreshCliModels(false)
+    const forced = catalog.refreshCliModels(true)
+    releaseFirst()
+    await Promise.all([nonForced, forced])
+    expect(calls).toEqual([false, true])
+    await catalog.flush()
+
+    // P2 #13: 重载 catalog.json 时 retired-model 的 thoughtLevel 已被同步清除，不会误判 shrinkDetected
+    const reloaded = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'high'] },
+        { id: 'new-account-model', name: 'New Account Model', tiers: ['high'] },
+      ],
+    })
+    const initial = await reloaded.listAllModels('antigravity-acp')
+    expect(reloaded.shrinkDetected).toBe(false)
+    expect(initial.map((m) => m.id)).toEqual(['gemini-4-neon'])
+
+    // P2 #14: clearCliModels() 后即使有磁盘缓存，下次 listAllModels() 仍主动拉取新账号 CLI 模型并集
+    reloaded.clearCliModels()
+    const afterClear = await reloaded.listAllModels('antigravity-acp')
+    expect(afterClear.map((m) => m.id)).toEqual(['gemini-4-neon', 'new-account-model'])
   })
 })

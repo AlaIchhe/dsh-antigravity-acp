@@ -224,9 +224,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const accountKey = `${account?.id ?? ''}:${account?.revision ?? 0}`
     let inflight = this.#discoverInflight?.accountKey === accountKey ? this.#discoverInflight : undefined
     if (!inflight) {
+      if (this.#discoverInflight) {
+        this.#discoverInflight.abort.abort(new Error('账号已切换，中止旧账号模型目录探针'))
+      }
       const abort = new AbortController()
       let entry!: InflightDiscovery
-      const promise = this.#runDiscoverModels(account, abort.signal).finally(() => {
+      const promise = this.#runDiscoverModels(account, accountKey, abort.signal).finally(() => {
         if (this.#discoverInflight === entry) this.#discoverInflight = undefined
       })
       void promise.catch(() => undefined)
@@ -247,6 +250,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   async #runDiscoverModels(
     account: AdapterAccountRef | undefined,
+    accountKey: string,
     signal: AbortSignal,
   ): Promise<readonly LlmModelInfo[]> {
     if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
@@ -262,18 +266,27 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         mcpServers: [],
         _meta: { disableBuiltInTools: true },
       }, { signal })
-      this.#lifecycle.observeSessionTier(session._meta, account)
+      const latestAccount = this.#options.resolveAccount?.()
+      const latestAccountKey = `${latestAccount?.id ?? ''}:${latestAccount?.revision ?? 0}`
+      const sameAccount = latestAccountKey === accountKey
+      if (sameAccount) this.#lifecycle.observeSessionTier(session._meta, account)
       try {
+        if (!sameAccount || signal.aborted || this.#disposed) {
+          return await this.#catalog.listVisibleModels(AGY_PROVIDER_ID)
+        }
         // 探针会话只为读模型清单：它的 currentValue 是 agent 自己的默认档位，
         // 不是用户的思考强度选择，绝不能写进 defaultEffort。
         const beforeShrink = this.#catalog.shrinkDetected
         this.#catalog.observeConfigOptions(session.configOptions, { authoritative: false })
         this.#catalog.observeAvailableModels(session)
-        if (!beforeShrink && this.#catalog.shrinkDetected && this.#options.retireLink) {
-          this.#options.log?.warn(
-            'antigravity-acp: discoverModels 观测到常驻 ACP 进程模型目录收缩，已主动优雅退位旧进程以便下次冷启恢复完整目录',
-          )
-          void this.#options.retireLink(link).catch(() => undefined)
+        if (!beforeShrink && this.#catalog.shrinkDetected) {
+          this.#coordinator.markLinkConfigDirtyIfModelMissing(link, session.configOptions)
+          if (this.#options.retireLink) {
+            this.#options.log?.warn(
+              'antigravity-acp: discoverModels 观测到常驻 ACP 进程模型目录收缩，已主动优雅退位旧进程以便下次冷启恢复完整目录',
+            )
+            void this.#options.retireLink(link).catch(() => undefined)
+          }
         }
         return await this.#catalog.listVisibleModels(AGY_PROVIDER_ID)
       } finally {
@@ -417,6 +430,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
 
+    let resetFreshForPriorHistory = false
     if (chatKey !== undefined) {
       const decision = await this.#coordinator.decide({
         key: chatKey,
@@ -427,6 +441,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         lastAssistantForeign: options.purpose === undefined && lastAssistantFromOtherProvider(options.messages, options.provider),
         resumeEnabled: settings.resumeSessions !== false,
         hasValidBridgeScope: (k) => this.#bridge.hasScope(k),
+        isParentBusy: (k) => {
+          if (this.#registry.getByKey(k)) return true
+          const parentLive = this.#coordinator.getLive(k)
+          return Boolean(parentLive && this.#registry.getPendingCancel(parentLive.sessionId))
+        },
         currentAccountId: account?.id,
         currentAccountRevision: account?.revision,
         log: this.#options.log,
@@ -522,6 +541,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           this.#options.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
         }
       } else if (decision.kind === 'reset-fresh') {
+        resetFreshForPriorHistory = priorProviderHistory
         // 必须在 decide 之后作废：提前作废会改变内存/磁盘恢复分支。
         // 空工具集不会 beginRound，也必须撤销旧凭证、目录与挂起调用。
         this.#bridge.invalidateScope(bridgeOwner, '重建 ACP 会话，作废旧工具作用域')
@@ -590,7 +610,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         systemViaMeta = prepared.systemViaMeta
       }
     } else {
-      const prepared = await this.#lifecycle.openNew(bridgeOwner, options, account)
+      let prepared: Awaited<ReturnType<SessionLifecycleService['openNew']>>
+      try {
+        prepared = await this.#lifecycle.openNew(bridgeOwner, options, account)
+      } catch (error) {
+        if (chatKey !== undefined && resetFreshForPriorHistory) {
+          this.#coordinator.markAllowFreshRetry(chatKey)
+        }
+        throw error
+      }
       link = prepared.link
       sessionId = prepared.sessionId
       systemViaMeta = prepared.systemViaMeta
@@ -690,7 +718,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         const cancelled = info?.aborted === true && turn.promptStarted
         if (cancelled) {
-          this.#coordinator.markCancelled(sessionId, turn.promptSettled)
+          // 仅当当前消费步已完成 advance（checkpointDirty === false）时允许 markCancelled 直接落盘，
+          // 防止 prompt 已 settle 但流尚未消费 finish 时用上一步旧快照清除 inFlight。
+          this.#coordinator.markCancelled(sessionId, turn.promptSettled && active?.checkpointDirty === false)
           this.#bridge.resetPending(reason, bridgeOwner)
           if (active) this.#registry.cleanupActive(lockKey, active)
           if (!turn.promptSettled) {
@@ -791,7 +821,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       } else {
         this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
         void this.#lifecycle.closeSessionQuietly(link, sessionId)
-        if (live) this.#coordinator.drop(chatKey, !reused)
+        if (live) {
+          this.#coordinator.drop(chatKey, !reused, !reused && priorProviderHistory ? { allowFreshRetry: true } : undefined)
+        }
       }
       throw error
     }
@@ -867,6 +899,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#registry.retainLinkStream(link)
     let failed = false
     let sawFinish = false
+    // 续轮任意 await（读图/宿主消息构造）前立刻置脏，防止异常 abort + promptSettled 用上一步旧快照清除磁盘 inFlight。
+    active.checkpointDirty = true
     try {
       this.#bridge.publishTools(options.tools ?? [], turn.bridgeOwner)
       const imageOpts = this.#imageOptions(options.signal)
@@ -998,7 +1032,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   #handleOtelUsage(sample: OtelUsageSample): void {
     const active = this.#registry.getBySession(sample.sessionId)
-    if (active && active.turn.noteOtelUsage(sample)) return
+    if (active) {
+      if (active.turn.noteOtelUsage(sample)) return
+      // 活跃回合拒绝的晚到/重复 span：仅登记 executionId 防后续串台，绝不倒灌覆盖当前活跃回合的 lastContextTokens。
+      if (sample.executionId) this.#usageMemory.markExecutionSeen(sample.sessionId, sample.executionId)
+      return
+    }
     this.#usageMemory.noteLateOtelSample(sample)
     const live = this.#coordinator.findBySessionId(sample.sessionId)
     const prompt = sample.inputTokens + sample.cacheReadTokens + sample.cacheWriteTokens

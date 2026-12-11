@@ -1,7 +1,7 @@
 /**
  * 官方 CLI 一键安装测试：纯函数校验（平台、白名单、manifest、tar 提取）+ 实机访问官方 manifest 端点。
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -42,9 +42,58 @@ describe('官方 CLI 一键安装', () => {
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64' })).toEqual({ platform: 'linux_amd64', executable: 'agy' })
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64', isMusl: true }).platform).toBe('linux_amd64_musl')
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'arm64', isAndroid: true }).platform).toBe('android_arm64')
+    expect(resolveAgyCliTarget({ platform: 'android', arch: 'arm64' })).toEqual({ platform: 'android_arm64', executable: 'agy' })
     expect(resolveAgyCliTarget({ platform: 'darwin', arch: 'arm64' }).platform).toBe('darwin_arm64')
     expect(() => resolveAgyCliTarget({ platform: 'linux', arch: 'ia32' })).toThrow(/64 位/)
     expect(() => resolveAgyCliTarget({ platform: 'win32', arch: 'x64' })).toThrow(/Windows/)
+  })
+
+  it('P3: resolveAgyCliTarget 缺省输入时自动探测 android 与 Linux musl', () => {
+    const originalPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform')
+    const originalArchDesc = Object.getOwnPropertyDescriptor(process, 'arch')
+    try {
+      // 1. process.platform === 'android' 时自动映射 android_<arch>
+      Object.defineProperty(process, 'platform', { value: 'android', configurable: true })
+      Object.defineProperty(process, 'arch', { value: 'arm64', configurable: true })
+      expect(resolveAgyCliTarget()).toEqual({ platform: 'android_arm64', executable: 'agy' })
+
+      // 2. Linux 下根据 process.report.getReport() 自动探测 musl 与 glibc，并吞掉 getReport 异常
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+      Object.defineProperty(process, 'arch', { value: 'x64', configurable: true })
+
+      const reportSpy = vi.spyOn(process.report, 'getReport')
+      try {
+        // glibcVersionRuntime 为空 -> musl
+        reportSpy.mockReturnValue({ header: { glibcVersionRuntime: '' }, sharedObjects: [] } as unknown as ReturnType<typeof process.report.getReport>)
+        expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64_musl', executable: 'agy' })
+
+        // sharedObjects 含 musl -> musl
+        reportSpy.mockReturnValue({
+          header: { glibcVersionRuntime: '2.39' },
+          sharedObjects: ['/lib/ld-musl-x86_64.so.1'],
+        } as unknown as ReturnType<typeof process.report.getReport>)
+        expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64_musl', executable: 'agy' })
+
+        // 显式 isMusl: false 优先于自动探测
+        expect(resolveAgyCliTarget({ isMusl: false })).toEqual({ platform: 'linux_amd64', executable: 'agy' })
+
+        // 正常 glibc -> linux_amd64
+        reportSpy.mockReturnValue({
+          header: { glibcVersionRuntime: '2.39' },
+          sharedObjects: ['/lib/x86_64-linux-gnu/libc.so.6'],
+        } as unknown as ReturnType<typeof process.report.getReport>)
+        expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64', executable: 'agy' })
+
+        // getReport 抛错时安全回退 glibc
+        reportSpy.mockImplementation(() => { throw new Error('report unavailable') })
+        expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64', executable: 'agy' })
+      } finally {
+        reportSpy.mockRestore()
+      }
+    } finally {
+      if (originalPlatformDesc) Object.defineProperty(process, 'platform', originalPlatformDesc)
+      if (originalArchDesc) Object.defineProperty(process, 'arch', originalArchDesc)
+    }
   })
 
   it('只接受白名单内的 https 地址', () => {

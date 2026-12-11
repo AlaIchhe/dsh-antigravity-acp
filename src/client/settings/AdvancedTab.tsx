@@ -71,8 +71,11 @@ export function AdvancedTab({
   const [storage, setStorage] = React.useState<StorageStatsResult | null>(null)
   const [storageBusy, setStorageBusy] = React.useState<'idle' | 'loading' | StorageMaintenanceAction>('idle')
   const storageLoadedRef = React.useRef(false)
+  const storageDirtyRef = React.useRef(false)
   const storageReqRef = React.useRef(0)
   const aliveRef = React.useRef(true)
+  const activeRef = React.useRef(Boolean(active))
+  activeRef.current = Boolean(active)
 
   React.useEffect(() => {
     aliveRef.current = true
@@ -121,15 +124,31 @@ export function AdvancedTab({
     }
   }, [api])
 
+  // 独立监听账号切换（不受 active 影响），确保 keepMounted 后台切号也能失效旧存储统计并在切回时重拉。
+  React.useEffect(() => {
+    if (!api) return
+    return api.subscribeAccountChanged(() => {
+      storageDirtyRef.current = true
+      storageReqRef.current += 1
+      if (aliveRef.current) {
+        setStorage(null)
+        setStorageBusy('idle')
+      }
+      if (activeRef.current) {
+        storageLoadedRef.current = true
+        storageDirtyRef.current = false
+        void loadStorage()
+      }
+    })
+  }, [api, loadStorage])
+
   React.useEffect(() => {
     if (!api || !active) return
-    if (!storageLoadedRef.current) {
+    if (!storageLoadedRef.current || storageDirtyRef.current) {
       storageLoadedRef.current = true
+      storageDirtyRef.current = false
       void loadStorage()
     }
-    return api.subscribeAccountChanged(() => {
-      void loadStorage()
-    })
   }, [api, active, loadStorage])
 
   return (

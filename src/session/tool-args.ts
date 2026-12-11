@@ -324,10 +324,11 @@ function compactToBudget(
   tools: readonly ToolSchema[],
   maxBytes: number,
   overhead: number,
+  maxTokensOverride?: number,
 ): { tools: readonly ToolSchema[]; compacted: boolean } {
   if (tools.length === 0) return { tools, compacted: false }
-  const maxTokens = Math.floor(maxBytes / 3)
-  const schemaBudget = Math.max(MCP_TOOLS_MIN_BUDGET_BYTES, maxBytes - tools.length * overhead)
+  const maxTokens = maxTokensOverride ?? Math.floor(maxBytes / 3)
+  const schemaBudget = Math.max(0, maxBytes - tools.length * overhead)
   const fits = (list: readonly ToolSchema[]): boolean =>
     estimatedAgyTokensFor(list, overhead) <= maxTokens
     && estimatedAgyBytesFor(list, overhead) <= maxBytes
@@ -427,6 +428,7 @@ export function planExposedTools(
   const overhead = options?.perToolOverheadBytes ?? MCP_TOOL_OVERHEAD_BYTES
   const safeBudget = options?.maxBytes ?? MCP_TOOLS_SAFE_BUDGET_BYTES
   const hardBudget = Math.max(safeBudget, options?.hardBudgetBytes ?? MCP_TOOLS_HARD_BUDGET_BYTES)
+  const safeTokens = Math.floor(safeBudget / 3)
   const hardTokens = Math.floor(hardBudget / 3)
   const allowRouter = options?.allowOverflowRouter !== false
 
@@ -480,29 +482,120 @@ export function planExposedTools(
     }
   }
 
+  const collectRoutedNames = (indices: ReadonlySet<number>): string[] => {
+    const names: string[] = []
+    for (let i = 0; i < sanitized.length; i += 1) {
+      if (indices.has(i)) names.push(sanitized[i]!.name)
+    }
+    return names
+  }
+
+  const buildWithRouter = (indices: ReadonlySet<number>): {
+    exposed: readonly ToolSchema[]
+    routedNames: string[]
+    exposedBytes: number
+    estimatedAgyBytes: number
+    estimatedAgyTokens: number
+  } => {
+    const directRaw: ToolSchema[] = []
+    const routedNames: string[] = []
+    for (let i = 0; i < sanitized.length; i += 1) {
+      if (indices.has(i)) routedNames.push(sanitized[i]!.name)
+      else directRaw.push(sanitized[i]!)
+    }
+    const routerTool = buildRouterToolSchema(routedNames)
+    const routerBytes = serializedToolBytes(routerTool)
+    const routerCost = routerBytes + overhead
+    const routerTokens = Math.ceil(routerCost / 3)
+    const commaBytes = directRaw.length > 0 ? 1 : 0
+    // 溢出工具移走后，为留下的直出核心工具在真实剩余预算（字节 + token）内重新跑阶梯压缩
+    const directBudget = Math.max(0, safeBudget - routerCost - commaBytes)
+    const directMaxTokens = Math.max(0, safeTokens - routerTokens)
+    const directPass = compactToBudget(directRaw, directBudget, overhead, directMaxTokens)
+    const exposed = [...directPass.tools, routerTool]
+    const exposedBytes = serializedToolsBytes(exposed)
+    return {
+      exposed,
+      routedNames,
+      exposedBytes,
+      estimatedAgyBytes: exposedBytes + exposed.length * overhead,
+      estimatedAgyTokens: estimatedAgyTokensFor(exposed, overhead),
+    }
+  }
+
+  // 存在强制收口工具（超长/非法名）时，也必须基于真实路由工具体积校验 hardBudget 与 hardTokens
+  if (forcedRoutedIndices.size > 0) {
+    const forcedOnly = buildWithRouter(forcedRoutedIndices)
+    if (forcedOnly.estimatedAgyBytes <= hardBudget && forcedOnly.estimatedAgyTokens <= hardTokens) {
+      return {
+        exposed: forcedOnly.exposed,
+        routedNames: forcedOnly.routedNames,
+        rawBytes,
+        exposedBytes: forcedOnly.exposedBytes,
+        estimatedAgyBytes: forcedOnly.estimatedAgyBytes,
+        estimatedAgyTokens: forcedOnly.estimatedAgyTokens,
+        compacted: true,
+      }
+    }
+  }
+
+  // 按最紧裁剪水位测量单工具字节与 token，避免未裁剪描述干扰淘汰判断
+  const tightStep = COMPACT_STEPS[COMPACT_STEPS.length - 1]!
+  const tightTools = sanitized.map((tool) => trimToolDescriptions(tool, tightStep.toolDesc, tightStep.propDesc))
+  const sizeByIndex = tightTools.map((tool) => serializedToolBytes(tool))
+  const tokensByIndex = sizeByIndex.map((bytes) => Math.ceil((bytes + overhead) / 3))
+
   // 按优先级与体积排序决定收口顺序：先强制收口（超长/非法字符），再 deferLoading、mcp__*、非核心、核心。
-  const sizeByIndex = firstPass.tools.map((tool) => serializedToolBytes(tool))
   const candidates = sanitized
-    .map((tool, index) => ({ index, tier: overflowEvictionTier(tool), bytes: sizeByIndex[index]! }))
+    .map((tool, index) => ({
+      index,
+      tier: overflowEvictionTier(tool),
+      bytes: sizeByIndex[index]!,
+      tokens: tokensByIndex[index]!,
+    }))
     .filter((candidate) => !forcedRoutedIndices.has(candidate.index))
     .sort((a, b) => a.tier - b.tier || b.bytes - a.bytes || a.index - b.index)
 
   const routedIndices = new Set<number>(forcedRoutedIndices)
-  let runningEst = firstEst
-  for (const idx of forcedRoutedIndices) {
-    runningEst -= (sizeByIndex[idx] ?? 0) + overhead
+  let directBytesSum = 0
+  let directTokensSum = 0
+  let directCount = 0
+  for (let i = 0; i < sanitized.length; i += 1) {
+    if (!routedIndices.has(i)) {
+      directBytesSum += sizeByIndex[i]!
+      directTokensSum += tokensByIndex[i]!
+      directCount += 1
+    }
   }
-  // 预留路由工具自身的估算字节（含 agy 注入开销）
-  const routerReserveBytes = 520 + overhead
+
+  // 动态基于真实 buildRouterToolSchema(routedNames) 计算路由工具序列化字节与 token，杜绝低估
+  const measureCurrentWithRouter = (): { estBytes: number; estTokens: number } => {
+    const routerTool = buildRouterToolSchema(collectRoutedNames(routedIndices))
+    const routerBytes = serializedToolBytes(routerTool)
+    const routerCost = routerBytes + overhead
+    const routerTokens = Math.ceil(routerCost / 3)
+    const totalCount = directCount + 1
+    const jsonBytes = 2 + directBytesSum + routerBytes + Math.max(0, totalCount - 1)
+    return {
+      estBytes: jsonBytes + totalCount * overhead,
+      estTokens: directTokensSum + routerTokens,
+    }
+  }
+
   const minDirectKeep = Math.min(8, Math.max(0, sanitized.length - forcedRoutedIndices.size - 1))
 
-  if (runningEst + routerReserveBytes > hardBudget || (forcedRoutedIndices.size === 0 && (firstEst > hardBudget || firstTokens > hardTokens))) {
-    for (const candidate of candidates) {
-      if (runningEst + routerReserveBytes <= safeBudget) break
-      if (sanitized.length - routedIndices.size <= minDirectKeep) break
-      routedIndices.add(candidate.index)
-      runningEst -= candidate.bytes + overhead
+  for (const candidate of candidates) {
+    if (routedIndices.size > 0) {
+      const current = measureCurrentWithRouter()
+      const fitsSafe = current.estBytes <= safeBudget && current.estTokens <= safeTokens
+      if (fitsSafe) break
+      const fitsHard = current.estBytes <= hardBudget && current.estTokens <= hardTokens
+      if (fitsHard && directCount <= minDirectKeep) break
     }
+    routedIndices.add(candidate.index)
+    directBytesSum -= candidate.bytes
+    directTokensSum -= candidate.tokens
+    directCount -= 1
   }
 
   if (routedIndices.size === 0) {
@@ -517,27 +610,14 @@ export function planExposedTools(
     }
   }
 
-  const directRaw: ToolSchema[] = []
-  const routedNames: string[] = []
-  for (let i = 0; i < sanitized.length; i += 1) {
-    if (routedIndices.has(i)) routedNames.push(sanitized[i]!.name)
-    else directRaw.push(sanitized[i]!)
-  }
-
-  const routerTool = buildRouterToolSchema(routedNames)
-  const routerCost = serializedToolBytes(routerTool) + overhead
-  // 溢出工具移走后，为留下的直出核心工具在剩余预算内重新跑二分水位（尽量恢复可读描述与契约说明）
-  const directBudget = Math.max(MCP_TOOLS_MIN_BUDGET_BYTES, safeBudget - routerCost)
-  const directPass = compactToBudget(directRaw, directBudget, overhead)
-  const exposed = [...directPass.tools, routerTool]
-  const exposedBytes = serializedToolsBytes(exposed)
+  const finalPlan = buildWithRouter(routedIndices)
   return {
-    exposed,
-    routedNames,
+    exposed: finalPlan.exposed,
+    routedNames: finalPlan.routedNames,
     rawBytes,
-    exposedBytes,
-    estimatedAgyBytes: exposedBytes + exposed.length * overhead,
-    estimatedAgyTokens: estimatedAgyTokensFor(exposed, overhead),
+    exposedBytes: finalPlan.exposedBytes,
+    estimatedAgyBytes: finalPlan.estimatedAgyBytes,
+    estimatedAgyTokens: finalPlan.estimatedAgyTokens,
     compacted: true,
   }
 }

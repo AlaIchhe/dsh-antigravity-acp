@@ -40,13 +40,13 @@ const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi
 
 /** 单个 query 参数：`name=value`，name 需命中敏感键表（值可含 URL 编码字符）。 */
 const SENSITIVE_QUERY_PARAM = new RegExp(
-  `([?&;](?:${[...SENSITIVE_QUERY_KEYS].join('|')})=)([^&#\\s"']*)`,
+  `((?:[?&;]|\\\\u0026)(?:${[...SENSITIVE_QUERY_KEYS].join('|')})=)((?:(?!\\\\u0026)[^&#\\s"'])*)`,
   'gi',
 )
 
 /** 不在 URL 里的裸键值对，例如日志里的 `code_challenge: XXX` 或 `state=YYY` 片段。 */
 const BARE_SENSITIVE_PAIR = new RegExp(
-  `\\b(${[...SENSITIVE_QUERY_KEYS].join('|')})(\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s,;&)"']+)`,
+  `\\b(${[...SENSITIVE_QUERY_KEYS].join('|')})(\\s*[:=]\\s*)("[^"]*"|'[^']*'|(?!(?:\\\\u0026))(?:(?!\\\\u0026)[^\\s,;&)"'])+)`,
   'gi',
 )
 
@@ -58,6 +58,9 @@ const QUOTED_SENSITIVE_PAIR = new RegExp(
 
 /** `Authorization: Bearer <token>` / `Bearer <token>` 形态的凭据值。 */
 const BEARER_TOKEN = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi
+
+/** `Proxy-Authorization: Basic <base64>` / `Authorization: Basic <base64>` 形态的凭据值。 */
+const BASIC_TOKEN = /\b(Basic\s+)[A-Za-z0-9+/=]{8,}/gi
 
 /** 打码占位符；刻意不可反推原值。 */
 const MASK = '***'
@@ -71,4 +74,5 @@ export function redactSensitiveText(text: string | undefined | null): string {
     .replace(SENSITIVE_QUERY_PARAM, `$1${MASK}`)
     .replace(BARE_SENSITIVE_PAIR, `$1$2${MASK}`)
     .replace(BEARER_TOKEN, `$1${MASK}`)
+    .replace(BASIC_TOKEN, `$1${MASK}`)
 }
