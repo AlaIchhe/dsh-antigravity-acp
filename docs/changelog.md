@@ -4,7 +4,7 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
-## 未发布
+## 1.3.20 · 2026-12-11（全仓深度回溯审计 P1/P2/P3 全量加固与适配 `antigravity-cli 1.5.29`）
 
 - **适配 `antigravity-cli 1.5.29`**：
   - **计次型额度桶支持**（[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/i18n.ts](../src/client/i18n.ts)）：`QuotaBucket` 新增可选 `remainingAmount`，`parseAgyUsage` 解析 `remaining_amount`（保留缺省字段不伪造 `0%` 的行为）；额度详情与输入框药丸在无 `remaining_fraction` 时按中英文展示「剩余 N」/「N remaining」并在余量为 `0` 时触发告警色。
@@ -46,6 +46,7 @@
     - `startInteractiveLogin` 支持 `AbortSignal` 使占位期取消/删号/卸载立即终止子进程；`startLogin` 入口补 `syncFromDisk()`；系统账号登出清空 `systemEmail`；
     - `readQuota`/`finalizeQuota` 校验 `account.revision` 防原地重登窗口返回旧额度；`getStorageStats` 等锁后复核活跃账号，并与 `ephemeralCleaner` 共享 `withStorageDirLock` 目录互斥；`installCli` 成功后刷新模型目录缓存；
     - 客户端修复药丸切 Provider 漏清零、`AccountQuotaBlock` 重登不刷、`refreshing` 按钮并发静默刷新卡死、`AdvancedTab` 后台切号统计陈旧及 `SettingsCard` 报错清空模型列表。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #62（`agy 1.5.29` 实测台账）；`npm run typecheck`、`npm run build` 与 `npm run test:fast`（14 套件 217/217 全绿）通过。
 
 ## 1.3.19 · 2026-12-11（合并 PR #20：收紧迟到工具结果校验、请求来源统一、冷重放整批工具结果保护与取消/重置边界）
 
