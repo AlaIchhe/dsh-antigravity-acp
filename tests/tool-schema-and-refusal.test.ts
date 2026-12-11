@@ -802,6 +802,66 @@ describe('agy verification URL unescaping & refusal classification', () => {
       mkReq(`file://evil.com/tmp/fake-brain/${sid}/.system_generated/steps/0/media_0.png`),
       { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
     )).toBeUndefined()
+
+    // 1.5.29 路径加固：拒绝双斜杠 Windows 盘符 URI、Windows 设备前缀、NTFS ADS 与尾部点/空格
+    const winBrain = 'C:\\Users\\demo\\.gemini\\antigravity-cli\\brain'
+    expect(stripFileScheme(`file://C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/0/media_0.png`)).toBeUndefined()
+    for (const badPath of [
+      `file://C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/0/media_0.png`,
+      `\\\\?\\C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0\\media_0.png`,
+      `\\\\.\\C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0\\media_0.png`,
+      `C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0\\media_0.png:secret`,
+      `C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0\\media_0.png::$DATA`,
+      `C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0\\media_0.png.`,
+      `C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0 \\media_0.png`,
+    ]) {
+      expect(matchOffloadedMediaRead(mkReq(badPath), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [winBrain],
+      })).toBeUndefined()
+    }
+
+    // 1.5.29 symlink fail-closed：拒绝悬空软链、软链循环（ELOOP）以及软链祖先目录逃逸
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-perm-symlink-'))
+    try {
+      const realBrain = join(tmpRoot, 'brain')
+      const outsideDir = join(tmpRoot, 'outside')
+      const steps0 = join(realBrain, sid, '.system_generated', 'steps', '0')
+      mkdirSync(steps0, { recursive: true })
+      mkdirSync(outsideDir, { recursive: true })
+
+      // 悬空软链
+      const dangling = join(steps0, 'media_1.png')
+      symlinkSync(join(outsideDir, 'nonexistent.png'), dangling)
+      expect(matchOffloadedMediaRead(mkReq(dangling), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [realBrain],
+      })).toBeUndefined()
+
+      // 符号链接循环（ELOOP）
+      const loopA = join(steps0, 'media_2.png')
+      const loopB = join(steps0, 'media_3.png')
+      symlinkSync(loopB, loopA)
+      symlinkSync(loopA, loopB)
+      expect(matchOffloadedMediaRead(mkReq(loopA), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [realBrain],
+      })).toBeUndefined()
+
+      // 软链祖先目录逃逸（steps/9 -> outsideDir，即使 media_0.png 尚未存在也必须按祖先 realpath 识别逃逸）
+      const escapedStepDir = join(realBrain, sid, '.system_generated', 'steps', '9')
+      symlinkSync(outsideDir, escapedStepDir)
+      expect(matchOffloadedMediaRead(mkReq(join(escapedStepDir, 'media_0.png')), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [realBrain],
+      })).toBeUndefined()
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
   })
 
   it('parses agy conversations list, validates clean IDs, and runs compact/clean-old', async () => {

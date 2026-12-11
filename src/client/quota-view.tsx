@@ -36,6 +36,26 @@ export function bucketPercentage(bucket: QuotaBucket): number | undefined {
   return undefined
 }
 
+export function bucketRemainingAmount(bucket: QuotaBucket): number | undefined {
+  if (typeof bucket.remainingAmount === 'number' && Number.isFinite(bucket.remainingAmount) && bucket.remainingAmount >= 0) {
+    return bucket.remainingAmount
+  }
+  return undefined
+}
+
+function formatRemainingAmount(amount: number): string {
+  return Number.isInteger(amount) ? String(amount) : String(Math.round(amount * 100) / 100)
+}
+
+export function formatBucketValue(bucket: QuotaBucket, t: TranslateFn = DEFAULT_T): string {
+  if (bucket.disabled) return t('quota.disabled')
+  const pct = bucketPercentage(bucket)
+  if (pct !== undefined) return `${Math.round(pct)}%`
+  const amount = bucketRemainingAmount(bucket)
+  if (amount !== undefined) return t('quota.remainingCount', { n: formatRemainingAmount(amount) })
+  return t('quota.unknown')
+}
+
 export function windowLabel(bucket: QuotaBucket, t: TranslateFn = DEFAULT_T): string {
   const win = bucket.window?.toLowerCase()
   if (win === '5h' || /five\s*hour|5\s*h/i.test(bucket.name)) return t('quota.window5h')
@@ -121,15 +141,19 @@ export function QuotaDetails({
               <div style={{ display: 'grid', gap: '6px' }}>
                 {group.buckets.map((bucket, idx) => {
                   const pct = bucketPercentage(bucket)
-                  const value = bucket.disabled ? t('quota.disabled') : pct === undefined ? t('quota.unknown') : `${Math.round(pct)}%`
+                  const amount = bucketRemainingAmount(bucket)
+                  const value = formatBucketValue(bucket, t)
+                  const showBar = pct !== undefined || bucket.disabled || amount === undefined
                   return (
                     <div key={`${group.key}-${idx}`} style={{ display: 'grid', gap: '3px' }}>
                       <KeyValueRow label={windowLabel(bucket, t)} value={value} />
-                      <QuotaProgressBar
-                        pct={pct}
-                        disabled={bucket.disabled}
-                        label={`${group.name} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`}
-                      />
+                      {showBar ? (
+                        <QuotaProgressBar
+                          pct={pct}
+                          disabled={bucket.disabled}
+                          label={`${group.name} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`}
+                        />
+                      ) : null}
                       {bucket.resetTime || bucket.disabled ? (
                         <div className="dpui-field-desc">
                           {bucket.disabled ? (bucket.description ?? t('quota.disabledWindow')) : resetCountdown(bucket.resetTime, t)}
@@ -247,6 +271,8 @@ export function AgYQuotaPill({
   const buckets = group?.buckets ?? []
   const usable = buckets.filter((b) => !b.disabled && bucketPercentage(b) !== undefined)
   const worst = usable.length > 0 ? Math.min(...usable.map((b) => bucketPercentage(b)!)) : undefined
+  const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
+  const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
   const failed = data?.status === 'error'
   const familyName = group?.name
     ?? (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
@@ -256,14 +282,22 @@ export function AgYQuotaPill({
       ? t('quota.reading')
       : !group
         ? t('quota.unknown')
-        : worst === undefined
-          ? (buckets.some((b) => b.disabled) ? t('quota.disabled') : t('quota.unknown'))
-          : `${Math.round(worst)}%`
-  const tone = failed ? 'error' : resolveQuotaTone(worst)
+        : worst !== undefined
+          ? `${Math.round(worst)}%`
+          : worstCount !== undefined
+            ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
+            : (buckets.some((b) => b.disabled) ? t('quota.disabled') : t('quota.unknown'))
+  const tone = failed
+    ? 'error'
+    : worst !== undefined
+      ? resolveQuotaTone(worst)
+      : worstCount !== undefined
+        ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
+        : resolveQuotaTone(undefined)
   const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
   const label = failed
     ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `：${data.error.message}` : ''}`
-    : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${b.disabled ? t('quota.disabled') : bucketPercentage(b) === undefined ? t('quota.unknown') : `${Math.round(bucketPercentage(b)!)}%`}`).join(' · ')}` : ''}`
+    : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${formatBucketValue(b, t)}`).join(' · ')}` : ''}`
 
   return (
     <ComposerQuotaPill
@@ -273,11 +307,13 @@ export function AgYQuotaPill({
       ariaLabel={label}
       title={label}
       tone={tone}
-      miniBars={buckets.map((bucket) => ({
-        pct: bucketPercentage(bucket),
-        disabled: bucket.disabled,
-        label: `${familyName} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`,
-      }))}
+      miniBars={buckets
+        .filter((bucket) => bucket.disabled || bucketPercentage(bucket) !== undefined)
+        .map((bucket) => ({
+          pct: bucketPercentage(bucket),
+          disabled: bucket.disabled,
+          label: `${familyName} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`,
+        }))}
       popoverTitle={data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('quota.popoverTitle')}
       popoverAriaLabel={t('quota.popoverTitle')}
       onRefresh={() => { void loadRef.current?.(true) }}

@@ -6,6 +6,10 @@
 
 ## 未发布
 
+- **适配 `antigravity-cli 1.5.29`**：
+  - **计次型额度桶支持**（[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/runtime/agy-cli.ts](../src/runtime/agy-cli.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/i18n.ts](../src/client/i18n.ts)）：`QuotaBucket` 新增可选 `remainingAmount`，`parseAgyUsage` 解析 `remaining_amount`（保留缺省字段不伪造 `0%` 的行为）；额度详情与输入框药丸在无 `remaining_fraction` 时按中英文展示「剩余 N」/「N remaining」并在余量为 `0` 时触发告警色。
+  - **offload 图片权限路径防御纵深**（[src/session/permission.ts](../src/session/permission.ts)）：对齐 `1.5.29` Windows 与符号链接校验标准，在 `matchOffloadedMediaRead` 显式拒绝控制字符、Windows 设备前缀（`\\?\`、`\\.\`）、NTFS Alternate Data Streams（非盘符冒号）、尾部点/空格段以及双斜杠盘符 URI（`file://C:/...`）；`resolveForContainment` 对 `ELOOP` / 权限错误、悬空符号链接与符号链接祖先逃逸全部 fail-closed 拒绝。
+  - **实测台账同步**（[docs/claims.md](claims.md)）：补充登记 #62 `agy 1.5.29` 核查结论。
 - **加固（Batch 1）：系统性修复历史回溯审计确认的全部 12 项 P1 严重缺陷并补齐回归测试**：
   - **会话状态机与持久化**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
     - `SessionCoordinator.advance()` 将 `this.#live.get(live.key) !== live` 身份守卫移至首行并在 `outcome === 'failed'` 时保留磁盘 `inFlight: true`（不覆写 `onTerminate` 的容错清理），消除同进程与跨重启永久 `AGY_SESSION_UNRECOVERABLE` 死锁；

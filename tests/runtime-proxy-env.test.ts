@@ -343,7 +343,12 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
             group_id: 'grp_gemini',
             display_name: 'Gemini Models',
             models: ['gemini-4-neon'],
-            buckets: [{ window: '5h', remaining_fraction: 0.75, disabled: false }],
+            buckets: [
+              { window: '5h', remaining_fraction: 0.75, disabled: false },
+              { window: 'weekly', name: 'Counted Bucket', remaining_amount: 12, disabled: false },
+              { window: 'daily', name: 'Zero Counted', remaining_amount: 0, disabled: false },
+              { window: 'missing', name: 'Missing Bucket', remaining_amount: -5, disabled: false },
+            ],
           }],
         },
       },
@@ -352,6 +357,13 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(usage.groups[0]?.id).toBe('grp_gemini')
     expect(usage.groups[0]?.models).toEqual(['gemini-4-neon'])
     expect(usage.groups[0]?.buckets[0]?.remainingPct).toBe(75)
+    expect(usage.groups[0]?.buckets[0]?.remainingAmount).toBeUndefined()
+    expect(usage.groups[0]?.buckets[1]?.remainingFraction).toBeUndefined()
+    expect(usage.groups[0]?.buckets[1]?.remainingPct).toBeUndefined()
+    expect(usage.groups[0]?.buckets[1]?.remainingAmount).toBe(12)
+    expect(usage.groups[0]?.buckets[2]?.remainingAmount).toBe(0)
+    expect(usage.groups[0]?.buckets[3]?.remainingFraction).toBeUndefined()
+    expect(usage.groups[0]?.buckets[3]?.remainingAmount).toBeUndefined()
   })
 
   it('createEphemeralConversationCleaner batches per-homeDir ids, serializes runs, and cancels timers on dispose', async () => {

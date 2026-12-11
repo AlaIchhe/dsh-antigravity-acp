@@ -264,10 +264,18 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
     const rawBuckets = Array.isArray(g.buckets) ? g.buckets : []
     const buckets: QuotaBucket[] = rawBuckets.map((entry) => {
       const b = asRecord(entry)
-      const fraction = typeof b.remaining_fraction === 'number' && b.remaining_fraction >= 0 && b.remaining_fraction <= 1
+      const fraction = typeof b.remaining_fraction === 'number'
+        && Number.isFinite(b.remaining_fraction)
+        && b.remaining_fraction >= 0
+        && b.remaining_fraction <= 1
         ? b.remaining_fraction
         : undefined
       const pct = fraction !== undefined ? Math.round(fraction * 10000) / 100 : undefined
+      const amount = typeof b.remaining_amount === 'number'
+        && Number.isFinite(b.remaining_amount)
+        && b.remaining_amount >= 0
+        ? b.remaining_amount
+        : undefined
       const desc = firstString(b.description)
       const win = firstString(b.window)
       const reset = firstString(b.reset_time)
@@ -277,6 +285,7 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
         ...(win ? { window: win } : {}),
         ...(fraction !== undefined ? { remainingFraction: fraction } : {}),
         ...(pct !== undefined ? { remainingPct: pct } : {}),
+        ...(amount !== undefined ? { remainingAmount: amount } : {}),
         ...(reset ? { resetTime: reset } : {}),
         disabled: b.disabled === true,
       }

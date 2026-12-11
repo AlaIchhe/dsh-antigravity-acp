@@ -95,6 +95,12 @@ function loadClientBundleWithService(
     }
     setInterval?: typeof setInterval
     clearInterval?: typeof clearInterval
+    locale?: {
+      getSnapshot(): { active: string; revision: number }
+      subscribe(fn: () => void): () => void
+      register(ns: string, locale: string, dict: Record<string, string>): () => void
+      bind(ns: string): (key: string, params?: Record<string, string | number>) => string
+    }
   },
 ) {
   let loaded: { id: string; factory: (req: (id: string) => unknown) => { name: string; inject: string[]; apply: (ctx: unknown) => void } } | undefined
@@ -119,7 +125,11 @@ function loadClientBundleWithService(
   let mountedFace: Record<string, (...args: unknown[]) => Promise<unknown>> | undefined = overrides?.face
 
   const ctx = {
-    get: (name: string) => (name === 'remote.antigravity' ? mountedFace : undefined),
+    get: (name: string) => {
+      if (name === 'remote.antigravity') return mountedFace
+      if (name === 'locale') return overrides?.locale
+      return undefined
+    },
     effect: (fn: () => unknown) => { fn() },
     inject: (deps: string[], fn: (scope: unknown) => void) => {
       injectDecls.push(deps)
@@ -1137,5 +1147,90 @@ describe('dist/client.js bundled TSX client', () => {
     expect(modelsAfterErr).toContain('CLI 临时超时')
 
     settingsTree.unmount()
+  })
+
+  it('1.5.29 count-based quota buckets (remaining_amount) render remaining count instead of unknown/0% in pill and details', async () => {
+    const storeSnap = { current: { provider: 'antigravity-acp', model: 'gemini-4-neon' } }
+    const store = {
+      subscribe: () => () => undefined,
+      getSnapshot: () => storeSnap,
+    }
+    const face = {
+      readQuota: async () => ({
+        ok: true as const,
+        value: {
+          status: 'ok' as const,
+          updatedAt: 'count-based',
+          plan: 'Enterprise',
+          groups: [{
+            name: 'Gemini Models',
+            models: ['gemini-4-neon'],
+            buckets: [
+              { name: 'Daily Calls', window: 'daily', remainingAmount: 12, disabled: false },
+              { name: 'Missing Bucket', window: 'weekly', disabled: false },
+            ],
+          }],
+        },
+      }),
+    }
+    const { slots } = loadClientBundleWithService(undefined, { face, store })
+    const pillSlot = slots.get('antigravity-quota')!
+    const injected = pillSlot.row.inject!('sess-count-zh') as { api: ReturnType<typeof createAntigravityClientApi> }
+    let pillTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      pillTree = TestRenderer.create(React.createElement(pillSlot.component, injected))
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    const pillJson = JSON.stringify(pillTree.toJSON())
+    expect(pillJson).toContain('剩余 12')
+    expect(pillJson).toContain('未知')
+    expect(pillJson).not.toContain('0%')
+    pillTree.unmount()
+
+    // 英文 locale + 零余量与缺失桶端到端渲染
+    const dicts = new Map<string, Record<string, string>>()
+    const enSnap = { active: 'en', revision: 1 }
+    const enLocale = {
+      getSnapshot: () => enSnap,
+      subscribe: () => () => undefined,
+      register: (ns: string, lang: string, dict: Record<string, string>) => {
+        dicts.set(`${ns}:${lang}`, dict)
+        return () => undefined
+      },
+      bind: (ns: string) => (key: string, params?: Record<string, string | number>) => {
+        const tpl = dicts.get(`${ns}:en`)?.[key] ?? key
+        return params ? tpl.replace(/\{(\w+)\}/g, (_m, k: string) => String(params[k] ?? `{${k}}`)) : tpl
+      },
+    }
+    const zeroFace = {
+      readQuota: async () => ({
+        ok: true as const,
+        value: {
+          status: 'ok' as const,
+          updatedAt: 'zero-count',
+          groups: [{
+            name: 'Gemini Models',
+            models: ['gemini-4-neon'],
+            buckets: [
+              { name: 'Daily Calls', window: 'daily', remainingAmount: 0, disabled: false },
+              { name: 'Weekly', window: 'weekly', disabled: false },
+            ],
+          }],
+        },
+      }),
+    }
+    const { slots: enSlots } = loadClientBundleWithService(undefined, { face: zeroFace, store, locale: enLocale })
+    const enPillSlot = enSlots.get('antigravity-quota')!
+    const enInjected = enPillSlot.row.inject!('sess-count-en') as { api: ReturnType<typeof createAntigravityClientApi> }
+    let enTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      enTree = TestRenderer.create(React.createElement(enPillSlot.component, enInjected))
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    const enJson = JSON.stringify(enTree.toJSON())
+    expect(enJson).toContain('0 remaining')
+    expect(enJson).toContain('Unknown')
+    expect(enJson).not.toContain('0%')
+    enTree.unmount()
   })
 })
