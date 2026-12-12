@@ -30,15 +30,18 @@ describe('v1.0 settings schema & shared contracts', () => {
     const live = liveHostConfig(parsed)
     expect(live.hiddenModels).toEqual(['model-a'])
     expect(live.resumeSessions).toBe(true)
+    expect(live.showComposerQuota).toBe(true)
 
-    const next = Config({ hiddenModels: ['model-b'], resumeSessions: false })
-    for (const key of ['hiddenModels', 'resumeSessions'] as const) {
+    const next = Config({ hiddenModels: ['model-b'], resumeSessions: false, showComposerQuota: false })
+    for (const key of ['hiddenModels', 'resumeSessions', 'showComposerQuota'] as const) {
       if (isVolatile(parsed[key]) && isVolatile(next[key])) {
         updateVolatile(parsed[key], next[key])
       }
     }
     expect(live.hiddenModels).toEqual(['model-b'])
     expect(live.resumeSessions).toBe(false)
+    expect(live.showComposerQuota).toBe(false)
+    expect(LIVE_SETTING_KEYS).toContain('showComposerQuota')
     expect(LIVE_SETTING_KEYS).not.toContain('proxyBypass')
     expect(LIVE_SETTING_KEYS).not.toContain('modelOverrides')
     expect(LIVE_SETTING_KEYS).not.toContain('cliQuotaEnabled')

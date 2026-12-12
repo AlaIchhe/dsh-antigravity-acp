@@ -31,6 +31,8 @@ export interface AntigravityHostConfig {
   cancelGraceMs?: number
   /** 空闲 ACP 进程保留时长（毫秒）；超时回收，下次按 `session/resume` 接回。0 表示不回收。 */
   idleRecycleMs?: number
+  /** 在对话输入框旁显示 Antigravity 额度药丸；关闭后同时停止药丸的后台定时轮询。 */
+  showComposerQuota?: boolean
 }
 
 export const LIVE_SETTING_KEYS = [
@@ -40,6 +42,7 @@ export const LIVE_SETTING_KEYS = [
   'resumeSessions',
   'cancelGraceMs',
   'idleRecycleMs',
+  'showComposerQuota',
 ] as const
 
 export type LiveSettingKey = (typeof LIVE_SETTING_KEYS)[number]
@@ -65,6 +68,7 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
     get resumeSessions() { return readSetting(config.resumeSessions) },
     get cancelGraceMs() { return readSetting(config.cancelGraceMs) },
     get idleRecycleMs() { return readSetting(config.idleRecycleMs) },
+    get showComposerQuota() { return readSetting(config.showComposerQuota) },
   }
 }
 
@@ -80,4 +84,5 @@ export const Config = Schema.object({
   resumeSessions: Schema.boolean().default(true).volatile().description('重启后用 session/resume 接回原 ACP 会话'),
   cancelGraceMs: Schema.natural().max(60_000).default(30_000).volatile().description('取消后等待 agent 确认停止的上限（毫秒）；0 表示立即回收'),
   idleRecycleMs: Schema.natural().max(3_600_000).default(900_000).volatile().description('空闲 ACP 进程保留时长（毫秒）；默认 15 分钟后回收，0 表示不回收'),
+  showComposerQuota: Schema.boolean().default(true).volatile().description('在对话输入框旁显示 Antigravity 额度药丸；关闭后同时停止药丸的后台定时轮询'),
 })
