@@ -29,7 +29,7 @@ import {
 import { extractAntigravityTierName } from '../src/session/adapter.js'
 import { extractAutoReviewMeta, matchOffloadedMediaRead, stripFileScheme } from '../src/session/permission.js'
 import { OFFLOADED_MEDIA_HINT_TEXT, buildToolResultContent } from '../src/session/transcript.js'
-import { PromptTurn, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
+import { AGY_TURN_ERROR, PromptTurn, classifyUpstreamErrorNotice, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
 
 describe('tool-schema compatibility sanitizer', () => {
   it('rewrites JS Unicode escapes and named groups to RE2, and drops non-RE2 lookarounds/backrefs', () => {
@@ -911,5 +911,37 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(
       describeUpstreamErrorNotice('⚠ Your account has been suspended due to billing action. Appeal at https://example.com', false),
     ).toContain('HTTP 403')
+  })
+
+  it('Issue #21: classifies all agy quota exhaustion banners as canonical QUOTA error code and intercepts high-traffic overload notices', () => {
+    for (const banner of [
+      '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 37m.\n',
+      '⚠ 5-hour usage limit reached',
+      '⚠ 5-hour third-party usage limit reached. Resets in 2h10m.',
+      '⚠ Quota limit reached. Please try again later.',
+      '⚠ Usage limit reached',
+      '⚠ You have exhausted your quota on this model.',
+      '⚠ Out of AI credits',
+      '⚠ Organization prepaid AI credits are empty',
+      '⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded',
+      '⚠ Your image generation quota has been exceeded. Please try again later.',
+    ]) {
+      const classified = classifyUpstreamErrorNotice(banner, false)
+      expect(classified?.code).toBe(AGY_TURN_ERROR.QUOTA)
+      expect(classified?.message.length).toBeGreaterThan(10)
+      // 本步有工具调用或正文带多行解释时不误判
+      expect(classifyUpstreamErrorNotice(banner, true)).toBeUndefined()
+      expect(classifyUpstreamErrorNotice(`${banner.trim()}\n这是模型正常正文回复`, false)).toBeUndefined()
+    }
+
+    const overload = classifyUpstreamErrorNotice(
+      '\n⚠ Our servers are experiencing high traffic right now, please try again in a minute.\n',
+      false,
+    )
+    expect(overload?.code).toBe(AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE)
+    expect(overload?.message).toContain('high traffic')
+
+    // 普通中文提示或正常回复绝不误伤
+    expect(classifyUpstreamErrorNotice('⚠ 注意：请先备份数据库再执行迁移。', false)).toBeUndefined()
   })
 })

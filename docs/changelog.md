@@ -4,6 +4,15 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.21 · 2026-12-12（修复 #21：全面拦截 `Individual quota reached` 等额度耗尽通告返回标准 `QUOTA` 码并补齐 DSH `/goal` 来源适配）
+
+- **修复：全面拦截 `agy acp` 额度耗尽/过载通告并对齐 DSH 标准 `QUOTA` 错误码（#21）**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：
+  - 反汇编 `agy 1.5.29` 的 `cli/acp/server.(*Server).sendStepUpdatesForGen` 确认其将所有可见 `ERROR_MESSAGE` step 格式化为 `\n⚠ %s\n` 普通文本并以 `stopReason: "end_turn"` 结束；此前插件仅匹配 `5-hour usage limit reached`，漏判 `Individual quota reached` 导致返回 `finish.reason.kind === 'stop'`，致使 DSH `/goal` 在额度耗尽后无法触发 `agent/error` 停机、在数分钟内高频空转近 200 次触发上游反滥用风控；
+  - 新增 `classifyUpstreamErrorNotice()`，统一识别 `Individual quota reached`、`5-hour (third-party) usage limit reached`、`Quota/Usage limit reached`、`You have exhausted your quota`、`Out of AI credits`、`Organization prepaid AI credits`、`RESOURCE_EXHAUSTED (code 429): quota` 及泛化单行 `⚠` 额度/积分耗尽通告，统一失败并返回 DSH 标准 `QUOTA` 码（不在 `DEFAULT_RETRYABLE_CODES` 中，既不盲目重试又立即经 `agent/error` disarm `/goal`）；同步拦截高流量过载单行 `⚠` 通告，保留多行回复与含工具调用步骤防误伤守卫。
+- **适配：将 DSH `/goal` 续轮来源纳入 `DIRECT_REQUEST_SOURCE_KINDS`（#21）**（[src/session/message-source.ts](../src/session/message-source.ts)）：
+  - 将 `'goal'` 加入 `DIRECT_REQUEST_SOURCE_KINDS`，使 `source.kind === 'goal'` 的续轮消息在 `ContinuationState.isHostContext()`、`incrementalMessages()`、`latestUserRequest()`、`fitMessagesToBudget()` 与 `hasMatchingLateToolResults()` 中与 `user`/`schedule`/`im`/`webhook` 一致处理。
+- **台账与验证**：登记 [docs/claims.md](../docs/claims.md) #63（`sendStepUpdatesForGen` `\n⚠ %s\n` 与 `agy` 内部实验性 `GoalStopHook` 反汇编实证）；[tests/tool-schema-and-refusal.test.ts](../tests/tool-schema-and-refusal.test.ts) 与 [tests/session-core.test.ts](../tests/session-core.test.ts) 补齐全部回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 219/219）全绿通过。
+
 ## 1.3.20 · 2026-12-11（全仓深度回溯审计 P1/P2/P3 全量加固与适配 `antigravity-cli 1.5.29`）
 
 - **适配 `antigravity-cli 1.5.29`**：

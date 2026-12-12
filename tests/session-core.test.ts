@@ -4922,4 +4922,84 @@ describe('v1.0 session core invariants and adapter regressions', () => {
     const afterClear = await reloaded.listAllModels('antigravity-acp')
     expect(afterClear.map((m) => m.id)).toEqual(['gemini-4-neon', 'new-account-model'])
   })
+
+  it('Issue #21: fails PromptTurn with canonical QUOTA code on Individual quota reached banner and treats source.kind=goal as direct user request', async () => {
+    // 1. PromptTurn 收到 agy acp 的 \n⚠ Individual quota reached...\n + end_turn 必须输出 finish.reason.kind=error & code=QUOTA
+    let resolvePrompt!: (res: { stopReason: 'end_turn' }) => void
+    const terminations: Array<{ reason: string; clean?: boolean }> = []
+    const turn = new PromptTurn('sid-quota-goal', {
+      link: {
+        prompt: () => new Promise<{ stopReason: 'end_turn' }>((r) => { resolvePrompt = r }),
+        cancel: async () => undefined,
+      } as unknown as AgentLink,
+      bridge: { hasPending: () => false, deliverResults: async () => undefined } as never,
+      bridgeOwner: 'sid-quota-goal',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 1,
+      onTerminate: (reason, info) => terminations.push({ reason, clean: info?.clean }),
+    })
+    turn.startPrompt([{ type: 'text', text: 'continue goal round' }])
+    turn.handleSessionUpdate({
+      sessionId: 'sid-quota-goal',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 37m.\n',
+        },
+      },
+    } as never)
+    resolvePrompt({ stopReason: 'end_turn' })
+
+    const chunks: StreamChunk[] = []
+    for (;;) {
+      const c = await turn.nextChunk()
+      if (!c) break
+      chunks.push(c)
+    }
+    expect(chunks.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: {
+          code: 'QUOTA',
+        },
+      },
+    })
+    expect(terminations).toHaveLength(1)
+    expect(terminations[0]?.clean).toBe(true)
+
+    // 2. source.kind === 'goal' 在 latestUserRequest、incrementalMessages、fitMessagesToBudget 与 ContinuationState 中均视为直接请求
+    const sys = createSystemMessage('SYS')
+    const goalReq = createUserMessage({
+      content: [{ type: 'text', text: 'Goal round 2: finish remaining steps' }],
+      source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 2 } as never,
+    })
+    const notice = createUserMessage({
+      content: [{ type: 'text', text: 'time context reminder' }],
+      source: { kind: 'time-context' } as never,
+    })
+    expect(latestUserRequest([sys, goalReq, notice])).toBe(goalReq)
+
+    const inc = incrementalMessages([sys, goalReq, notice], 1)
+    expect(inc[inc.length - 1]).toBe(goalReq)
+
+    const longHist = createUserMessage({ content: [{ type: 'text', text: 'X'.repeat(400) }], source: { kind: 'user' } })
+    const asst = createAssistantMessage({
+      content: [{ type: 'text', text: 'previous reply' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-hydrogen' },
+    })
+    const fitted = fitMessagesToBudget([sys, longHist, asst, goalReq], 0, 220)
+    expect(fitted.messages.at(-1)).toBe(goalReq)
+
+    const cont = new ContinuationState({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-hydrogen',
+      messages: [sys, longHist],
+    })
+    cont.emitted({ type: 'text', text: 'previous reply' })
+    expect(cont.isHostContext(goalReq)).toBe(false)
+    expect(cont.isHostContext(notice)).toBe(true)
+    expect(cont.trimTrailingHostContext([sys, longHist, asst, goalReq]).at(-1)).toBe(goalReq)
+  })
 })
