@@ -1245,19 +1245,19 @@ describe('v1.0 session core invariants and adapter regressions', () => {
     expect((await store.listAllModels('antigravity-acp')).map((m) => m.id)).toEqual(['model-b'])
   })
 
-  it('CatalogStore returns conservative fallback contextWindow before observation without polluting cache, and prefers observed values', async () => {
+  it('CatalogStore returns conservative fallback contextWindow before observation without polluting cache, caps reported window at 512K, and preserves raw observed values on disk', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-ctx-'))
     dirs.push(cacheDir)
 
-    expect(defaultContextWindowFor('gemini-4-neon')).toBe(1_048_576)
+    expect(defaultContextWindowFor('gemini-4-neon')).toBe(512_000)
     expect(defaultContextWindowFor('claude-sonnet-5-5')).toBe(200_000)
     expect(defaultContextWindowFor('gpt-oss-120b-medium')).toBe(128_000)
 
     const store = new CatalogStore({ cacheDir })
     store.observeConfigOptions(configOptionsFor('gemini-4-neon', 'high'), { authoritative: true })
 
-    // 未跑过真实回合前，resolveModel 仍提供家族保守兜底，避免已有会话切模型被 DSH 压缩检查阻断
-    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(1_048_576)
+    // 未跑过真实回合前，resolveModel 提供家族保守兜底（Gemini 已对齐 agy acp 512K 红线），不拉高 200K/128K 模型
+    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
     expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(200_000)
     expect((await store.resolveModel('antigravity-acp', 'gpt-oss-120b-medium')).context?.contextWindow).toBe(128_000)
 
@@ -1268,12 +1268,19 @@ describe('v1.0 session core invariants and adapter regressions', () => {
     }
     expect(savedBefore.models.find((m) => m.id === 'claude-sonnet-5-5')?.contextWindow).toBeUndefined()
 
-    // 一旦收到上游实测 usage_update.size，立刻覆盖兜底并持久化
-    store.noteContextWindow('claude-sonnet-5-5', 1_000_000)
-    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(1_000_000)
+    // 上游标称 1M 在对外上报时封顶为 512,000（Issue #22），但 catalog.json 保留原始观测值；<= 512K 的观测值原样透传
+    store.noteContextWindow('gemini-4-neon', 1_048_576)
+    store.noteContextWindow('claude-sonnet-5-5', 400_000)
+    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
+    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(400_000)
     await store.flush()
+    const savedAfter = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
+      models: Array<{ id: string; contextWindow?: number }>
+    }
+    expect(savedAfter.models.find((m) => m.id === 'gemini-4-neon')?.contextWindow).toBe(1_048_576)
     const reloaded = new CatalogStore({ cacheDir })
-    expect((await reloaded.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(1_000_000)
+    expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
+    expect((await reloaded.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(400_000)
   })
 
   it('usage accounting, upstream error notice detection, and model-router pure helpers work accurately', () => {

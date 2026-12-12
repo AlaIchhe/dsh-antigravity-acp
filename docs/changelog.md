@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.22 · 2026-12-12（修复 #22：对外上报上下文窗口对齐 `agy acp` 实测 512K 红线）
+
+- **优化：将上报给 DSH 的模型上下文窗口按 `agy acp` 实际 `512,000` 上限封顶（#22）**（[src/session/catalog-store.ts](../src/session/catalog-store.ts)）：
+  - 鉴于 `agy acp`（实测至 `1.5.29`）对标称 1M 的 Gemini 内部固定在 `512,000` 触发静默 `CORTEX_STEP_TYPE_CHECKPOINT` 重置且不认 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，在 `CatalogStore.resolveModel()` 对外上报 `context.contextWindow` 时直接按 `AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW = 512_000` 封顶（同步更新 Gemini 兜底默认值为 `512_000`）；
+  - 不影响 Claude 200K / 128K 等较小窗口模型，同时 `catalog.json` 仍保留上游原始观测值以便未来上游放开 1M 限制时一键恢复；零额外配置负担，使 DSH 上下文水位与自动压缩（含 `session/fork` 压缩路径）开箱即对齐真实 512K 红线。
+- **验证**：更新 [docs/claims.md](../docs/claims.md) #46 与 [tests/session-core.test.ts](../tests/session-core.test.ts) 回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 219/219）全绿通过。
+
 ## 1.3.21 · 2026-12-12（修复 #21：全面拦截 `Individual quota reached` 等额度耗尽通告返回标准 `QUOTA` 码并补齐 DSH `/goal` 来源适配）
 
 - **修复：全面拦截 `agy acp` 额度耗尽/过载通告并对齐 DSH 标准 `QUOTA` 错误码（#21）**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)）：

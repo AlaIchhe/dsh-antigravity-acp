@@ -77,7 +77,15 @@ const TIER_LABELS: Record<string, string> = {
   max: 'Max',
 }
 
-const DEFAULT_GEMINI_CONTEXT_WINDOW = 1_048_576
+/**
+ * `agy acp` 内部执行器实际的 `ContextWindowMetadata.max_context_tokens` 固定上限（见 docs/claims.md #46、#62，Issue #22）：
+ * 即使上游在 `usage_update.size` 为 Gemini 下发 1,048,576（1M），逼近 512,000 时也会在后台静默触发
+ * `CORTEX_STEP_TYPE_CHECKPOINT` 重置；对外上报给 DSH 的上下文窗口统一按此上限封顶，确保 DSH 水位显示准确
+ * 且自身自动压缩与 `session/fork` 路径抢先触发。`catalog.json` 仍保留上游原始观测值，未来放开时调大常量即可恢复。
+ */
+export const AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW = 512_000
+
+const DEFAULT_GEMINI_CONTEXT_WINDOW = AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW
 const DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000
 const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000
 
@@ -497,9 +505,10 @@ export class CatalogStore {
     }
     const known = this.#acpModels.get(modelId) ?? this.#cliModels.get(modelId)
     const modalities = this.#inputModalities()
-    const contextWindow = this.#contextWindows.get(modelId)
+    const rawContextWindow = this.#contextWindows.get(modelId)
       ?? known?.contextWindow
       ?? defaultContextWindowFor(modelId)
+    const contextWindow = Math.min(rawContextWindow, AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW)
     const reasoning = this.#buildReasoningInfo(modelId)
     return {
       provider,
