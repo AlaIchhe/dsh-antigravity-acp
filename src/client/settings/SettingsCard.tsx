@@ -113,10 +113,11 @@ export function AntigravitySettingsCard({
       advBaselineRef.current = nextAdv
       setAdvBaseline(nextAdv)
       setAdvDraft((prev) => (sameAdvancedSettings(prev, prevAdvBaseline) ? nextAdv : prev))
+      api.setComposerQuotaVisible(nextAdv.showComposerQuota)
     } catch (error) {
       if (alive.current) setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
     }
-  }, [remote, t])
+  }, [api, remote, t])
 
   const loadModels = React.useCallback(async (force = false) => {
     const reqId = ++modelsReqRef.current
@@ -294,6 +295,9 @@ export function AntigravitySettingsCard({
     if (advDraft.resumeSessions !== advBaseline.resumeSessions) {
       ops.push({ op: 'set', path: ['resumeSessions'], value: advDraft.resumeSessions })
     }
+    if (advDraft.showComposerQuota !== advBaseline.showComposerQuota) {
+      ops.push({ op: 'set', path: ['showComposerQuota'], value: advDraft.showComposerQuota })
+    }
     if (advDraft.idleRecycleMs.trim() !== advBaseline.idleRecycleMs.trim()) {
       ops.push({ op: 'set', path: ['idleRecycleMs'], value: idleParsed })
     }
@@ -305,6 +309,7 @@ export function AntigravitySettingsCard({
       proxyUrl: advDraft.proxyUrl.trim(),
       agyCliPath: advDraft.agyCliPath.trim(),
       resumeSessions: advDraft.resumeSessions,
+      showComposerQuota: advDraft.showComposerQuota,
       idleRecycleMs: String(idleParsed),
       cancelGraceMs: String(graceParsed),
     }
@@ -312,6 +317,7 @@ export function AntigravitySettingsCard({
       advBaselineRef.current = normalized
       setAdvBaseline(normalized)
       setAdvDraft(normalized)
+      api.setComposerQuotaVisible(normalized.showComposerQuota)
     })
   }
 

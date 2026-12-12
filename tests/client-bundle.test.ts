@@ -122,6 +122,7 @@ function loadClientBundleWithService(
   const mountCalls: Array<{ package: string; descriptors: InvocationDescriptor[] }> = []
   const injectDecls: string[][] = [plugin.inject]
   const slots = new Map<string, RegisteredSlot>()
+  const eventListeners = new Map<string, Set<(ns?: string) => void>>()
   let mountedFace: Record<string, (...args: unknown[]) => Promise<unknown>> | undefined = overrides?.face
 
   const ctx = {
@@ -141,7 +142,15 @@ function loadClientBundleWithService(
         if (service) mountedFace = bindRealServiceWithGatewayValidation(spec.descriptors, service)
         return () => { mountedFace = undefined }
       },
-      $on: () => () => {},
+      $on: (event: string, listener: (ns?: string) => void) => {
+        let set = eventListeners.get(event)
+        if (!set) {
+          set = new Set()
+          eventListeners.set(event, set)
+        }
+        set.add(listener)
+        return () => { set?.delete(listener) }
+      },
       settings: overrides?.settings ?? {
         describe: async () => ({
           ok: true,
@@ -171,7 +180,10 @@ function loadClientBundleWithService(
   }
 
   plugin.apply(ctx)
-  return { plugin, mountCalls, injectDecls, slots, getMountedFace: () => mountedFace }
+  const emitRemoteEvent = (event: string, ns?: string) => {
+    for (const listener of eventListeners.get(event) ?? []) listener(ns)
+  }
+  return { plugin, mountCalls, injectDecls, slots, getMountedFace: () => mountedFace, emitRemoteEvent }
 }
 
 describe('dist/client.js bundled TSX client', () => {
@@ -1232,5 +1244,143 @@ describe('dist/client.js bundled TSX client', () => {
     expect(enJson).toContain('Unknown')
     expect(enJson).not.toContain('0%')
     enTree.unmount()
+  })
+
+  it('hides AgYQuotaPill and stops background polling when showComposerQuota is false, and reacts live to setting updates', async () => {
+    let showComposerQuota = false
+    let revision = 1
+    let readQuotaCalls = 0
+    let intervalSets = 0
+    let intervalClears = 0
+    let nextTimerId = 1
+    const activeTimers = new Set<number>()
+
+    const fakeSetInterval = ((_fn: () => void, _ms?: number) => {
+      intervalSets += 1
+      const id = nextTimerId++
+      activeTimers.add(id)
+      return id as unknown as ReturnType<typeof setInterval>
+    }) as typeof setInterval
+    const fakeClearInterval = ((id?: ReturnType<typeof setInterval>) => {
+      if (typeof id === 'number' && activeTimers.delete(id)) intervalClears += 1
+    }) as typeof clearInterval
+
+    const face = {
+      readQuota: async () => {
+        readQuotaCalls += 1
+        return {
+          ok: true as const,
+          value: {
+            status: 'ok' as const,
+            updatedAt: '2026-12-13T00:00:00Z',
+            groups: [{ name: 'Gemini Models', models: ['gemini-4-neon'], buckets: [{ name: '5h', window: '5h', remainingPct: 77, disabled: false }] }],
+          },
+        }
+      },
+      listModels: async () => ({ ok: true as const, value: { status: 'ok' as const, models: [] } }),
+      listAccounts: async () => ({
+        ok: true as const,
+        value: { activeAccountId: 'primary', accounts: [{ id: 'primary', alias: '主账号', system: true, active: true, ready: true }], auth: { phase: 'idle' as const }, cliInstalled: true },
+      }),
+    }
+
+    const settings = {
+      describe: async () => ({
+        ok: true,
+        value: {
+          writable: true,
+          namespaces: [{ ns: 'llm-antigravity-acp', revision, value: { hiddenModels: [], showComposerQuota } }],
+        },
+      }),
+      mutate: async (_ns: string, ops: Array<{ op: 'set'; path: string[]; value: unknown }>) => {
+        for (const op of ops) {
+          if (op.path[0] === 'showComposerQuota' && typeof op.value === 'boolean') {
+            showComposerQuota = op.value
+          }
+        }
+        revision += 1
+        return { ok: true, value: { revision } }
+      },
+    }
+
+    const { slots, emitRemoteEvent } = loadClientBundleWithService(undefined, {
+      face,
+      settings,
+      setInterval: fakeSetInterval,
+      clearInterval: fakeClearInterval,
+    })
+    const pillSlot = slots.get('antigravity-quota')!
+    const pillProps = pillSlot.row.inject!('sess-hide-pill')
+
+    // 1. 初始配置 showComposerQuota=false：不渲染药丸、不调 readQuota、不注册后台轮询定时器
+    let pillTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      pillTree = TestRenderer.create(React.createElement(pillSlot.component, pillProps))
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    expect(pillTree.toJSON()).toBeNull()
+    expect(readQuotaCalls).toBe(0)
+    expect(intervalSets).toBe(0)
+    expect(activeTimers.size).toBe(0)
+
+    // 2. 外部更新 showComposerQuota=true 并派发 settings/document-updated：立即渲染药丸并启动轮询
+    showComposerQuota = true
+    revision += 1
+    await act(async () => {
+      emitRemoteEvent('settings/document-updated', 'llm-antigravity-acp')
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    expect(JSON.stringify(pillTree.toJSON())).toContain('77%')
+    expect(readQuotaCalls).toBe(1)
+    expect(intervalSets).toBe(1)
+    expect(activeTimers.size).toBe(1)
+
+    // 3. 再次关闭 showComposerQuota=false：立即隐藏药丸并清理后台轮询定时器
+    showComposerQuota = false
+    revision += 1
+    await act(async () => {
+      emitRemoteEvent('settings/document-updated', 'llm-antigravity-acp')
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    expect(pillTree.toJSON()).toBeNull()
+    expect(intervalClears).toBe(1)
+    expect(activeTimers.size).toBe(0)
+
+    // 4. 在设置页「连接与高级」里切换 showComposerQuota 并保存，即使无外部事件也能即时同步给药丸
+    const settingsSlot = slots.get('antigravity-acp')!
+    const settingsProps = settingsSlot.row.inject!()
+    let settingsTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      settingsTree = TestRenderer.create(React.createElement(settingsSlot.component, settingsProps))
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    const textOf = (node: TestRenderer.ReactTestInstance): string =>
+      node.children.map((c) => (typeof c === 'string' ? c : textOf(c))).join('')
+    const advTabBtn = settingsTree.root.findAllByType('button').find((b) => textOf(b).includes('连接与高级'))
+    expect(advTabBtn).toBeDefined()
+    await act(async () => {
+      advTabBtn!.props.onClick()
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    const switches = settingsTree.root.findAll((node) => node.type === 'button' && node.props.role === 'switch')
+    // 第二个 SwitchRow 是 showComposerQuota（当前为 false）
+    const composerQuotaToggle = switches.find((btn) => btn.props['aria-checked'] === false)
+    expect(composerQuotaToggle).toBeDefined()
+    await act(async () => {
+      composerQuotaToggle!.props.onClick()
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    const saveBtn = settingsTree.root.findAllByType('button').find((b) => textOf(b).includes('保存高级配置'))
+    expect(saveBtn).toBeDefined()
+    await act(async () => {
+      saveBtn!.props.onClick()
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    expect(showComposerQuota).toBe(true)
+    expect(JSON.stringify(pillTree.toJSON())).toContain('77%')
+    expect(activeTimers.size).toBe(1)
+
+    settingsTree.unmount()
+    pillTree.unmount()
   })
 })

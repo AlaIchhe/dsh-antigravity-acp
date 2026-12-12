@@ -1,6 +1,6 @@
 /**
  * 设置页「连接与高级」标签：可视化编辑全部热更新配置项
- * （proxyUrl、agyCliPath、resumeSessions、idleRecycleMs、cancelGraceMs）
+ * （proxyUrl、agyCliPath、resumeSessions、showComposerQuota、idleRecycleMs、cancelGraceMs）
  * 及官方 CLI 会话磁盘维护（查看占用 / 压缩冗余 / 清理旧会话）。
  */
 import React from 'react'
@@ -13,6 +13,7 @@ export interface AdvancedSettingsDraft {
   proxyUrl: string
   agyCliPath: string
   resumeSessions: boolean
+  showComposerQuota: boolean
   idleRecycleMs: string
   cancelGraceMs: string
 }
@@ -28,6 +29,7 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
     proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
     resumeSessions: value?.resumeSessions !== false,
+    showComposerQuota: value?.showComposerQuota !== false,
     idleRecycleMs: idleRaw,
     cancelGraceMs: graceRaw,
   }
@@ -38,6 +40,7 @@ export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettin
     a.proxyUrl.trim() === b.proxyUrl.trim()
     && a.agyCliPath.trim() === b.agyCliPath.trim()
     && a.resumeSessions === b.resumeSessions
+    && a.showComposerQuota === b.showComposerQuota
     && a.idleRecycleMs.trim() === b.idleRecycleMs.trim()
     && a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
   )
@@ -181,6 +184,14 @@ export function AdvancedTab({
         checked={draft.resumeSessions}
         disabled={disabled}
         onChange={(checked) => onChange({ ...draft, resumeSessions: checked })}
+      />
+
+      <SwitchRow
+        label={t('advanced.showComposerQuota.label')}
+        description={t('advanced.showComposerQuota.desc')}
+        checked={draft.showComposerQuota}
+        disabled={disabled}
+        onChange={(checked) => onChange({ ...draft, showComposerQuota: checked })}
       />
 
       <div className="dpui-grid-2">

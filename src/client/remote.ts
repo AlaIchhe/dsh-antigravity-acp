@@ -95,6 +95,10 @@ export interface AntigravityClientApi {
   /** 账号切换/登录/删除/取数方式变更后通知药丸与设置页同步；`invalidate: true` 时清空客户端额度缓存。 */
   notifyAccountChanged(options?: { invalidate?: boolean }): void
   subscribeAccountChanged(listener: () => void): () => void
+  /** 读取/同步对话输入框额度药丸的显隐偏好（设置页保存后立即同步给药丸，避免等待整页刷新）。 */
+  getComposerQuotaVisible(): boolean | undefined
+  setComposerQuotaVisible(visible: boolean): void
+  subscribeComposerQuotaVisible(listener: (visible: boolean) => void): () => void
 
   listModels(force?: boolean): Promise<ModelsResult>
   listAccounts(): Promise<AccountsResult>
@@ -139,6 +143,8 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   const quotaListeners = new Set<(snapshot: QuotaSnapshot) => void>()
   const accountQuotaListeners = new Map<string, Set<(snapshot: QuotaSnapshot) => void>>()
   const accountListeners = new Set<() => void>()
+  const composerQuotaListeners = new Set<(visible: boolean) => void>()
+  let composerQuotaVisible: boolean | undefined
   let currentQuotaCache: QuotaSnapshot | null = null
   const accountQuotaCache = new Map<string, QuotaSnapshot>()
   let activeAccountIdCache: string | null = null
@@ -305,6 +311,18 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     subscribeAccountChanged(listener) {
       accountListeners.add(listener)
       return () => { accountListeners.delete(listener) }
+    },
+    getComposerQuotaVisible() {
+      return composerQuotaVisible
+    },
+    setComposerQuotaVisible(visible) {
+      if (composerQuotaVisible === visible) return
+      composerQuotaVisible = visible
+      for (const listener of composerQuotaListeners) listener(visible)
+    },
+    subscribeComposerQuotaVisible(listener) {
+      composerQuotaListeners.add(listener)
+      return () => { composerQuotaListeners.delete(listener) }
     },
     listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
     listAccounts() {
