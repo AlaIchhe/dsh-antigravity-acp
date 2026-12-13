@@ -13,11 +13,12 @@ import {
   resolveQuotaGroupForModel,
 } from '../shared/model-groups.js'
 import type { GroupedQuotaEntry, QuotaGroupMatch } from '../shared/model-groups.js'
-import { PROVIDER_ID } from '../shared/rpc-contract.js'
-import type { QuotaBucket, QuotaSnapshot } from '../shared/rpc-contract.js'
+import { PROVIDER_ID, SETTINGS_ENTRY_ID, matchSettingsNamespace } from '../shared/rpc-contract.js'
+import type { QuotaBucket, QuotaSnapshot, SettingsNamespaceLike } from '../shared/rpc-contract.js'
 import { createStaticTranslator, useClientTranslator } from './i18n.js'
 import type { ClientLocaleServiceLike, TranslateFn } from './i18n.js'
-import type { AntigravityClientApi } from './remote.js'
+import { unwrapEnvelope } from './remote.js'
+import type { AntigravityClientApi, ClientContextLike } from './remote.js'
 
 const POLL_INTERVAL_MS = 300_000
 const DEFAULT_T = createStaticTranslator('zh')
@@ -183,23 +184,68 @@ export interface ModelDirectoryStoreLike {
 export function AgYQuotaPill({
   store,
   api,
+  remote,
   locale,
 }: {
   store: ModelDirectoryStoreLike
   api: AntigravityClientApi
+  remote?: ClientContextLike['remote']
   locale?: ClientLocaleServiceLike
 }) {
   const t = useClientTranslator(locale)
   const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const isAcp = snapshot?.current?.provider === PROVIDER_ID
   const model = snapshot?.current?.model
+  const [pillEnabled, setPillEnabled] = React.useState<boolean | null>(() => {
+    const cached = api.getComposerQuotaVisible()
+    if (cached !== undefined) return cached
+    return typeof remote?.settings?.describe === 'function' ? null : true
+  })
   const [data, setData] = React.useState<QuotaSnapshot | null>(() => api.getCachedCurrentQuota())
   const [refreshing, setRefreshing] = React.useState(false)
   const loadRef = React.useRef<((force: boolean) => Promise<void>) | undefined>(undefined)
 
+  // 同步「显示输入框额度药丸」热更新开关；未读取到前不触发药丸渲染与轮询，关闭后立即停止后台定时器。
+  React.useEffect(() => {
+    let alive = true
+    const offLocal = api.subscribeComposerQuotaVisible((visible) => {
+      if (alive) setPillEnabled(visible)
+    })
+    const syncFromSettings = async () => {
+      if (typeof remote?.settings?.describe !== 'function') {
+        if (alive) setPillEnabled(true)
+        return
+      }
+      try {
+        const doc = unwrapEnvelope(await remote.settings.describe()) as {
+          namespaces?: SettingsNamespaceLike[]
+        } | undefined
+        if (!alive) return
+        const ns = matchSettingsNamespace(doc?.namespaces)
+        const visible = ns?.value?.showComposerQuota !== false
+        api.setComposerQuotaVisible(visible)
+        setPillEnabled(visible)
+      } catch {
+        // 设置接口瞬时异常时回退默认显示，避免误隐藏。
+        if (alive) setPillEnabled((prev) => (prev === null ? true : prev))
+      }
+    }
+    void syncFromSettings()
+    const offSettings = remote?.$on?.('settings/document-updated', (ns) => {
+      if (!ns || ns === SETTINGS_ENTRY_ID || ns.endsWith(`:${SETTINGS_ENTRY_ID}`)) {
+        void syncFromSettings()
+      }
+    })
+    return () => {
+      alive = false
+      offLocal()
+      if (typeof offSettings === 'function') offSettings()
+    }
+  }, [api, remote])
+
   // 同账号下切模型不重发 RPC：单次快照已含所有额度组，仅前端切换展示分组。
   React.useEffect(() => {
-    if (!isAcp) return
+    if (!isAcp || pillEnabled !== true) return
     let alive = true
     let lastAttemptAt = 0
     let loadSeq = 0
@@ -260,9 +306,9 @@ export function AgYQuotaPill({
         document.removeEventListener('visibilitychange', onVisibilityChange)
       }
     }
-  }, [api, isAcp])
+  }, [api, isAcp, pillEnabled])
 
-  if (!isAcp) return null
+  if (!isAcp || pillEnabled !== true) return null
 
   const groups = groupedQuotas(data, t)
   const activeModel = model ?? data?.requestedModel

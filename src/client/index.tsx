@@ -105,6 +105,7 @@ const clientPlugin = {
           inject: (sessionId: string) => ({
             store: scope.modelDirectories!.directoryFor(sessionId).store,
             api,
+            remote: ctx.remote,
             locale: getLocale(),
           }),
         },

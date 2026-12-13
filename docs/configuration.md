@@ -13,6 +13,7 @@
 | `agyCliPath` | 未设置 | 是 | 官方 `agy` CLI 路径；留空依次查 `AGY_CLI_BIN`、PATH 与平台默认目录。 |
 | `proxyUrl` | 未设置 | 是 | 显式出网代理（如 `http://127.0.0.1:7890`）；留空继承宿主代理，宿主未配置时直连。支持 HTTP/HTTPS、SOCKS5/SOCKS5H，始终自动绕过 `localhost`/`127.0.0.1`/`::1`。 |
 | `resumeSessions` | `true` | 是 | 跨进程通过 `session/resume` 接回原 ACP 会话；映射存于 `$DSH_HOME/cache/antigravity-acp/sessions.json`（格式 v3）。 |
+| `showComposerQuota` | `true` | 是 | 在对话输入框右侧显示 Antigravity 额度药丸；关闭后隐藏药丸并停止其 5 分钟后台定时轮询（不影响设置页账号卡片及外部插件读取额度）。 |
 | `cancelGraceMs` | `30000` | 是 | 用户取消后等待 agent 确认停止的上限（毫秒）；`0` 表示立即回收进程。 |
 | `idleRecycleMs` | `900000` | 是 | 空闲共享 ACP 进程保留时长（毫秒，默认 15 分钟）；超时回收，下次按 `session/resume` 接回。`0` 表示不回收。 |
 | `cliCreditsEnabled` | `false` | 是 | 套餐额度**固定**经官方 `agy --output-format json --print /usage` 获取（插件不再直连 Google HTTP）。开启此项后额外运行 `agy --output-format json --print /credits` 一并显示 AI Credits 余额；开启会多启动一次 CLI 进程（单次约 6–7s，命中缓存不重复）。 |
