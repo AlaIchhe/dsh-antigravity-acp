@@ -75,16 +75,23 @@ function compareVersions(a: string, b: string): number {
 }
 
 /**
- * 只实现本包声明使用的语法（`>=a <b` 以 `||` 连接）；范围写歪会在这里显式失败，
+ * 只实现本包声明使用的语法（`>=a <b` 与 `^a.b.c`，以 `||` 连接）；范围写歪会在这里显式失败，
  * 而不是静默放行。
  */
 function satisfies(version: string, range: string): boolean {
   const clauses = range.split('||').map((clause) => clause.trim())
   if (clauses.length === 0 || clauses.some((clause) => clause === '')) throw new Error(`范围无法解析: ${range}`)
+  const major = parseVersion(version).nums[0]
   return clauses.some((clause) => {
     const comparators = clause.split(/\s+/).filter(Boolean)
     if (comparators.length === 0) throw new Error(`范围无法解析: ${range}`)
     return comparators.every((comparator) => {
+      // `^a.b.c`（本包只用于 major > 0）等价于 `>=a.b.c <(a+1).0.0-0`。
+      const caret = /^\^(.+)$/.exec(comparator)
+      if (caret) {
+        const base = caret[1]!
+        return compareVersions(version, base) >= 0 && major === parseVersion(base).nums[0]
+      }
       const match = /^(>=|<=|>|<)(.+)$/.exec(comparator)
       if (!match) throw new Error(`不支持的范围比较符（本包只声明区间形式）: ${comparator}`)
       const order = compareVersions(version, match[2]!)
@@ -148,6 +155,22 @@ describe('宿主兼容性声明', () => {
       expect(inject).toContain(pkg)
     }
     expect(inject).not.toContain('@deepseek-ai/dsh-client-ui-slots')
+  })
+
+  /**
+   * `engines.node` 需与 DSH `0.3.0-rc.1` 自身的 `engines.node`（`^24.22.3 || >=26.13.1`）
+   * 保持一致：宿主跑不起来的 Node 版本（25.x 等奇数版）不该被本包声明为支持，
+   * 所以这里显式钉住 `^24.22.3 || >=26.13.1`，不允许回退成 `>=24.22.3` 那种超集写法。
+   */
+  it('engines.node 与 DSH 自身的 Node 要求一致（排除 25.x 等非受支持版本）', () => {
+    expect(manifest.engines?.node).toBe('^24.22.3 || >=26.13.1')
+    const range = manifest.engines!.node!
+    for (const version of ['24.22.3', '24.23.0', '24.99.9', '26.13.1', '26.14.0', '27.0.0']) {
+      expect(satisfies(version, range), `Node ${version} 应满足 ${range}`).toBe(true)
+    }
+    for (const version of ['24.22.2', '24.21.0', '25.0.0', '25.9.9', '26.13.0', '22.19.0', '23.11.0']) {
+      expect(satisfies(version, range), `Node ${version} 不应满足 ${range}`).toBe(false)
+    }
   })
 
   it('声明 engines.dsh、图标与多语言展示元数据', () => {

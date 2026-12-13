@@ -4,9 +4,24 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.0.1 · 2026-12-13（修正兼容性声明：`engines.node` 与 DSH 对齐、补全 `agy` 版本要求与豁免流程）
+
+- **修正：`engines.node` 改为 `^24.22.3 || >=26.13.1`，与 DSH `0.3.0-rc.1` 自身的 Node 要求完全一致**（[package.json](../package.json)）：
+  - 原写法 `>=24.22.3` 把 Node `25.x` 等奇数版也算作支持，而 DSH 自身在 `^24.22.3 || >=26.13.1` 之外根本不会启动，声明与事实不符；现改为逐字对齐宿主。
+  - [tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts) 为该范围补回归断言（接受 `24.22.3`/`24.99.9`/`26.13.1`/`27.0.0`，拒绝 `24.22.2`/`25.x`/`26.13.0`/`22.x`），并给测试内的区间求值器补上 `^a.b.c` 支持。
+- **修正：README 兼容性说明重写为独立章节**（[README.md](../README.md)）：
+  - 原来只是一句「`2.x` 起要求 DSH …、Node …，并对齐 React 19 与 `dsh-provider-ui@0.3.0`」的顺带说明，缺 `agy` CLI 版本这一最关键维度，还把构建期依赖 `dsh-provider-ui` 写成用户需要对齐的运行时要求（它其实已被打包进 `dist/client.js`，客户端只从宿主取 `react` 与 `react/jsx-runtime`）。
+  - 现改为兼容表（DSH / Node / `agy` / React 与 `dsh-provider-ui`）+ 按版本分层的 `agy` 能力依赖 + 「不再支持」+「不满足要求时会发生什么」四段：给出 DSH 拒绝安装时的 `incompatible-version` 表现、`allow-version` 精确版本豁免与 `revoke-version` 收回命令。
+  - 同时修掉降级命令漏写 `--profile <profile>` 的问题（`dsh plugin` 的第一个参数必须是 `--profile <name>`，原命令照抄无法执行）。
+- **修正：`agy` 版本下限不再写成 `1.5.30`**（[README.md](../README.md)、[docs/claims.md](../docs/claims.md) #65）：
+  - 复核本仓库 2026-12-07 实机抓取的 `agy 1.5.25` CLI 契约快照（`live/help-acp.txt`，与同批 `agy-contract-reference.json` 的 `agy_version: 1.5.25` 一致），其 `agy acp --help` 第 10 行已列出 `--cli_dir_name`；据此**插件无条件下发该参数并不要求 `1.5.30`**，`1.5.30` 的差异只在 `agy acp` 开始遵循 `settings.json` 的 `permissions`（见 #64）。
+  - README 现表述为「实测基线 `1.5.30`，硬性下限 `1.5.25`」，并分层列出 `agy usage --json`（`1.5.22+`）、`session/fork`（`1.5.23+`）、`permissions` 隔离（`1.5.30+`）各自缺失时的影响；台账新增 #65 记录该实测证据。
+- **精简**：[docs/reference.md](../docs/reference.md) 不再重复罗列版本要求，改为链接 README 的「兼容性」章节，避免两处口径漂移。
+- **验证**：`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 228/228）全绿通过。
+
 ## 2.0.0 · 2026-12-13（**破坏性**：升级至 DSH `>=0.3.0-rc.1`、React 19 与 `dsh-provider-ui@0.3.0`，不再兼容 DSH `0.2.x`）
 
-> **升级提示**：本版删除了全部 DSH `0.2.x` 兼容分支。仍在 DSH `0.2.x` 上的环境请保持 `1.3.23`（`dsh plugin add dsh-bundle-antigravity-acp@1.3.23`），升级到 DSH `>=0.3.0-rc.1` 后再安装 `2.x`。
+> **升级提示**：本版删除了全部 DSH `0.2.x` 兼容分支。仍在 DSH `0.2.x` 上的环境请保持 `1.3.23`（`dsh plugin --profile <profile> add dsh-bundle-antigravity-acp@1.3.23`），升级到 DSH `>=0.3.0-rc.1` 后再安装 `2.x`。
 
 - **清单与依赖**（[package.json](../package.json)、[package-lock.json](../package-lock.json)）：
   - `engines.node` 升至 `>=24.22.3`，`engines.dsh` 由 `0.2.x` 段改为 `>=0.3.0-rc.1 <0.4.0-0`；

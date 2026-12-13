@@ -2,7 +2,9 @@
 
 [返回主页](../README.md) · [配置](configuration.md) · [更新记录](changelog.md) · [开发与验证](development.md)
 
-本文对应 `dsh-bundle-antigravity-acp` **2.0.0**（要求 DSH `>=0.3.0-rc.1 <0.4.0-0`、Node `>=24.22.3`；不兼容 DSH `0.2.x`）。
+本文对应 `dsh-bundle-antigravity-acp` **2.0.1**。
+
+运行环境要求（DSH `>=0.3.0-rc.1 <0.4.0-0`、Node `^24.22.3 || >=26.13.1`、`agy >= 1.5.30`）与不满足时的拒绝/豁免行为见 [README 的「兼容性」章节](../README.md#兼容性)，此处不再重复。
 
 ## 核心架构（方案 A）
 
