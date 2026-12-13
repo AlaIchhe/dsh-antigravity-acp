@@ -54,6 +54,7 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "assets",
     "docs",
     "LICENSE"
   ],

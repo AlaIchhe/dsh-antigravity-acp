@@ -1,6 +1,20 @@
-# 开发、验证与发布（v1.0）
+# 开发、验证与发布
 
 [返回主页](../README.md) · [使用参考](reference.md) · [配置](configuration.md) · [更新记录](changelog.md)
+
+## 从源码安装
+
+先核对[兼容性](../README.md#兼容性)。仓库不提交 `dist/`，不能把 `github:` 地址当作已构建的插件安装。以下为 POSIX shell 示例，按需替换 `web`：
+
+```sh
+git clone https://github.com/AlaIchhe/dsh-antigravity-acp.git
+cd dsh-antigravity-acp
+npm ci
+npm run build
+dsh plugin --profile web add "file:$PWD"
+```
+
+按安装提示重载 DSH，然后[连接账号并开始对话](../README.md#快速开始)。客户端使用宿主提供的 React，`dsh-provider-ui` 随客户端一起打包，用户无需额外安装。
 
 ## 项目结构
 
@@ -10,7 +24,7 @@
 | [`src/settings.ts`](../src/settings.ts) | 唯一配置 Schema（`Config`）与 `liveHostConfig` |
 | [`src/shared/`](../src/shared/) | Host + Client 共享契约（`rpc-contract.ts`、`model-groups.ts`，零 Node 依赖） |
 | [`src/storage/`](../src/storage/) | 统一原子文件写入原语（`atomic-json.ts`） |
-| [`src/accounts/`](../src/accounts/) | 多账号目录隔离（`isolation.ts`）、官方 `agy` 登录与登录态探测驱动（`agy-auth-driver.ts`）、账号状态机（`manager.ts`）；插件零自管 OAuth、零凭据文件读写 |
+| [`src/accounts/`](../src/accounts/) | 账号目录隔离、官方 CLI 登录与登录态探测、本人账号迁移和账号状态管理 |
 | [`src/protocol/`](../src/protocol/) | ACP v1 stdio JSON-RPC 链路（`agent-link.ts`） |
 | [`src/bridge/`](../src/bridge/) | 私有 loopback 多作用域并发 MCP 桥（`mcp-bridge.ts`） |
 | [`src/session/`](../src/session/) | 核心领域：`adapter`、`session-lifecycle`、`turn-registry`、`catalog-store`、`model-router`、`session-coordinator`、`session-reuse`、`session-store`、`transcript`、`turn-runner`、`usage-accounting`、`permission`、`tool-args`、`tool-schema` |
@@ -20,16 +34,23 @@
 
 ## 构建与验证
 
-```console
+在已执行 `npm ci` 的仓库根目录运行：
+
+```sh
 npm run typecheck   # tsc --noEmit && tsc -p tsconfig.client.json --noEmit
 npm run build       # tsc -p tsconfig.build.json && node scripts/build-client.mjs
-npm test            # vitest run（离线隔离回归）
-npm run check       # 顺序执行 typecheck → build → test
+npm run test:fast   # 排除真机套件，适合日常开发
 ```
 
-发版前运行真机集成回归：
+`npm test` 会发现包括真机测试在内的全部套件。非 CI 环境下，若检测到 `agy` 和已登录账号，**默认可能发起真实请求、消耗额度**。`npm run check` 依次执行类型检查、构建和 `npm test`，也遵循这一规则。只做本地验证时可显式关闭真机测试：
 
-```console
+```sh
+AGY_REAL_ACP=0 npm run check
+```
+
+确认可使用测试账号和额度后，显式运行真机集成回归：
+
+```sh
 AGY_REAL_ACP=1 npx vitest run tests/integration-real-agent.test.ts tests/real-usage-accounting.test.ts
 ```
 

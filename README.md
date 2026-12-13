@@ -1,86 +1,135 @@
-# dsh-antigravity-acp
+<p align="center">
+  <img src="icon.svg" width="96" height="96" alt="">
+</p>
+<h1 align="center">Antigravity ACP for DeepSeek Harness</h1>
 
-[![Publish package](https://github.com/AlaIchhe/dsh-antigravity-acp/actions/workflows/publish.yml/badge.svg)](https://github.com/AlaIchhe/dsh-antigravity-acp/actions/workflows/publish.yml)
+<p align="center">
+  在 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> 里使用 Google Antigravity 的模型，沿用 DSH 的工具、审批和沙箱。<br>
+  可直接使用 <code>agy</code> 的登录状态，在 DSH 中切换个人账号、调整思考强度、查看剩余额度。
+</p>
 
-在 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 里接入 Google 官方 **Antigravity ACP agent**（v1.0）：
-用 DSH 的界面选模型、调思考强度、管理多账号与额度，工具调用仍经私有 loopback MCP 桥回到 DSH 审批和执行。
+<p align="center">
+  <a href="https://www.npmjs.com/package/dsh-bundle-antigravity-acp"><img alt="npm 版本" src="https://img.shields.io/npm/v/dsh-bundle-antigravity-acp?color=427ded"></a>
+  <a href="#兼容性"><img alt="插件 2.x 适配 DSH 0.3.x" src="https://img.shields.io/badge/DSH-0.3.x-318ccf"></a>
+  <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-7461d5"></a>
+</p>
 
+<p align="center">
+  <a href="#快速开始">快速开始</a> · <a href="#日常使用">日常使用</a> · <a href="#常见问题">常见问题</a> · <a href="docs/configuration.md">配置</a> · <a href="docs/changelog.md">更新</a>
+</p>
 
-## 核心能力（v1.0）
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/screenshots/quota-popover-dark.png">
+  <source media="(max-width: 600px)" srcset="assets/screenshots/quota-popover-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/features-dark.png">
+  <img src="assets/readme/features-light.png" alt="展开输入框旁的额度标签，查看不同模型组的剩余额度和重置时间。">
+</picture>
 
-- **按账号共享常驻 ACP 进程（方案 A）**：同一账号下的多个并发对话共享一条官方 ACP stdio 进程，按 `sessionId` 多路复用；切换账号或重新登录后自动回收旧进程。
-- **真正并发的私有 MCP 桥**：每个 DSH 对话拥有独立 Bearer token、工具目录、挂起队列与监听器；工具执行、审批与沙箱完全留在 DSH。
-- **原生模型目录与思考强度**：观测 ACP 1.5+ `category === 'model'` 与 `thought_level`（并集只读 `agy models` 家族清单）；设置页通过 `hiddenModels` 控制选择器显示/隐藏。
-- **跨进程会话恢复与活跃续期**：映射持久化在 `sessions.json`（v3），重启后通过 `session/resume` 接回；`promptTimeoutMs` 按无活动超时计时，长任务多步工具循环不会被误杀。
-- **多账号与实时额度（ToS 合规路径）**：系统账号沿用本机官方 `agy` 登录态（不触碰凭据文件）；隔离账号经官方 `agy acp --login` + `--gemini-dir` / `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 独立隔离（无头主机直接粘贴回调 URL 或授权码，RT 导入亦交由官方 `agy` 自身刷新校验）；套餐额度统一经官方 `agy --output-format json --print /usage` 获取（可选开启 `cliCreditsEnabled` 附带查 `/credits`），插件自身对 Google 零直连 HTTP。
-- **类型安全的 RPC 与 TSX 客户端**：Host 与 Client 共享 `src/shared/rpc-contract.ts` 定义的 `remote.antigravity` 9 方法强类型契约，客户端经 rolldown 打包至 `dist/client.js`（零 `node:*` 依赖）。
+*截图使用示例数据。实际可用模型与额度以你的 Antigravity 账号为准。*
 
-> **合规与使用范围说明**：本插件仅通过 Google Antigravity 官方未修改的 `agy acp` / `agy` CLI 接口运行。多账号与 Refresh Token 导入功能**仅限本人个人账号自用与迁移**，请勿跨用户共享、池化或转售账号额度（遵守 Google Antigravity Terms of Service §6）。
+## 快速开始
 
-## 安装
+### 兼容性
 
-```bash
-# 从 npm 安装（正式版）
-dsh plugin --profile <profile> add dsh-bundle-antigravity-acp
-# 或安装预发版（rc）
-dsh plugin --profile <profile> add dsh-bundle-antigravity-acp@rc
+| 插件 | DeepSeek Harness | 安装建议 |
+| --- | --- | --- |
+| **2.x** | `>=0.3.0-rc.1 <0.4.0-0` | 按下方步骤安装 |
+| **1.3.23** | `0.2.x` | 保留此版本，升级 DSH 后再换 2.x |
+
+使用 2.x 需要 Node.js `^24.22.3` 或 `>=26.13.1`，以及有权使用 Antigravity 的 Google 账号。官方 CLI `agy` 最低支持 `1.5.25`，实测基线为 `1.5.30`。尚未安装 `agy`？可以稍后在插件设置页安装。
+
+### 1. 安装插件
+
+在运行 DSH 的机器上执行。以下以 `web` 为例；如果你使用其他 profile，请把 `web` 换成对应名称。
+
+```sh
+dsh plugin --profile web add dsh-bundle-antigravity-acp
 ```
 
-> 如需从源码本地安装，先克隆仓库并执行 `npm ci && npm run build`，再以 `dsh plugin --profile <profile> add file:/path/to/dsh-antigravity-acp` 安装（仓库不提交 `dist/`，不支持直接通过 `github:` 安装）。
+<details>
+<summary>仍在使用 DSH 0.2.x？展开查看安装命令</summary>
 
-安装后重载 DSH 服务，在「设置 → Antigravity ACP」里完成账号登录或使用本机 CLI 登录态即可开始对话。
-
-## 兼容性
-
-本版（`2.x`）是**破坏性升级**：只支持 DSH `0.3.x`，不再内置 DSH `0.2.x` 的兼容分支。
-
-| 依赖 | 本版要求 | 强制方式 |
-|---|---|---|
-| DSH | `>=0.3.0-rc.1 <0.4.0-0` | `package.json` 的 `engines.dsh`；DSH 在安装与 profile 启动时校验，不满足即拒绝 |
-| Node.js | `^24.22.3 \|\| >=26.13.1` | `engines.node`；与 DSH `0.3.0-rc.1` 自身的 Node 要求一致（Node 25.x 等奇数版不被 DSH 支持） |
-| Antigravity CLI（`agy`） | 实测基线 `1.5.30`；硬性下限 `1.5.25` | 插件每次启动都下发 `--cli_dir_name`（本仓库 2026-12-07 抓取的 `agy 1.5.25` help 中已存在该参数），低于此版本未验证 |
-| React / `dsh-provider-ui` | 无需手动安装 | 客户端只从宿主取 `react` 与 `react/jsx-runtime`（React 19）；`dsh-provider-ui@0.3.0` 是构建期依赖，已打包进 `dist/client.js` |
-
-`agy` 的功能依赖按版本分层，缺项只影响对应能力、不会静默出错：
-
-- `agy usage --json`（`1.5.22+`）：额度与账号卡片取数；
-- `session/fork`（`1.5.23+`）：分叉会话免冷重放，缺失时自动退化为重建会话；
-- `settings.json` 的 `permissions` 规则（`1.5.30+`）：`agy acp` 开始遵循它，插件据此用 `--cli_dir_name` 把 CLI 设置隔离到 `<appDataDir>/dsh-bridge/`，避免用户的 `permissions.allow` / `toolPermission` 绕过桥工具权限闸门。
-
-**不再支持**
-
-- **DSH `0.2.x`**：请安装最后一个兼容版本 `dsh plugin --profile <profile> add dsh-bundle-antigravity-acp@1.3.23`，升级到 DSH `>=0.3.0-rc.1` 后再换 `2.x`。
-- **`agy` < 1.5.25**：未做适配验证。建议在设置页「账号」里用内置安装器升级到官方最新版，或手动执行 `curl -fsSL https://antigravity.google/cli/install.sh | bash`。
-
-**不满足要求时会发生什么**
-
-DSH 拒绝安装或启动该插件，返回 `incompatible-version` 并列出未满足的 `engines.dsh`。若确认要强行运行，可授予**精确版本豁免**（有崩溃与数据损坏风险，DSH 会先打印风险提示）：
-
-```bash
-dsh plugin --profile <profile> allow-version dsh-bundle-antigravity-acp@2.0.1 --dsh-version <你的DSH版本> --accept-risk
+```sh
+dsh plugin --profile web add dsh-bundle-antigravity-acp@1.3.23
 ```
 
-升级 DSH 后请用 `dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@2.0.1 --dsh-version <原DSH版本>` 收回豁免。
+</details>
 
-## 使用
+按安装提示重载对应的 DSH 服务，刷新页面，打开 **设置 → Antigravity ACP → 账号**。
 
-1. **账号**：设置页 →「账号」→ 使用本机「主账号（系统登录）」或点击「新增账号登录」完成 Google 授权（无头主机可直接粘贴回调地址）。多账号各自隔离 HOME，一键切换。
-2. **模型**：在 DSH 模型选择器中选择 `Antigravity (ACP)` 下的模型家族；可在设置页「模型」标签里切换显示/隐藏。
-3. **思考强度**：在 DSH 的思考强度菜单中选择 agent 声明的档位（例如 Hydrogen 的 `xhigh`），写入官方 `thought_level` 配置项。
-4. **额度**：账号卡片自动展示各模型组剩余额度与倒计时；对话输入框旁的额度药丸跟随当前账号与当前模型。
+### 2. 连接账号
 
-详细技术边界、配置项与排障见 [docs/reference.md](docs/reference.md)、[docs/configuration.md](docs/configuration.md)、[docs/development.md](docs/development.md) 与 [docs/changelog.md](docs/changelog.md)。
+如果页面提示缺少 `agy`，先点击 **安装官方 CLI**。然后选择一种登录方式：
 
-## 开发与验证
+- **已经用 `agy` 登录过**：确认「主账号（系统登录）」显示「已登录」。这里使用的是运行 DSH 的系统用户的登录状态。
+- **首次登录或添加个人账号**：点击「新增账号登录」，按页面提示完成 Google 授权。需要切换时，点击目标账号的「使用此账号」。
 
-```bash
-npm ci
-npm run typecheck   # 宿主 + 客户端双 tsconfig 类型检查
-npm run build       # 构建 dist/ 与 dist/client.js（rolldown）
-npm test            # 离线单元测试与回归套件（vitest）
-npm run check       # 顺序执行 typecheck → build → test
-```
+确认要用的账号带有 **当前使用** 标记。
 
-## 许可
+<details>
+<summary>查看账号设置示例</summary>
 
-MIT，与上游一致。版权归 `dsh-bundle-antigravity-acp contributors`；本分支的修改同样以 MIT 发布。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/settings-dark.png">
+  <img width="645" src="assets/screenshots/settings-light.png" alt="账号页显示当前使用的主账号、备用账号及各自的套餐额度。">
+</picture>
+
+</details>
+
+### 3. 发起第一次对话
+
+打开 DSH 的模型选择器，在 **Antigravity (ACP)** 下选一个模型，发送「请只回复：连接成功」。收到正常回复就说明对话已经接通。
+
+想再试试工具调用？在项目目录里发送「请列出当前目录的一级文件，不要修改任何内容」。如果 DSH 请求审批，先检查操作再决定是否允许。
+
+## 日常使用
+
+- **精简模型列表**：在「设置 → Antigravity ACP → 模型」关闭不常用的模型。开关即时生效，不中断正在进行的对话。
+- **调整思考强度**：在对话中打开 DSH 的思考强度菜单。可选档位随模型变化，不需要为每个档位单独添加模型。
+- **查看剩余额度**：点击输入框旁的额度标签，查看各组的剩余量和重置时间。一个模型组有多个百分比窗口时，标签显示其中最低的可用值。比如上图中，5 小时剩余 86%、每周剩余 62%，标签显示 **62%**。
+- **继续之前的工作**：可以并行打开多个对话。重启 DSH 或空闲进程被回收后，插件默认尝试恢复原会话；是否能恢复取决于本地映射和上游会话状态。
+
+## 常见问题
+
+**需要单独申请 API Key 吗？**
+
+不需要。插件通过官方 `agy` CLI 使用你的 Antigravity 账号，不提供额外的模型权限或额度。
+
+**服务器没有浏览器，怎么登录？**
+
+在「账号」页点击「新增账号登录」，复制授权链接，在自己的浏览器中完成授权。把跳转后的回调地址或授权码粘贴回原设置页，点击「提交回调」。不要把这些信息发到聊天或 Issue 中。
+
+**已登录，但模型选择器里没有 Antigravity？**
+
+先在「模型」页点击「刷新模型目录」，再检查是否隐藏了全部模型。点击「全部显示」可以恢复显示。若目录仍为空，检查当前账号和运行 DSH 的机器能否正常使用 `agy`。
+
+**找不到 CLI，或需要设置代理？**
+
+在「连接与高级」中填写宿主机上的「官方 agy CLI 路径」或「出网代理地址」，点击「保存高级配置」。详见[配置指南](docs/configuration.md)。
+
+**输入框旁没有额度，或数据没有更新？**
+
+先确认当前模型属于 Antigravity，再检查「连接与高级」是否开启了「在输入框旁显示额度药丸」。关闭它会停止该入口的定时轮询，但仍可在「账号」页点击「刷新额度」。
+
+安装时遇到 `incompatible-version`？请先[核对版本](#兼容性)，再查看[升级与排障](docs/reference.md#升级与排障)。
+
+## 工作原理与隐私
+
+![对话通过 ACP 交给 agy，DSH 工具调用经本地 MCP 桥返回宿主审批和执行。](assets/banner.svg)
+
+这是第三方开源插件，并非 Google 官方产品。插件通过 [Agent Client Protocol](https://agentclientprotocol.com/) 与 DSH 宿主机上的 `agy acp` 通信。对话内容和返回给模型的工具结果会交给官方 CLI 处理；本地工具桥不代表模型在本地推理。
+
+系统账号沿用 CLI 登录状态。新增账号使用独立的本地目录，详见[账号与数据存储](docs/reference.md#账号与数据存储)。多账号及迁移功能仅供管理本人账号，请勿跨用户共享、池化或转售额度。
+
+## 文档与贡献
+
+| 我想了解… | 从这里开始 |
+| --- | --- |
+| 代理、路径、超时与会话恢复 | [配置与环境变量](docs/configuration.md) |
+| 工具权限、会话和协议限制 | [技术参考](docs/reference.md) · [上游行为验证记录](docs/claims.md) |
+| 从源码安装、构建、测试或提交改动 | [开发指南](docs/development.md) |
+| 升级前后有哪些变化 | [更新记录](docs/changelog.md) |
+
+欢迎提交 Pull Request 或通过 [GitHub Issues](https://github.com/AlaIchhe/dsh-antigravity-acp/issues) 反馈问题。请附上操作系统、DSH、插件和 `agy` 版本、复现步骤及脱敏后的报错，勿附令牌、授权链接或完整会话日志。
+
+本项目采用 [MIT 许可证](LICENSE)。

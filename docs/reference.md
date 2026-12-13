@@ -1,31 +1,82 @@
-# 使用与技术参考（v1.0）
+# 使用与技术参考
 
 [返回主页](../README.md) · [配置](configuration.md) · [更新记录](changelog.md) · [开发与验证](development.md)
 
-本文对应 `dsh-bundle-antigravity-acp` **2.0.1**。
+## 升级与排障
 
-运行环境要求（DSH `>=0.3.0-rc.1 <0.4.0-0`、Node `^24.22.3 || >=26.13.1`、`agy >= 1.5.30`）与不满足时的拒绝/豁免行为见 [README 的「兼容性」章节](../README.md#兼容性)，此处不再重复。
+插件、DSH 和 `agy` 是三个独立的版本号。请先查阅[兼容性](../README.md#兼容性)，再按症状处理。
 
-## 核心架构（方案 A）
+| 症状 | 建议操作 |
+| --- | --- |
+| DSH 报 `incompatible-version` | 查看提示中未满足的 `engines.dsh`。留在 DSH 0.2.x 时使用插件 1.3.23；升级宿主后再装插件 2.x。切换版本时确认 `--profile` 指向实际使用的环境。 |
+| 安装后没有设置入口 | 检查是否安装到了正在运行的 profile，按安装结果重载对应服务并刷新浏览器。直接从仓库安装时先[构建客户端](development.md#从源码安装)。 |
+| `agy` 在终端可用，插件却找不到 | 服务和交互式终端的系统用户、`PATH` 可能不同。在「连接与高级」指定宿主机上的可执行文件绝对路径并保存。 |
+| `agy acp` 提示无法识别参数 | 在 DSH 宿主机上检查 `agy --version` 和 `agy acp --help`，核实插件实际使用的 CLI 路径。低于支持下限时先更新官方 CLI。 |
+| 报 `AGY_EFFORT_UNSUPPORTED` | 刷新模型目录，重新选择当前模型支持的思考档位。 |
+| 报 `AGY_SESSION_UNRECOVERABLE` | 检查「跨进程恢复会话」是否开启，以及原来的会话映射是否仍在。不要先清空缓存。若历史已不连续或无法恢复，可新建对话并提供必要的上下文。 |
 
-1. **按账号共享常驻 ACP 进程（`AcpRuntimeManager`）**：同一 `(accountId, revision)` 下所有并发对话共享一条官方 ACP stdio 进程；切换账号或重新登录后自动回收旧进程并以新账号 HOME 启动。启动时默认在插件缓存目录准备托管最小 CustomAgent（`dsh-bridge`，声明 `excludeDefaultComponents: true`），经 `--add-dir` + `--agent` 零侵入用户工作区地剔除默认提示段与全部写/执行/搜索/子智能体原生工具，仅保留 `read_file` 用于 Issue #13 场景回读 `agy` 无条件落盘的 MCP 工具图片，并挂载 `PreToolUse` `force_ask` hook 强制所有原生 `read_file`/`view_file` 一律进入插件四重锁死的 `matchOffloadedMediaRead` 审决（若用户在 `extraArgs` 显式指定 `--agent` 则尊重用户覆写）。单条会话异常时若共享链路上仍有其它活跃并发对话，仅关闭故障会话而不误杀整个常驻进程。
-2. **多作用域并发 MCP 桥（`McpToolBridge`）**：每个 DSH 对话拥有独立的 Bearer token、工具目录、HTTP 会话表、挂起调用队列与监听器；多个并发对话可同时发起工具调用、挂起续轮与独立取消，互不干扰。声明 `tools.listChanged` 并在工具目录变化时通过活跃 `tools/call` 响应流内联推送 `notifications/tools/list_changed`；超预算压缩描述时优先压缩 `deferLoading: true` 工具。
-3. **全局模型目录（`CatalogStore`）**：统一观测 ACP 1.5+ `category === 'model'`、`thought_level` 配置项与 `session/new`/`session/resume` 返回的 `models.availableModels`（无需强依赖外部 `agy models` CLI 即可获得全家族精确档位），并集只读 `agy models` 家族清单；通过 `hiddenModels` 控制是否在选择器中显示。不再兼容无 `thought_level` 的旧版 agent（< ACP 1.5）或 `server-default` 占位项。
-4. **统一会话协调器（`SessionCoordinator`）**：内存复用与跨进程 `session/resume` 共享同一纯校验函数（`evaluateRecordContinuity`），结果显式分为 `reuse`、`resume`、`reset-fresh`（前缀压缩 / 异常中断 / 指纹升级 / 仅思考档位变化 / **同 provider 切换模型** / 工作目录变更）、`unrecoverable`（系统提示变化 / 映射缺失，报 `AGY_SESSION_UNRECOVERABLE`）。思考档位与模型均可在同一对话内切换：映射额外保存去掉档位的 `routeBase` 与去掉模型和档位的 `routeSystem`，只变档位或同 provider 切模型时平滑新建 ACP 会话并保留历史继续，不判死对话。用户取消与干净未交付失败（如 `AGY_UPSTREAM_ERROR_NOTICE`）保留会话并以 `cancelled: true` 落盘，方便直接续聊/重试。工具目录不参与路由与续轮指纹，仅记 `toolsDigest` 诊断日志。
-5. **活跃续期超时（`AgentLink` + `PromptTurn`）**：`session/prompt` 的 `promptTimeoutMs` 按**无活动超时**工作——每次收到 `session/update`、权限询问或 MCP 工具回喂都会重置计时器，且在等待 DSH 执行工具期间暂停计时，既能兜住真正假死的连接，也不会在长任务多步循环中误杀正常回合。
-6. **统一 RPC 网关（`remote.antigravity`）**：Host（`src/remote/service.ts`）与 TSX Client（`src/client/`）共享 `src/shared/rpc-contract.ts` 定义的 9 个强类型方法：`readQuota`、`listModels`、`listAccounts`、`startAccountLogin`、`submitAccountCallback`、`cancelAccountLogin`、`activateAccount`、`removeAccount`、`installCli`。
+### CLI 能力与版本
 
-## 思考强度与请求项
+- `agy usage --json`（1.5.22 起）用于查询套餐额度，不新建对话。`session/fork`（1.5.23 起）允许符合条件的子会话继承上下文。这两个版本号只描述单项能力，不是插件的完整运行要求。
+- 插件默认使用 `--cli_dir_name` 隔离 CLI 设置。1.5.25 的帮助信息已包含该参数；1.5.30 起 `agy acp` 开始遵循 `settings.json` 的 `permissions` 规则。这是两项不同的变化，证据见[上游行为记录](claims.md)第 64、65 项。
+- DSH 的普通分叉与带有父会话标识的子会话并不等价。后者满足条件时可走 ACP `session/fork`，不能分叉时可能需要用已有历史重建。
+
+<details>
+<summary>仅供兼容性验证：DSH 的精确版本豁免与撤销</summary>
+
+优先安装匹配版本。豁免只会放宽 DSH 的版本检查，不会修复 API 差异，也不会使旧版 Node.js 或 CLI 获得新能力。强行运行可能导致崩溃或数据损坏。仅在隔离的测试 profile 中评估风险后使用。
+
+以下是命令格式；执行前将占位符替换为实际名称和精确版本。撤销时使用授予豁免时的同一组版本号。
+
+```text
+dsh plugin --profile <profile> allow-version dsh-bundle-antigravity-acp@<插件版本> --dsh-version <DSH版本> --accept-risk
+dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@<插件版本> --dsh-version <DSH版本>
+```
+
+</details>
+
+## 账号与数据存储
+
+| 数据 | 默认位置与行为 |
+| --- | --- |
+| 主账号（系统登录） | 使用运行 DSH 的系统用户已有的 `agy` 登录状态。插件中不能删除主账号。 |
+| 新增账号 | 每个账号使用 `~/.antigravity-acp-accounts/<id>` 下的独立环境。`agy acp --login` 负责授权换码；插件要求 CLI 将凭据保存在隔离目录，并验证隔离是否生效。 |
+| 账号索引 | 位于 `~/.antigravity-acp-accounts/accounts.json`。可用 `AGY_ACP_ACCOUNTS_DIR` 为不同 profile 分别指定账号根目录。仅切换 `DSH_HOME` 不会切换此目录。 |
+| 会话映射 | `$DSH_HOME/cache/antigravity-acp/sessions.json` 将 DSH 对话关联到 ACP 会话。默认 `DSH_HOME` 为 `~/.dsh`。映射按最近更新时间裁剪，最多 500 条，保留期 30 天。它不是完整的历史备份。 |
+
+常规登录不需要提供 Refresh Token。「导入 RT」仅用于迁移本人的账号：插件会将导入信息写入临时隔离目录，再由官方 CLI 刷新验证。不要分享账号目录、令牌、授权回调地址或未经脱敏的日志。
+
+## 核心架构
+
+### 对话与工具权限
+
+- **进程复用**：`AcpRuntimeManager` 按账号及其登录版本复用常驻 `agy acp` 进程。多个对话通过 ACP 会话 ID 区分，切换账号或重新登录后旧进程会被回收。
+- **工具桥**：`McpToolBridge` 在本机回环地址提供 MCP 服务。每个对话使用独立的 Bearer token、工具目录、挂起队列和监听器。桥接的工具调用由 DSH 按当前审批和沙箱策略处理。工具目录变化时可在活跃响应流中发送 `notifications/tools/list_changed`。
+- **托管 Agent**：默认在插件缓存目录生成 `dsh-bridge`，通过 `--add-dir` 和 `--agent` 加载，减少原生工具与 DSH 工具的冲突。原生 `read_file` 用于回读 CLI 落盘的工具图片，读取请求受权限钩子和路径校验限制。显式指定其他 `--agent` 或 CLI 设置目录会改变这些默认行为。
+- **超时**：`promptTimeoutMs` 衡量无活动时长，不是整轮对话的总耗时。收到进度、权限询问或工具交互时重新计时，等待 DSH 执行工具期间暂停计时。
+
+### 模型与会话连续性
+
+`CatalogStore` 结合 ACP 的 `model`、`thought_level`、`models.availableModels` 和 `agy models` 构建模型目录。`hiddenModels` 只控制显示，不改变上游访问权限。
+
+`SessionCoordinator` 根据账号、工作目录、系统提示和历史连续性决定如何继续对话：
+
+- `reuse` / `resume`：复用活跃会话，或通过 `session/resume` 接回持久化映射指向的会话。满足连续性要求时，可以原位同步同一提供方的模型和思考档位。
+- `reset-fresh`：切换账号、变更工作目录、压缩历史或上轮异常中断等情况可能需要新建 ACP 会话，用可用历史继续。
+- `unrecoverable`：无法确认历史连续性时，拒绝本次续接并报告原因，而不是将工具结果串到其他会话。
+
+### 思考强度与请求项
 
 | 请求项 | 行为 |
-|---|---|
-| `reasoningEffort` | 严格写入 ACP 1.5+ `thought_level` 配置项；请求档位不在 agent 声明选项内时直接报 `AGY_EFFORT_UNSUPPORTED`，不做就近收敛。 |
-| `maxTokens` | 忽略（输出上限由官方 agent 决定）。 |
-| `temperature` / `stop` | 记录警告并忽略（ACP v1 无对应通道）。 |
+| --- | --- |
+| `reasoningEffort` | 写入 `thought_level`。不支持的档位返回 `AGY_EFFORT_UNSUPPORTED`，不自动改成相邻档位。 |
+| `maxTokens` | 忽略，输出上限由官方 Agent 决定。 |
+| `temperature` / `stop` | 记录警告并忽略，ACP v1 无对应通道。 |
 
-## 额度与多账号
+## 额度与用量
 
-- **系统账号（`primary`）**：使用真实 HOME，只读导入本机官方 CLI 登录态，不可删除。
-- **隔离账号**：每个账号位于 `~/.antigravity-acp-accounts/<id>` 独立 HOME，经官方 `agy acp --login --gemini-dir <dir>/.gemini --app-data-dir antigravity-cli` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 登录：官方 `agy` 自身换发并写入凭据，插件只读取官方日志中的登录邮箱；登录/导入全程带 `.dsh-isolation-unverified` fail-closed 自证，未通过隔离验证的账号一律视为未登录。
-- **额度取数**：唯一路径是官方 `agy usage --json`（`cliCreditsEnabled` 开启时再查 `/credits`）；插件不对 Google 直连任何 HTTP。未安装 `agy` 时报 `AGY_CLI_MISSING` 级错误而不回落 HTTP；未登录时快速退出。Host 缓存 2 分钟 + 客户端 SWR，切换账号/切页首帧零闪烁。
-- **用量对账**：单步回合精确直出 `PromptResponse.usage`；多步工具回合中间步以 `usage_update.used` 锚定上下文水位、末步按差额对账并做防爆环钳制。
+**套餐额度**来自 `agy usage --json`，由宿主缓存。输入框旁的额度标签根据当前模型匹配额度组，定期刷新；切换模型时可以复用同一份快照。手动刷新失败时可能保留上次成功的数据并展示错误。关闭 `showComposerQuota` 只会关闭该入口及其轮询。
+
+**会话用量**是另一组数据。`usage_update.used` 表示上下文占用，不是累计计费量。多步工具回合中，插件用本地 OTel 样本校准分步估算，并在回合结束时与 `PromptResponse.usage` 对账。
+
+Host 与 Web Client 通过 `remote.antigravity` 交换账号、模型、额度和存储维护等数据，方法及参数以[共享 RPC 契约](../src/shared/rpc-contract.ts)为准。

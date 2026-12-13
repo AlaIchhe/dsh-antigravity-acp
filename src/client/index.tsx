@@ -37,11 +37,9 @@ function isAlreadyRegisteredError(error: unknown): boolean {
 
 function AntigravityNavIcon({ size }: SettingsSectionIconProps) {
   return (
-    <svg width={size} height={size} viewBox="0 0 36 36" fill="none" aria-hidden="true">
-      <circle cx="18" cy="18" r="10.5" stroke="currentColor" strokeWidth="2.4" />
-      <path d="M18 11.4 L22.8 18 L18 24.6 L13.2 18 Z" fill="currentColor" />
-      <circle cx="18" cy="7.5" r="2.2" fill="currentColor" />
-      <circle cx="27.1" cy="23.2" r="1.8" fill="currentColor" />
+    <svg width={size} height={size} viewBox="4 4 28 28" fill="currentColor" aria-hidden="true">
+      <path d="M15.6 8.4Q18 4 20.4 8.4L29.5 25.6Q30.3 27.3 28.3 26.8C23.9 25.6 21.3 22.8 18 16.1C14.7 22.8 12.1 25.6 7.7 26.8Q5.7 27.3 6.5 25.6Z" />
+      <path d="M18 21.2Q19 24.1 22 25.2Q19 26.3 18 29.2Q17 26.3 14 25.2Q17 24.1 18 21.2Z" />
     </svg>
   )
 }
