@@ -33,11 +33,14 @@ import { describePermissionRequest, parsePermissionHandoff } from '../src/sessio
 import { SessionCoordinator, evaluateCompactionForkSource, evaluateRecordContinuity } from '../src/session/session-coordinator.js'
 import {
   ContinuationState,
+  DSH_TOOL_RESULT_PRUNE_MARKER,
   ROUTE_FINGERPRINT_VERSION,
   coreMessages,
   corePrefixHash,
+  coreSkeletonPrefixHash,
   developerMessageDigests,
   hasMatchingLateToolResults,
+  historyMessageMatches,
   incrementalMessages,
   outputHash,
   prefixHash,
@@ -5414,5 +5417,354 @@ describe('v1.0 session core invariants and adapter regressions', () => {
         await storeRun2.close()
       }
     }
+  })
+
+  it('tolerates DSH tool-result-pruner and image/offload across ContinuationState, live reuse, persisted resume, and mid-turn compaction fork without cold replay while rejecting tampering', async () => {
+    const sys = createSystemMessage('SYS_PRUNE')
+    const imgBlock = {
+      type: 'image' as const,
+      attachmentId: 'att-img-1',
+      mediaType: 'image/png',
+    } as unknown as ContentBlock
+    const offloadedImgBlock = {
+      ...imgBlock,
+      offloaded: true,
+    } as unknown as ContentBlock
+    const u1 = createUserMessage({
+      content: [{ type: 'text', text: 'inspect files' }, imgBlock],
+      source: { kind: 'user' },
+    })
+    const u1Offloaded = { ...u1, content: [{ type: 'text', text: 'inspect files' }, offloadedImgBlock] } as unknown as RequestMessage
+    const u1Tampered = { ...u1, content: [{ type: 'text', text: 'tampered text' }, offloadedImgBlock] } as unknown as RequestMessage
+
+    const c1 = ToolCallId('call-prune-1')
+    const c2 = ToolCallId('call-prune-2')
+    const a1 = createAssistantMessage({
+      content: [{ type: 'tool-call', id: c1, name: 'read', arguments: '{"path":"a.ts"}' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    // 原文本自身就包含标记字面量，验证多次出现标记时也能精准匹配真实头尾前后缀
+    const origToolText = `HEAD_ALPHA_${DSH_TOOL_RESULT_PRUNE_MARKER}_${'M'.repeat(12_000)}_TAIL_OMEGA`
+    const tr1 = createToolResultMessage({
+      callId: c1,
+      content: [{ type: 'text', text: origToolText }, imgBlock],
+      isError: false,
+    })
+    const tr1Pruned = {
+      ...tr1,
+      content: [
+        { type: 'text', text: `HEAD_ALPHA_${DSH_TOOL_RESULT_PRUNE_MARKER}_${'M'.repeat(40)}${DSH_TOOL_RESULT_PRUNE_MARKER}${'M'.repeat(40)}_TAIL_OMEGA` },
+        offloadedImgBlock,
+      ],
+    } as unknown as RequestMessage
+    const tr1TamperedWithMarker = {
+      ...tr1,
+      content: [
+        { type: 'text', text: `HEAD_ALPHA_${DSH_TOOL_RESULT_PRUNE_MARKER}FORGED_TAIL` },
+        imgBlock,
+      ],
+    } as unknown as RequestMessage
+    const tr1TamperedPlain = {
+      ...tr1,
+      content: [{ type: 'text', text: 'completely replaced content' }, imgBlock],
+    } as unknown as RequestMessage
+    const tr1FlipError = {
+      ...tr1Pruned,
+      isError: true,
+    } as unknown as RequestMessage
+
+    // 1. historyMessageMatches 精确验证
+    expect(historyMessageMatches(tr1, tr1Pruned)).toBe(true)
+    expect(historyMessageMatches(u1, u1Offloaded)).toBe(true)
+    expect(historyMessageMatches(u1Offloaded, u1)).toBe(false)
+    expect(historyMessageMatches(u1, u1Tampered)).toBe(false)
+    expect(historyMessageMatches(tr1, tr1TamperedWithMarker)).toBe(false)
+    expect(historyMessageMatches(tr1, tr1TamperedPlain)).toBe(false)
+    expect(historyMessageMatches(tr1, tr1FlipError)).toBe(false)
+
+    // 2. ContinuationState 步间工具续轮容忍 prune + image/offload，仍严格拒绝篡改
+    const step1Opts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      messages: [sys, u1, a1, tr1],
+    }
+    const cont = new ContinuationState(step1Opts)
+    const call2Block: ToolCallBlock = { type: 'tool-call', id: c2, name: 'grep', arguments: '{}' }
+    cont.emitted(call2Block)
+    const a2 = createAssistantMessage({
+      content: [call2Block],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const tr2 = createToolResultMessage({ callId: c2, content: [{ type: 'text', text: 'grep ok' }], isError: false })
+    expect(cont.accepts({ ...step1Opts, messages: [sys, u1Offloaded, a1, tr1Pruned, a2, tr2] }, 1)).toBe(true)
+    expect(cont.accepts({ ...step1Opts, messages: [sys, u1, a1, tr1TamperedWithMarker, a2, tr2] }, 1)).toBe(false)
+    expect(cont.accepts({ ...step1Opts, messages: [sys, u1, a1, tr1TamperedPlain, a2, tr2] }, 1)).toBe(false)
+    expect(cont.accepts({ ...step1Opts, messages: [sys, u1Tampered, a1, tr1Pruned, a2, tr2] }, 1)).toBe(false)
+
+    // 3. 跨轮复用（内存 sentMessages）与跨进程 resume（持久化 coreSkeletonHash）容忍 prune + image/offload，拒绝普通篡改
+    const a2Final = createAssistantMessage({
+      content: [{ type: 'text', text: 'done turn 1' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'next turn' }], source: { kind: 'user' } })
+    const sentBeforePrune = [sys, u1, a1, tr1]
+    const liveRec = {
+      sessionId: 'acp-prune-live',
+      cwd: '/work',
+      sentCount: sentBeforePrune.length,
+      sentHash: prefixHash(sentBeforePrune),
+      coreSentCount: coreMessages(sentBeforePrune).length,
+      coreSentHash: corePrefixHash(sentBeforePrune),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentBeforePrune),
+      sentDeveloperDigests: developerMessageDigests(sentBeforePrune),
+      sentMessages: sentBeforePrune,
+      outputHash: outputHash(a2Final.content),
+      route: routeFingerprint(step1Opts),
+      routeBase: routeBaseFingerprint(step1Opts),
+      routeSystem: routeSystemFingerprint(step1Opts),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+    }
+    expect(evaluateRecordContinuity(liveRec, { ...step1Opts, messages: [sys, u1Offloaded, a1, tr1Pruned, a2Final, u2] }, '/work').ok).toBe(true)
+    expect(evaluateRecordContinuity(liveRec, { ...step1Opts, messages: [sys, u1, a1, tr1TamperedWithMarker, a2Final, u2] }, '/work').ok).toBe(false)
+
+    const dir = mkdtempSync(join(tmpdir(), 'agy-prune-resume-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const { sentMessages: _dropMem, ...diskBase } = liveRec
+    store.set('dsh-prune::chat', { ...diskBase, updatedAt: Date.now() })
+    await store.flush()
+    const reloaded = (await readSessionMap(dir))['dsh-prune::chat']!
+    expect(reloaded.coreSkeletonHash).toBe(liveRec.coreSkeletonHash)
+    expect(evaluateRecordContinuity(reloaded, { ...step1Opts, messages: [sys, u1Offloaded, a1, tr1Pruned, a2Final, u2] }, '/work').ok).toBe(true)
+    // 无 prune 标记且无 image offload 的纯篡改在跨进程重启后仍被严格拒绝
+    expect(evaluateRecordContinuity(reloaded, { ...step1Opts, messages: [sys, u1, a1, tr1TamperedPlain, a2Final, u2] }, '/work').ok).toBe(false)
+    await store.close()
+
+    // 4. evaluateCompactionForkSource：截断点落在多步工具回合中间的 tool/result（且含 prune）也能精确通过，支持步间 context-overflow 未交付工具结果
+    const compactCmd: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'SUMMARIZE' }] }
+    const sentLong = [sys, u1, a1, tr1, a2, tr2]
+    const c3 = ToolCallId('call-prune-3')
+    const a3Call = createAssistantMessage({
+      content: [{ type: 'tool-call', id: c3, name: 'bash', arguments: '{"cmd":"ls"}' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const tr3 = createToolResultMessage({ callId: c3, content: [{ type: 'text', text: 'file1.ts' }], isError: false })
+    const longRec = {
+      ...liveRec,
+      sentCount: sentLong.length,
+      sentHash: prefixHash(sentLong),
+      coreSentCount: coreMessages(sentLong).length,
+      coreSentHash: corePrefixHash(sentLong),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentLong),
+      sentMessages: sentLong,
+      outputHash: outputHash(a3Call.content),
+      turnMessageIds: { [outputHash(a2Final.content)]: 'step-1' },
+    }
+    // 4a. 截断点落在被 prune 的 tr1（role='tool'），保留 [a2, tr2, a3Call, tr3] 尾巴
+    const cutoffToolCheck = evaluateCompactionForkSource(longRec, { ...step1Opts, messages: [sys, u1Offloaded, a1, tr1Pruned, compactCmd] }, '/work')
+    expect(cutoffToolCheck.ok).toBe(true)
+    if (cutoffToolCheck.ok) {
+      expect(cutoffToolCheck.source.truncatedPrefix).toBe(true)
+      expect(cutoffToolCheck.source.forkMessageId).toBeUndefined()
+    }
+    const cutoffBlocks = await buildCompactionDeltaPrompt([sys, u1Offloaded, a1, tr1Pruned, compactCmd], {
+      supported: false,
+      truncatedPrefix: true,
+    })
+    const cutoffText = cutoffBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    expect(cutoffText).toContain(COMPACTION_SCOPE_OPEN)
+    expect(cutoffText).toContain(`[tool-result:${c1}]`)
+
+    // 4b. 步间 context-overflow（retainTokens=0）包含刚执行尚未交付给 ACP 的 tr3：作为 extraUndeliveredMessages 透传
+    const overflowCheck = evaluateCompactionForkSource(
+      longRec,
+      { ...step1Opts, messages: [sys, u1Offloaded, a1, tr1Pruned, a2, tr2, a3Call, tr3, compactCmd] },
+      '/work',
+    )
+    expect(overflowCheck.ok).toBe(true)
+    if (overflowCheck.ok) {
+      expect(overflowCheck.source.extraUndeliveredMessages).toEqual([tr3])
+    }
+    // 4c. 篡改历史工具结果或夹带未见用户输入仍被严格拒绝
+    expect(
+      evaluateCompactionForkSource(longRec, { ...step1Opts, messages: [sys, u1, a1, tr1TamperedWithMarker, compactCmd] }, '/work').ok,
+    ).toBe(false)
+
+    // 5. 端到端 Adapter：回合挂起等待 MCP 工具回包时，先遇 prune 续轮不断，再遇步间 purpose='compaction' 直接走 session/fork 且原挂起回合不受影响
+    const dir2 = mkdtempSync(join(tmpdir(), 'agy-midturn-compact-'))
+    dirs.push(dir2)
+    const store2 = createFileSessionStore(dir2)
+    const catalog2 = new CatalogStore({ cacheDir: dir2, loadCliModels: async () => [] })
+    const modelOpts: SessionConfigOption[] = [{
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: 'gemini-4-neon',
+      options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+    }] as unknown as SessionConfigOption[]
+    let idSeq = 0
+    let handlers2: AgentLinkHandlers | undefined
+    const newSessions2: string[] = []
+    const forkSessions2: string[] = []
+    const prompts2 = new Map<string, string[]>()
+    let mcpUrl = ''
+    let mcpHeaders: Record<string, string> = {}
+    const toolSchema: ToolSchema = {
+      name: 'probe_tool',
+      description: 'Probe tool',
+      parameters: { type: 'object', properties: { n: { type: 'number' } } },
+    }
+    const callBridgeTool = async (n: number): Promise<string> => {
+      const client = new Client({ name: 'mock-agy', version: '1.0.0' })
+      const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+        requestInit: { headers: mcpHeaders },
+      })
+      await client.connect(transport)
+      try {
+        const res = await client.callTool({ name: 'probe_tool', arguments: { n } })
+        const content = (res.content ?? []) as Array<{ type: string; text?: string }>
+        return content.map((b) => b.text ?? '').join('')
+      } finally {
+        await client.close()
+      }
+    }
+    const mockLink2 = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      setHandlers: (h: AgentLinkHandlers) => { handlers2 = h },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async (p: { mcpServers?: Array<{ url?: string; headers?: Array<{ name: string; value: string }> }> }) => {
+        const sid = `acp-mt-${++idSeq}`
+        newSessions2.push(sid)
+        const srv = p.mcpServers?.[0]
+        if (srv?.url) {
+          mcpUrl = srv.url
+          mcpHeaders = Object.fromEntries((srv.headers ?? []).map((h) => [h.name, h.value]))
+        }
+        return { sessionId: sid, configOptions: modelOpts }
+      },
+      forkSession: async (p: { sessionId: string }) => {
+        const sid = `acp-mt-fork-${++idSeq}`
+        forkSessions2.push(`${p.sessionId}->${sid}`)
+        return { sessionId: sid, configOptions: modelOpts }
+      },
+      resumeSession: async (p: { sessionId: string }) => ({ sessionId: p.sessionId, configOptions: modelOpts }),
+      setConfigOption: async () => ({ configOptions: modelOpts }),
+      setMode: async () => ({}),
+      closeSession: async () => undefined,
+      cancel: async () => undefined,
+      prompt: async (p: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const txt = p.prompt.map((b) => b.text ?? '').join('\n')
+        prompts2.set(p.sessionId, [...(prompts2.get(p.sessionId) ?? []), txt])
+        if (p.sessionId.startsWith('acp-mt-fork-')) {
+          handlers2?.onSessionUpdate?.({
+            sessionId: p.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'FORKED_MIDTURN_SUMMARY' } },
+          } as never)
+          return { stopReason: 'end_turn' as const }
+        }
+        // 主会话执行连续 3 步工具调用（不退出同一 ACP prompt），测试步间 prune 续轮 + 步间挂起 session/fork
+        const r1 = await callBridgeTool(1)
+        const r2 = await callBridgeTool(2)
+        const r3 = await callBridgeTool(3)
+        handlers2?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `FINAL:${r1.slice(0, 10)}|${r2}|${r3}` } },
+        } as never)
+        return { stopReason: 'end_turn' as const }
+      },
+    } as unknown as AgentLink
+
+    const adapter2 = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog: catalog2,
+      sessionStore: store2,
+      getLink: async (h) => { handlers2 = h; return mockLink2 },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0, bridgeParkSettleMs: 15 }),
+    })
+    const collect = async (callOpts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let text = ''
+      let finishKind = ''
+      for await (const chunk of adapter2.stream(callOpts)) {
+        if (chunk.type === 'block-end') {
+          blocks.push(chunk.block)
+          if (chunk.block.type === 'text') text += chunk.block.text
+        }
+        if (chunk.type === 'finish') finishKind = chunk.reason.kind
+      }
+      return { blocks, text, finishKind }
+    }
+
+    const dshSid2 = 'dsh-midturn-prune' as GenerateOptions['sessionId']
+    const userStart = createUserMessage({ content: [{ type: 'text', text: 'start 3 steps' }], source: { kind: 'user' } })
+    const s1 = await collect({ provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: dshSid2, tools: [toolSchema], messages: [sys, userStart] })
+    expect(s1.finishKind).toBe('tool-calls')
+    const tc1 = s1.blocks.find((b): b is ToolCallBlock => b.type === 'tool-call')!
+    const ma1 = createAssistantMessage({ content: s1.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const bigRes1 = `STEP1_HEAD_${'Z'.repeat(16_000)}_STEP1_TAIL`
+    const mtr1 = createToolResultMessage({ callId: tc1.id, content: [{ type: 'text', text: bigRes1 }], isError: false })
+
+    // Step 2 正常交付 bigRes1
+    const s2 = await collect({ provider: 'antigravity-acp', model: 'gemini-4-neon', sessionId: dshSid2, tools: [toolSchema], messages: [sys, userStart, ma1, mtr1] })
+    expect(s2.finishKind).toBe('tool-calls')
+    const tc2 = s2.blocks.find((b): b is ToolCallBlock => b.type === 'tool-call')!
+    const ma2 = createAssistantMessage({ content: s2.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const mtr2 = createToolResultMessage({ callId: tc2.id, content: [{ type: 'text', text: 'STEP2_OK' }], isError: false })
+
+    // Step 3 之前 DSH 阶段 1 原地裁剪 mtr1 -> mtr1Pruned：必须原位续轮，绝不新开会话/冷重放！
+    const mtr1Pruned = {
+      ...mtr1,
+      content: [{ type: 'text', text: `STEP1_HEAD_${'Z'.repeat(50)}${DSH_TOOL_RESULT_PRUNE_MARKER}${'Z'.repeat(50)}_STEP1_TAIL` }],
+    } as unknown as RequestMessage
+    const s3 = await collect({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      sessionId: dshSid2,
+      tools: [toolSchema],
+      messages: [sys, userStart, ma1, mtr1Pruned, ma2, mtr2],
+    })
+    expect(s3.finishKind).toBe('tool-calls')
+    expect(newSessions2).toEqual(['acp-mt-1'])
+    const tc3 = s3.blocks.find((b): b is ToolCallBlock => b.type === 'tool-call')!
+    const ma3 = createAssistantMessage({ content: s3.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const mtr3 = createToolResultMessage({ callId: tc3.id, content: [{ type: 'text', text: 'STEP3_OK' }], isError: false })
+
+    // 现在主会话正挂起在 Step 3 等 tc3 回包：步间触发阶段 2 LLM 摘要（截断点落在被 prune 的 mtr1Pruned 上）
+    const midComp = await collect({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      sessionId: dshSid2,
+      purpose: 'compaction',
+      messages: [sys, userStart, ma1, mtr1Pruned, compactCmd],
+    })
+    expect(midComp.finishKind).toBe('stop')
+    expect(midComp.text).toBe('FORKED_MIDTURN_SUMMARY')
+    expect(forkSessions2).toEqual(['acp-mt-1->acp-mt-fork-2'])
+    expect(newSessions2).toEqual(['acp-mt-1'])
+    const forkPrompt2 = prompts2.get('acp-mt-fork-2')?.[0] ?? ''
+    expect(forkPrompt2).toContain(COMPACTION_SCOPE_OPEN)
+    expect(forkPrompt2).toContain(`[tool-result:${tc1.id}]`)
+    expect(forkPrompt2.length).toBeLessThan(2_000)
+
+    // 验证原挂起回合毫发无损，继续交付 Step 3 结果仍可完成整轮
+    const s4 = await collect({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      sessionId: dshSid2,
+      tools: [toolSchema],
+      messages: [sys, userStart, ma1, mtr1Pruned, ma2, mtr2, ma3, mtr3],
+    })
+    expect(s4.finishKind).toBe('stop')
+    expect(s4.text).toBe('FINAL:STEP1_HEAD|STEP2_OK|STEP3_OK')
+    expect(newSessions2).toEqual(['acp-mt-1'])
+
+    await adapter2.dispose()
+    await store2.close()
   })
 })

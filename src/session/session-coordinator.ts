@@ -18,17 +18,19 @@ import { findModelSelector } from './model-router.js'
 import {
   coreMessages,
   corePrefixHash,
+  coreSkeletonPrefixHash,
   developerMessageDigests,
   hasCompactionCheckpoint,
   hasMatchingLateToolResults,
   hasMatchingTailOutputWithNewInput,
   incrementalMessages,
+  isVerifiedSentPrefix,
   looksLikeInterruptedTurn,
   outputHash,
   outputMatches,
   prefixHash,
   prefixMatches,
-  resolveDeveloperRetirementOffset,
+  resolveAlignedPrefixOffset,
   ROUTE_FINGERPRINT_VERSION,
   routeBaseFingerprint,
   routeFingerprint,
@@ -48,7 +50,10 @@ export interface LiveSession {
   sentHash: string
   coreSentCount?: number
   coreSentHash?: string
+  coreSkeletonHash?: string
   sentDeveloperDigests?: readonly string[]
+  /** 仅内存态：上一步发送给 ACP 的消息引用快照（用于精确识别工具结果裁剪、图片 offload 与真前缀压缩截断）。 */
+  sentMessages?: readonly RequestMessage[]
   outputHash?: string
   route: string
   routeBase?: string
@@ -103,7 +108,9 @@ export interface EvaluatedRecord {
   sentHash: string
   coreSentCount?: number
   coreSentHash?: string
+  coreSkeletonHash?: string
   sentDeveloperDigests?: readonly string[]
+  sentMessages?: readonly RequestMessage[]
   outputHash?: string
   route: string
   routeBase?: string
@@ -177,15 +184,11 @@ export function evaluateRecordContinuity(
   }
 
   let deltaStartIndex: number | undefined
-  let adjustedByDevRetirement = false
-  if (options.messages.length > record.sentCount && prefixMatches(options.messages, record.sentCount, record.sentHash)) {
-    deltaStartIndex = record.sentCount
-  } else {
-    const retiredOffset = resolveDeveloperRetirementOffset(options.messages, record)
-    if (retiredOffset !== undefined && retiredOffset < options.messages.length) {
-      deltaStartIndex = retiredOffset
-      adjustedByDevRetirement = true
-    }
+  let adjustedByPrefixAlignment = false
+  const aligned = resolveAlignedPrefixOffset(options.messages, record)
+  if (aligned !== undefined && aligned.offset < options.messages.length) {
+    deltaStartIndex = aligned.offset
+    adjustedByPrefixAlignment = aligned.adjusted
   }
 
   if (deltaStartIndex === undefined) {
@@ -223,7 +226,7 @@ export function evaluateRecordContinuity(
   if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults: record.cancelled === true }).length === 0) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
   }
-  return adjustedByDevRetirement
+  return adjustedByPrefixAlignment
     ? { ok: true, needsConfigUpdate, deltaStartIndex }
     : { ok: true, needsConfigUpdate }
 }
@@ -235,6 +238,32 @@ export interface CompactionForkSource {
   readonly warmContextTokens?: number
   /** 当压缩范围保留近期尾巴且命中历史回合 `ACP messageId` 时，透传给 `_meta.jetbrains.air.fork` 精确截断分叉。 */
   readonly forkMessageId?: string
+  /** 被压缩区间是否严格短于源会话已发送历史（宿主保留了近期尾巴），用于精确决定是否附带 `<dsh-compaction-scope>`。 */
+  readonly truncatedPrefix?: boolean
+  /** 步间 `context-overflow`（`retainTokens=0`）包含已执行但尚未交付给 ACP 的工具结果时，随分叉增量一并补发。 */
+  readonly extraUndeliveredMessages?: readonly RequestMessage[]
+}
+
+function lookupTrailingTurnMessageId(
+  shadowedPrefix: readonly RequestMessage[],
+  knownIds: Record<string, string> | undefined,
+): { readonly hasTrailingAssistant: boolean; readonly forkMessageId?: string } {
+  const trailingAssistants: RequestMessage[] = []
+  for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
+    const candidate = shadowedPrefix[i]
+    if (!candidate || candidate.role === 'system') continue
+    if (candidate.role === 'assistant') {
+      trailingAssistants.unshift(candidate)
+      continue
+    }
+    break
+  }
+  if (trailingAssistants.length === 0) return { hasTrailingAssistant: false }
+  const trailingHash = outputHash(trailingAssistants.flatMap((m) => [...m.content]))
+  return {
+    hasTrailingAssistant: true,
+    ...(knownIds?.[trailingHash] ? { forkMessageId: knownIds[trailingHash] } : {}),
+  }
 }
 
 /**
@@ -288,65 +317,57 @@ export function evaluateCompactionForkSource(
     return { ok: false, reason: '压缩前缀包含其它 provider 的最新回复' }
   }
   let forkMessageId: string | undefined
-  const verifyExtraMatchesReply = (matchedOffset: number): { ok: true } | { ok: false; reason: string } => {
-    const extra = shadowedPrefix.slice(matchedOffset)
+  let truncatedPrefix = false
+  let extraUndeliveredMessages: readonly RequestMessage[] | undefined
+
+  const aligned = resolveAlignedPrefixOffset(shadowedPrefix, record)
+  if (aligned !== undefined) {
+    const extra = shadowedPrefix.slice(aligned.offset)
     if (extra.length > 0) {
       const onlyMatchingReply = extra.every((m) => m.role === 'assistant')
         && (record.outputHash === undefined || outputMatches(extra, record.outputHash))
       if (!onlyMatchingReply) {
-        return { ok: false, reason: '压缩前缀包含源会话未见过的增量消息' }
+        if (hasMatchingLateToolResults(extra, record.outputHash)) {
+          extraUndeliveredMessages = extra.filter((m) => m.role !== 'assistant')
+        } else {
+          return { ok: false, reason: '压缩前缀包含源会话未见过的增量消息' }
+        }
       }
+    } else if (record.outputHash !== undefined && record.outputHash !== outputHash([])) {
+      // 源会话已经产出过最新一轮/步的 assistant 输出，但本次压缩范围排除了它（将其保留在尾部）。
+      truncatedPrefix = true
+      forkMessageId = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds).forkMessageId
     }
-    return { ok: true }
-  }
-  if (shadowedPrefix.length >= record.sentCount) {
-    const exactPrefix = prefixMatches(shadowedPrefix, record.sentCount, record.sentHash)
-    const matchedOffset = exactPrefix ? record.sentCount : resolveDeveloperRetirementOffset(shadowedPrefix, record)
-    if (matchedOffset === undefined) {
+  } else if (record.sentMessages !== undefined) {
+    // 内存会话持有完整已发送前缀：精确校验保留近期尾巴时的真前缀（含截断点落在多步工具回合中间 tool/result 的常见场景）
+    if (!isVerifiedSentPrefix(shadowedPrefix, record.sentMessages)) {
       return { ok: false, reason: '压缩前缀与源会话历史不连续' }
     }
-    const extraCheck = verifyExtraMatchesReply(matchedOffset)
-    if (!extraCheck.ok) return extraCheck
+    truncatedPrefix = true
+    forkMessageId = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds).forkMessageId
   } else {
-    // 1. 先排查「仅因历史 developer 快照退休导致条数变短」的完整历史场景，防止夹带未见新消息绕过校验。
-    const retiredOffset = resolveDeveloperRetirementOffset(shadowedPrefix, record)
-    if (retiredOffset !== undefined) {
-      const extraCheck = verifyExtraMatchesReply(retiredOffset)
-      if (!extraCheck.ok) return extraCheck
-    } else {
-      // 2. 真正的保留近期尾巴截断压缩：合并尾部连续 assistant 块校验 turnMessageIds 锚点。
-      const trailingAssistants: RequestMessage[] = []
-      for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
-        const candidate = shadowedPrefix[i]
-        if (!candidate || candidate.role === 'system') continue
-        if (candidate.role === 'assistant') {
-          trailingAssistants.unshift(candidate)
-          continue
-        }
-        break
+    if (shadowedPrefix.length >= record.sentCount) {
+      return { ok: false, reason: '压缩前缀与源会话历史不连续' }
+    }
+    // 跨进程持久化记录无 sentMessages：沿用尾部连续 assistant 块校验 turnMessageIds 锚点。
+    const lookup = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds)
+    if (!lookup.hasTrailingAssistant) {
+      return { ok: false, reason: '压缩截断前缀缺少可锚定的助手回复，回退冷重放' }
+    }
+    forkMessageId = lookup.forkMessageId
+    if (forkMessageId === undefined) {
+      // 含 compact-checkpoint 且未命中源会话锚点（如压缩后进程重启丢失内存 #compactionPendingReset）：
+      // 绝不能分叉压缩前的过期源会话。
+      if (hasCompactionCheckpoint(shadowedPrefix)) {
+        return { ok: false, reason: '压缩前缀包含既有压缩检查点且未命中源会话锚点，跳过分叉' }
       }
-      if (trailingAssistants.length === 0) {
-        return { ok: false, reason: '压缩截断前缀缺少可锚定的助手回复，回退冷重放' }
-      }
-      const trailingBlocks = trailingAssistants.flatMap((m) => [...m.content])
-      const trailingHash = outputHash(trailingBlocks)
-      const knownIds = record.turnMessageIds
-      if (knownIds) {
-        forkMessageId = knownIds[trailingHash]
-      }
-      if (forkMessageId === undefined) {
-        // 含 compact-checkpoint 且未命中源会话锚点（如压缩后进程重启丢失内存 #compactionPendingReset）：
-        // 绝不能分叉压缩前的过期源会话。
-        if (hasCompactionCheckpoint(shadowedPrefix)) {
-          return { ok: false, reason: '压缩前缀包含既有压缩检查点且未命中源会话锚点，跳过分叉' }
-        }
-        // 源会话已记录 turnMessageIds 且未满 LRU 窗口（64）却未命中，说明前缀不属于该源会话。
-        const knownCount = knownIds ? Object.keys(knownIds).length : 0
-        if (knownCount > 0 && knownCount < MAX_TURN_MESSAGE_IDS) {
-          return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
-        }
+      // 源会话已记录 turnMessageIds 且未满 LRU 窗口（64）却未命中，说明前缀不属于该源会话。
+      const knownCount = record.turnMessageIds ? Object.keys(record.turnMessageIds).length : 0
+      if (knownCount > 0 && knownCount < MAX_TURN_MESSAGE_IDS) {
+        return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
       }
     }
+    truncatedPrefix = true
   }
   const warmContextTokens = warmContextTokensFromRecord(record)
   return {
@@ -357,6 +378,8 @@ export function evaluateCompactionForkSource(
       needsConfigUpdate,
       ...(warmContextTokens === undefined ? {} : { warmContextTokens }),
       ...(forkMessageId === undefined ? {} : { forkMessageId }),
+      ...(truncatedPrefix ? { truncatedPrefix: true } : {}),
+      ...(extraUndeliveredMessages && extraUndeliveredMessages.length > 0 ? { extraUndeliveredMessages } : {}),
     },
   }
 }
@@ -678,7 +701,9 @@ export class SessionCoordinator {
       sentHash: prefixHash(input.options.messages),
       coreSentCount: core.length,
       coreSentHash: corePrefixHash(input.options.messages),
+      coreSkeletonHash: coreSkeletonPrefixHash(input.options.messages),
       sentDeveloperDigests: developerMessageDigests(input.options.messages),
+      sentMessages: [...input.options.messages],
       route: routeFingerprint(input.options),
       routeBase: routeBaseFingerprint(input.options),
       routeSystem: routeSystemFingerprint(input.options),
@@ -726,6 +751,7 @@ export class SessionCoordinator {
       sentHash: input.entry.sentHash,
       ...(input.entry.coreSentCount === undefined ? {} : { coreSentCount: input.entry.coreSentCount }),
       ...(input.entry.coreSentHash === undefined ? {} : { coreSentHash: input.entry.coreSentHash }),
+      ...(input.entry.coreSkeletonHash === undefined ? {} : { coreSkeletonHash: input.entry.coreSkeletonHash }),
       ...(input.entry.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...input.entry.sentDeveloperDigests] }),
       outputHash: input.entry.outputHash,
       route: resolvedRoute,
@@ -776,7 +802,9 @@ export class SessionCoordinator {
       sentHash: input.parentEntry.sentHash,
       ...(input.parentEntry.coreSentCount === undefined ? {} : { coreSentCount: input.parentEntry.coreSentCount }),
       ...(input.parentEntry.coreSentHash === undefined ? {} : { coreSentHash: input.parentEntry.coreSentHash }),
+      ...(input.parentEntry.coreSkeletonHash === undefined ? {} : { coreSkeletonHash: input.parentEntry.coreSkeletonHash }),
       ...(input.parentEntry.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...input.parentEntry.sentDeveloperDigests] }),
+      ...(input.parentEntry.sentMessages === undefined ? {} : { sentMessages: [...input.parentEntry.sentMessages] }),
       ...(input.parentEntry.outputHash === undefined ? {} : { outputHash: input.parentEntry.outputHash }),
       route: input.route,
       routeBase: input.routeBase,
@@ -862,6 +890,9 @@ export class SessionCoordinator {
       ...(live.coreSentCount !== undefined && live.coreSentHash !== undefined
         ? { coreSentCount: live.coreSentCount, coreSentHash: live.coreSentHash }
         : {}),
+      ...(live.coreSentCount !== undefined && live.coreSkeletonHash !== undefined
+        ? { coreSkeletonHash: live.coreSkeletonHash }
+        : {}),
       ...(live.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...live.sentDeveloperDigests] }),
       outputHash: live.outputHash ?? outputHash([]),
       route: live.route,
@@ -900,7 +931,9 @@ export class SessionCoordinator {
     live.sentHash = prefixHash(options.messages)
     live.coreSentCount = coreMessages(options.messages).length
     live.coreSentHash = corePrefixHash(options.messages)
+    live.coreSkeletonHash = coreSkeletonPrefixHash(options.messages)
     live.sentDeveloperDigests = developerMessageDigests(options.messages)
+    live.sentMessages = [...options.messages]
     const emittedHash = outputHash(emitted)
     live.outputHash = emittedHash
     if (promptSettled && outcome === 'delivered' && advanceOptions?.acpMessageId) {
@@ -940,6 +973,9 @@ export class SessionCoordinator {
       sentHash: live.sentHash,
       ...(live.coreSentCount !== undefined && live.coreSentHash !== undefined
         ? { coreSentCount: live.coreSentCount, coreSentHash: live.coreSentHash }
+        : {}),
+      ...(live.coreSentCount !== undefined && live.coreSkeletonHash !== undefined
+        ? { coreSkeletonHash: live.coreSkeletonHash }
         : {}),
       ...(live.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...live.sentDeveloperDigests] }),
       outputHash: hash,

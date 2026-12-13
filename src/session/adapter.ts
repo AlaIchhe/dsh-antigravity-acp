@@ -429,6 +429,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let compactionForkSourceKey: string | undefined
     let compactionForkSentCount: number | undefined
     let compactionForkedAtCutoff = false
+    let compactionForkTruncatedPrefix = false
+    let compactionExtraUndeliveredMessages: readonly RequestMessage[] | undefined
     let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
 
@@ -569,9 +571,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         await withAbort(pendingSourceCancel.promise, options.signal, 'Antigravity ACP 压缩请求在等待源会话取消确认时被取消')
       }
       const sourceActiveTurn = this.#registry.getByKey(sourceKey)
-      const hasInFlightSourceTurn = Boolean(sourceActiveTurn && !sourceActiveTurn.turn.terminated && !sourceActiveTurn.turn.promptSettled)
+      // 仅当源回合仍在流式输出（checkpointDirty=true，尚未经 advance 锚定本步输出）时跳过分叉；
+      // 回合挂起等待 MCP 工具回包（checkpointDirty=false）时，agy 1.5.30 支持只读 session/fork
+      // 完整继承已完成步骤且不影响原挂起回合，避免步间阶段 2 压缩回退 150 KB 冷重放裁剪。
+      const hasUnsettledStreamingSourceTurn = Boolean(
+        sourceActiveTurn
+        && !sourceActiveTurn.turn.terminated
+        && !sourceActiveTurn.turn.promptSettled
+        && sourceActiveTurn.checkpointDirty,
+      )
       let forked: Awaited<ReturnType<SessionLifecycleService['forkEphemeral']>>
-      if (!hasInFlightSourceTurn) {
+      if (!hasUnsettledStreamingSourceTurn) {
         const resolved = await this.#coordinator.resolveCompactionForkSource({
           sourceKey,
           options,
@@ -594,13 +604,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             compactionForkSourceKey = sourceKey
             compactionForkSentCount = resolved.source.sentCount
             compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
+            compactionForkTruncatedPrefix = resolved.source.truncatedPrefix === true
+            compactionExtraUndeliveredMessages = resolved.source.extraUndeliveredMessages
             compactionWarmContextTokens = resolved.source.warmContextTokens
           }
         } else {
           this.#options.log?.info(`antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`)
         }
       } else {
-        this.#options.log?.info('antigravity-acp: 源会话存在在途工具回合，压缩请求安全回退冷重放摘要')
+        this.#options.log?.info('antigravity-acp: 源会话仍在流式输出中，压缩请求安全回退冷重放摘要')
       }
 
       if (forked) {
@@ -805,8 +817,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       } else if (ephemeralForked) {
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,
-          ...(!compactionForkedAtCutoff && compactionForkSentCount !== undefined
-            ? { sourceSentCount: compactionForkSentCount }
+          ...(!compactionForkedAtCutoff
+            ? {
+                ...(compactionForkSentCount !== undefined ? { sourceSentCount: compactionForkSentCount } : {}),
+                truncatedPrefix: compactionForkTruncatedPrefix,
+              }
+            : {}),
+          ...(compactionExtraUndeliveredMessages && compactionExtraUndeliveredMessages.length > 0
+            ? { extraUndeliveredMessages: compactionExtraUndeliveredMessages }
             : {}),
         })
       } else {

@@ -17,6 +17,9 @@ import { isDirectUserRequest } from './message-source.js'
 
 export const ROUTE_FINGERPRINT_VERSION = 3
 
+/** `@deepseek-ai/dsh-compaction-tool-result-pruner` 原地替换长工具结果中段时写入的固定标记。 */
+export const DSH_TOOL_RESULT_PRUNE_MARKER = '\n\n[... tool result middle pruned ...]\n\n'
+
 export function messageId(message: RequestMessage): string {
   const id = (message as { readonly id?: unknown }).id
   return typeof id === 'string' ? id : ''
@@ -111,12 +114,146 @@ export function hasCompactionCheckpoint(messages: readonly RequestMessage[]): bo
   return messages.some((message) => messageSourceKind(message) === 'compact-checkpoint')
 }
 
+function stripImageOffloadedBlock(block: ContentBlock): unknown {
+  if (block.type !== 'image') return block
+  const record = block as unknown as Record<string, unknown>
+  if (!('offloaded' in record)) return block
+  const { offloaded: _ignored, ...rest } = record
+  return rest
+}
+
+function stripImageOffloadedContent(content: readonly ContentBlock[]): unknown[] {
+  return content.map(stripImageOffloadedBlock)
+}
+
+function contentBlockMatchesWithOffload(original: ContentBlock, candidate: ContentBlock): boolean {
+  if (stableJson(original) === stableJson(candidate)) return true
+  if (original.type !== 'image' || candidate.type !== 'image') return false
+  const origOffloaded = (original as { readonly offloaded?: unknown }).offloaded === true
+  const candOffloaded = (candidate as { readonly offloaded?: unknown }).offloaded === true
+  if (!candOffloaded || origOffloaded) return false
+  return stableJson(stripImageOffloadedBlock(original)) === stableJson(stripImageOffloadedBlock(candidate))
+}
+
+function hasPrunedToolText(content: readonly ContentBlock[]): boolean {
+  return content.some((block) => block.type === 'text' && block.text.includes(DSH_TOOL_RESULT_PRUNE_MARKER))
+}
+
+function hasOffloadedImageBlock(content: readonly ContentBlock[]): boolean {
+  return content.some((block) => block.type === 'image' && (block as { readonly offloaded?: unknown }).offloaded === true)
+}
+
+/**
+ * 判断消息切片中是否实际出现过 DSH 宿主确定性原地缩减痕迹（工具结果中段裁剪或图片 offload）。
+ * 用于约束跨进程重启后 `coreSkeletonHash` 校验仅对真实宿主缩减生效，防止普通内容篡改绕过。
+ */
+export function hasPrunedOrOffloadedMutation(messages: readonly RequestMessage[]): boolean {
+  return messages.some((message) => (
+    (message.role === 'tool' && (hasPrunedToolText(message.content) || hasOffloadedImageBlock(message.content)))
+    || (message.role === 'user' && hasOffloadedImageBlock(message.content))
+  ))
+}
+
+/**
+ * 精确校验单条历史消息是否与已发送原消息等价，或仅经历了 DSH 宿主确定性原地缩减：
+ * - `system`：仅锚定槽位角色（兼容热重载刷新系统提示）；
+ * - `user`：同 ID 下允许 `image/offload` 单调给图片块置 `offloaded: true`，文本不得篡改；
+ * - `tool`：同 ID、同 `toolCallId`、同 `isError` 下允许 `dsh-compaction-tool-result-pruner`
+ *   将文本中段替换为标准标记（且头尾严格匹配原文本前后缀）以及 `image/offload` 置 `offloaded: true`；
+ * - `assistant` / `developer`：必须严格全等。
+ */
+export function historyMessageMatches(original: RequestMessage, candidate: RequestMessage): boolean {
+  if (original.role === 'system') return candidate.role === 'system'
+  if (original.role !== candidate.role) return false
+  if (messageId(original) !== messageId(candidate)) return false
+  if (stableJson(messageValue(original)) === stableJson(messageValue(candidate))) return true
+
+  if (original.role === 'user' && candidate.role === 'user') {
+    if (original.content.length !== candidate.content.length) return false
+    return original.content.every((block, index) => contentBlockMatchesWithOffload(block, candidate.content[index]!))
+  }
+
+  if (original.role === 'tool' && candidate.role === 'tool') {
+    if (original.toolCallId !== candidate.toolCallId) return false
+    if ((original.isError === true) !== (candidate.isError === true)) return false
+
+    // 1. 仅发生图片 offload（未裁剪文本）
+    if (
+      original.content.length === candidate.content.length
+      && original.content.every((block, index) => contentBlockMatchesWithOffload(block, candidate.content[index]!))
+    ) {
+      return true
+    }
+
+    // 2. 发生工具结果文本中段裁剪（可叠加图片 offload）：非文本块顺序与内容必须严格一致
+    const origNonText = original.content.filter((block) => block.type !== 'text')
+    const candNonText = candidate.content.filter((block) => block.type !== 'text')
+    if (origNonText.length !== candNonText.length) return false
+    for (let index = 0; index < origNonText.length; index += 1) {
+      if (!contentBlockMatchesWithOffload(origNonText[index]!, candNonText[index]!)) return false
+    }
+
+    const origText = original.content
+      .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    const candText = candidate.content
+      .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+    if (candText.length >= origText.length) return false
+
+    // 遍历所有标记出现位置：原工具输出本身（例如读取本仓库源码）也可能包含同款标记字面量。
+    for (
+      let markerIdx = candText.indexOf(DSH_TOOL_RESULT_PRUNE_MARKER);
+      markerIdx >= 0;
+      markerIdx = candText.indexOf(DSH_TOOL_RESULT_PRUNE_MARKER, markerIdx + 1)
+    ) {
+      const head = candText.slice(0, markerIdx)
+      const tail = candText.slice(markerIdx + DSH_TOOL_RESULT_PRUNE_MARKER.length)
+      if (head.length + tail.length < origText.length && origText.startsWith(head) && origText.endsWith(tail)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  return false
+}
+
 export function messageFingerprint(message: RequestMessage): string {
   // DSH 在插件配置变动或热重载时会用 `surfaceOp: replace` 原地替换 `messages` 中的
   // `role === 'system'` 消息（换新 id 与微调段落）。此处仅锚定槽位角色，避免把宿主动态
   // 刷新系统提示误判为前缀改写/上下文压缩，从而触发破坏性的全量冷重放。
   if (message.role === 'system') return stableJson({ role: 'system' })
   return stableJson({ id: messageId(message), value: messageValue(message) })
+}
+
+/**
+ * 耐宿主原地缩减的骨架指纹：
+ * - `tool` 锚定 `id / role / toolCallId / isError`，对 `dsh-compaction-tool-result-pruner`
+ *   中段裁剪与 `image/offload` 保持不变；
+ * - `user` 仅剥离图片块上的 `offloaded` 标记，任何文本改写仍会令指纹失效；
+ * - `system / assistant / developer` 与 `messageFingerprint` 完全一致。
+ */
+export function messageSkeletonFingerprint(message: RequestMessage): string {
+  if (message.role === 'system') return stableJson({ role: 'system' })
+  if (message.role === 'tool') {
+    return stableJson({
+      id: messageId(message),
+      role: 'tool',
+      toolCallId: message.toolCallId,
+      isError: message.isError === true,
+    })
+  }
+  if (message.role === 'user') {
+    return stableJson({
+      id: messageId(message),
+      role: 'user',
+      content: stripImageOffloadedContent(message.content),
+    })
+  }
+  return messageFingerprint(message)
 }
 
 export function prefixHash(messages: readonly RequestMessage[], count: number = messages.length): string {
@@ -141,6 +278,16 @@ export function corePrefixHash(messages: readonly RequestMessage[], count?: numb
   return prefixHash(core, count ?? core.length)
 }
 
+/** 计算对话主干的耐裁剪骨架前缀哈希（供跨进程 resume 识别工具结果裁剪与图片 offload）。 */
+export function coreSkeletonPrefixHash(messages: readonly RequestMessage[], count?: number): string {
+  const core = coreMessages(messages)
+  const hash = createHash('sha256')
+  for (const message of core.slice(0, count ?? core.length)) {
+    hash.update(messageSkeletonFingerprint(message)).update('\0')
+  }
+  return hash.digest('hex')
+}
+
 /** 单条 `developer` 消息的稳定短指纹（128 bit hex），用于检测纯退休 vs 原地改写/中插。 */
 export function developerDigest(message: RequestMessage): string {
   return createHash('sha256').update(messageFingerprint(message)).digest('hex').slice(0, 32)
@@ -155,27 +302,18 @@ export function developerMessageDigests(messages: readonly RequestMessage[]): st
   return digests
 }
 
-/**
- * 尝试在「宿主/插件批量退休历史 `developer` 注入消息（如 `dsh-mnemon` 快照退休）」后原位对齐游标。
- *
- * 只有当以下条件全部满足时才返回对齐后的 `deltaStartIndex`，否则返回 `undefined`：
- * 1. 非 `developer` 主干消息的前 `coreSentCount` 条与 `coreSentHash` 100% 一致；
- * 2. 历史主干区间内的 `developer` 消息是 `sentDeveloperDigests` 的严格有序子序列
- *    （即仅发生了纯退休删除，没有原地改写旧内容，也没有在历史中间插入新内容）；
- * 3. 若历史主干末尾紧邻着上轮已发过且未退休的 `developer` 消息，游标自动越过它们，
- *    精准停在上一轮 assistant 输出（或新增量）之前。
- */
-export function resolveDeveloperRetirementOffset(
+function resolveCoreOffset(
   messages: readonly RequestMessage[],
   record: {
     readonly coreSentCount?: number
-    readonly coreSentHash?: string
+    readonly expectedHash?: string
     readonly sentDeveloperDigests?: readonly string[]
   },
+  hashCore: (core: readonly RequestMessage[], count: number) => string,
 ): number | undefined {
-  const { coreSentCount, coreSentHash, sentDeveloperDigests } = record
+  const { coreSentCount, expectedHash, sentDeveloperDigests } = record
   if (coreSentCount === undefined || !Number.isSafeInteger(coreSentCount) || coreSentCount < 0) return undefined
-  if (coreSentHash === undefined) return undefined
+  if (expectedHash === undefined) return undefined
 
   const currentCore: RequestMessage[] = []
   const coreIndices: number[] = []
@@ -187,7 +325,7 @@ export function resolveDeveloperRetirementOffset(
     }
   }
   if (currentCore.length < coreSentCount) return undefined
-  if (prefixHash(currentCore, coreSentCount) !== coreSentHash) return undefined
+  if (hashCore(currentCore, coreSentCount) !== expectedHash) return undefined
 
   const lastCoreIdx = coreSentCount === 0 ? -1 : coreIndices[coreSentCount - 1]!
   const known = sentDeveloperDigests ?? []
@@ -216,6 +354,136 @@ export function resolveDeveloperRetirementOffset(
   }
 
   return deltaStartIndex
+}
+
+/**
+ * 尝试在「宿主/插件批量退休历史 `developer` 注入消息（如 `dsh-mnemon` 快照退休）」后原位对齐游标。
+ *
+ * 只有当以下条件全部满足时才返回对齐后的 `deltaStartIndex`，否则返回 `undefined`：
+ * 1. 非 `developer` 主干消息的前 `coreSentCount` 条与 `coreSentHash` 100% 一致；
+ * 2. 历史主干区间内的 `developer` 消息是 `sentDeveloperDigests` 的严格有序子序列
+ *    （即仅发生了纯退休删除，没有原地改写旧内容，也没有在历史中间插入新内容）；
+ * 3. 若历史主干末尾紧邻着上轮已发过且未退休的 `developer` 消息，游标自动越过它们，
+ *    精准停在上一轮 assistant 输出（或新增量）之前。
+ */
+export function resolveDeveloperRetirementOffset(
+  messages: readonly RequestMessage[],
+  record: {
+    readonly coreSentCount?: number
+    readonly coreSentHash?: string
+    readonly sentDeveloperDigests?: readonly string[]
+  },
+): number | undefined {
+  return resolveCoreOffset(
+    messages,
+    {
+      coreSentCount: record.coreSentCount,
+      expectedHash: record.coreSentHash,
+      sentDeveloperDigests: record.sentDeveloperDigests,
+    },
+    (core, count) => prefixHash(core, count),
+  )
+}
+
+/**
+ * 统一对齐已发送历史前缀，返回紧接已发送区间的游标偏移：
+ * 1. 优先 O(1) 严格 `prefixMatches`；
+ * 2. 内存持有 `sentMessages` 时，双指针逐条验证：允许 `system` 刷新、`developer` 退休、
+ *    `dsh-compaction-tool-result-pruner` 标准中段裁剪与 `image/offload` 单调卸载，
+ *    严格拒绝任何其它内容篡改或历史中插；
+ * 3. 跨进程持久化记录无 `sentMessages` 时，先尝试精确 `coreSentHash`，再在确认存在真实
+ *    工具结果裁剪或图片 offload 痕迹的前提下验证 `coreSkeletonHash`。
+ */
+export function resolveAlignedPrefixOffset(
+  messages: readonly RequestMessage[],
+  record: {
+    readonly sentCount: number
+    readonly sentHash: string
+    readonly coreSentCount?: number
+    readonly coreSentHash?: string
+    readonly coreSkeletonHash?: string
+    readonly sentDeveloperDigests?: readonly string[]
+    readonly sentMessages?: readonly RequestMessage[]
+  },
+): { readonly offset: number; readonly adjusted: boolean } | undefined {
+  if (prefixMatches(messages, record.sentCount, record.sentHash)) {
+    return { offset: record.sentCount, adjusted: false }
+  }
+
+  if (record.sentMessages !== undefined) {
+    let sentIdx = 0
+    let msgIdx = 0
+    while (sentIdx < record.sentMessages.length && msgIdx < messages.length) {
+      const sentMsg = record.sentMessages[sentIdx]!
+      const curMsg = messages[msgIdx]!
+      if (historyMessageMatches(sentMsg, curMsg)) {
+        sentIdx += 1
+        msgIdx += 1
+        continue
+      }
+      if (sentMsg.role === 'developer') {
+        sentIdx += 1
+        continue
+      }
+      return undefined
+    }
+    while (sentIdx < record.sentMessages.length && record.sentMessages[sentIdx]!.role === 'developer') {
+      sentIdx += 1
+    }
+    if (sentIdx < record.sentMessages.length) return undefined
+    return { offset: msgIdx, adjusted: msgIdx !== record.sentCount }
+  }
+
+  const exactRetired = resolveDeveloperRetirementOffset(messages, record)
+  if (exactRetired !== undefined) {
+    return { offset: exactRetired, adjusted: exactRetired !== record.sentCount }
+  }
+
+  if (record.coreSkeletonHash !== undefined) {
+    const skeletonOffset = resolveCoreOffset(
+      messages,
+      {
+        coreSentCount: record.coreSentCount,
+        expectedHash: record.coreSkeletonHash,
+        sentDeveloperDigests: record.sentDeveloperDigests,
+      },
+      (core, count) => coreSkeletonPrefixHash(core, count),
+    )
+    if (skeletonOffset !== undefined && hasPrunedOrOffloadedMutation(messages.slice(0, skeletonOffset))) {
+      return { offset: skeletonOffset, adjusted: skeletonOffset !== record.sentCount }
+    }
+  }
+
+  return undefined
+}
+
+/**
+ * 校验 `prefix` 是否是内存已发送历史 `sentMessages` 的严格有序真前缀（允许 `system` 刷新、
+ * `developer` 退休、工具结果中段裁剪与图片 offload）。
+ * 用于阶段 2 压缩保留近期尾巴（截断点可落在多步工具回合中间的 `tool/result` 上）时精确验证归属。
+ */
+export function isVerifiedSentPrefix(
+  prefix: readonly RequestMessage[],
+  sentMessages: readonly RequestMessage[],
+): boolean {
+  if (prefix.length === 0) return false
+  let prefIdx = 0
+  let sentIdx = 0
+  while (prefIdx < prefix.length && sentIdx < sentMessages.length) {
+    const sentMsg = sentMessages[sentIdx]!
+    const curMsg = prefix[prefIdx]!
+    if (historyMessageMatches(sentMsg, curMsg)) {
+      prefIdx += 1
+      sentIdx += 1
+      continue
+    }
+    if (sentMsg.role === 'developer') {
+      sentIdx += 1
+      continue
+    }
+    return false
+  }
+  return prefIdx === prefix.length
 }
 
 /**
@@ -339,6 +607,7 @@ interface HistoryEntry {
   id: string
   role: RequestMessage['role']
   value: string
+  message: RequestMessage
 }
 
 export class ContinuationState {
@@ -361,6 +630,7 @@ export class ContinuationState {
       id: messageId(message),
       role: message.role,
       value: stableJson(messageValue(message)),
+      message,
     }))
     this.#knownIds = new Set(this.#history.map((entry) => entry.id).filter((id) => id !== ''))
   }
@@ -428,9 +698,9 @@ export class ContinuationState {
     if (resultCount <= 0 || batch.toolResults.length !== resultCount) return undefined
     const prefix = options.messages.slice(0, batch.tailStartIndex)
 
-    // 双指针校验前缀：允许宿主在工具等待期间原地刷新 `role === 'system'`，
-    // 以及退休（置空消失）已发送的历史 `role === 'developer'` 注入消息；
-    // 任何非 developer 历史消息缺失/篡改或历史中间新插内容仍严格拒绝。
+    // 双指针校验前缀：允许宿主在工具等待期间原地刷新 `role === 'system'`、
+    // 退休已发送的历史 `role === 'developer'` 注入消息、对历史 `tool/result` 做标准中段裁剪
+    // 以及对历史图片做 `image/offload`；任何内容篡改、缺失或历史中间新插内容仍严格拒绝。
     let histIdx = 0
     let prefIdx = 0
     while (histIdx < this.#history.length && prefIdx < prefix.length) {
@@ -438,6 +708,7 @@ export class ContinuationState {
       const message = prefix[prefIdx]!
       const matched = (entry.role === 'system' && message.role === 'system')
         || (messageId(message) === entry.id && stableJson(messageValue(message)) === entry.value)
+        || historyMessageMatches(entry.message, message)
       if (matched) {
         histIdx += 1
         prefIdx += 1

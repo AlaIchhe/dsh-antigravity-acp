@@ -21,6 +21,8 @@ export interface SessionMapEntry {
   coreSentCount?: number
   /** 非 developer 对话主干的前缀哈希。 */
   coreSentHash?: string
+  /** 非 developer 对话主干的耐裁剪骨架前缀哈希（用于跨进程 resume 识别工具结果裁剪与图片 offload）。 */
+  coreSkeletonHash?: string
   /** 已发送的 developer 消息短指纹序列（按发送顺序，用于识别纯退休与原地改写/中插）。 */
   sentDeveloperDigests?: readonly string[]
   outputHash: string
@@ -172,6 +174,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         ? row.coreSentCount
         : undefined
       const coreSentHash = isHash(row.coreSentHash) ? row.coreSentHash : undefined
+      const coreSkeletonHash = isHash(row.coreSkeletonHash) ? row.coreSkeletonHash : undefined
       const sentDeveloperDigests = parseDeveloperDigests(row.sentDeveloperDigests)
       const lastContextTokens = typeof row.lastContextTokens === 'number'
         && Number.isSafeInteger(row.lastContextTokens)
@@ -187,6 +190,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         ...(coreSentCount !== undefined && coreSentHash !== undefined
           ? { coreSentCount, coreSentHash }
           : {}),
+        ...(coreSentCount !== undefined && coreSkeletonHash !== undefined ? { coreSkeletonHash } : {}),
         ...(sentDeveloperDigests !== undefined ? { sentDeveloperDigests } : {}),
         outputHash: row.outputHash,
         route: row.route,

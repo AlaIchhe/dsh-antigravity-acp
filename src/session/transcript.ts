@@ -373,6 +373,9 @@ export async function buildDeltaPrompt(
 
 function compactionAnchorPreview(message: RequestMessage): string {
   const parts: string[] = []
+  if (message.role === 'tool' && message.toolCallId) {
+    parts.push(`[tool-result:${message.toolCallId}]`)
+  }
   for (const block of message.content) {
     if (block.type === 'text' && block.text.trim().length > 0) parts.push(block.text.trim())
     else if (block.type === 'tool-call') parts.push(`[tool-call:${block.name}]`)
@@ -385,6 +388,10 @@ function compactionAnchorPreview(message: RequestMessage): string {
 export interface CompactionDeltaOptions extends ImageContentOptions {
   /** 源 ACP 会话已发送的消息数，用于判断宿主是否排除了近期保留尾巴。 */
   sourceSentCount?: number
+  /** 显式标明被压缩区间是否严格短于源会话已发送历史（优先于 `sourceSentCount` 长度推断）。 */
+  truncatedPrefix?: boolean
+  /** 步间 `context-overflow` 压缩包含刚执行但尚未交付给 ACP 的工具结果时，随增量一并补发。 */
+  extraUndeliveredMessages?: readonly RequestMessage[]
 }
 
 /**
@@ -402,7 +409,11 @@ export async function buildCompactionDeltaPrompt(
   const shadowedPrefix = messages.slice(0, -1)
   const content: ContentBlock[] = []
 
-  if (options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount) {
+  const isTruncated = options.truncatedPrefix !== undefined
+    ? options.truncatedPrefix
+    : (options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount)
+
+  if (isTruncated) {
     let lastShadowed: RequestMessage | undefined
     for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
       const candidate = shadowedPrefix[i]
@@ -420,6 +431,9 @@ export async function buildCompactionDeltaPrompt(
     content.push(textBlock(`${COMPACTION_SCOPE_OPEN}\n${scopeLines.join('\n')}\n${COMPACTION_SCOPE_CLOSE}`))
   }
 
+  if (options.extraUndeliveredMessages && options.extraUndeliveredMessages.length > 0) {
+    await appendMessageContent(content, options.extraUndeliveredMessages, options)
+  }
   await appendMessageContent(content, [trailing], options)
   return content
 }

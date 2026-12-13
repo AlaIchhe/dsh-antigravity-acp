@@ -4,6 +4,17 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.0.2 · 2026-12-13（修复 DSH 原地裁剪与步间阶段 2 压缩误触发 150 KB 冷重放截断）
+
+- **修复：全链路精确识别 DSH 工具结果中段裁剪（`dsh-compaction-tool-result-pruner`）与图片卸载（`image/offload`），不再误杀在途或复用中的 ACP 会话**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-store.ts](../src/session/session-store.ts)）：
+  - DSH 压力压缩阶段 1 会在工具步间或跨轮原地将长 `tool/result` 中段替换为 `[... tool result middle pruned ...]`（以及 `image/offload` 单调添加 `offloaded: true`）；此前 `ContinuationState`、`evaluateRecordContinuity` 与 `evaluateCompactionForkSource` 做严格全文哈希对比，导致任何一次阶段 1 裁剪都会强杀持有完整上下文的 ACP 会话并退回 150 KB 冷重放硬截断，进而反复阻断正常的阶段 2 LLM 摘要压缩。
+  - 新增 `historyMessageMatches`（校验同 `id / toolCallId / isError`、非文本块一致、头尾严格匹配原文本前后缀，兼容原文本含标记字面量）、内存 `LiveSession.sentMessages` 逐条对齐与持久化 `SessionMapEntry.coreSkeletonHash`（仅在确认存在真实裁剪或图片卸载痕迹时生效，普通内容篡改仍严格拒绝，向后兼容既有 `sessions.json`）。
+  - 保持原 ACP 会话与 KV Cache 连续后，下一步 `agy` 上报真实远端 `usage`（仍超阈值），DSH 即可顺利进入阶段 2 LLM 摘要压缩。
+- **修复：打通步间阶段 2 LLM 压缩与工具截断点的免冷重放 `session/fork`**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[docs/claims.md](../docs/claims.md) #66）：
+  - 经 `agy 1.5.30` 反汇编与真机实测确认，源 ACP 会话挂起等待 MCP 工具回包（`checkpointDirty === false`）时支持只读 `session/fork` 完整继承当前回合已完成步骤且不破坏原挂起回合；`adapter.ts` 现仅在源回合正在流式输出时跳过分叉。
+  - 新增 `isVerifiedSentPrefix` 精确验证保留近期尾巴时的真前缀，解决多步工具回合压缩截断点落在 `tool/result` 上被误拒回退冷重放的问题，并在 `buildCompactionDeltaPrompt` 中补充 `[tool-result:<id>]` 截断锚点及步间 `context-overflow` 未交付工具结果透传。
+- **验证**：新增 [tests/session-core.test.ts](../tests/session-core.test.ts) 与 [tests/real-session-core.test.ts](../tests/real-session-core.test.ts) 回归用例；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 229/229）、`CI=true npm run check` 与真实 `agy 1.5.30` 步间裁剪 + 挂起态分叉实机测试全部通过。
+
 ## 2.0.1 · 2026-12-13（修正兼容性声明：`engines.node` 与 DSH 对齐、补全 `agy` 版本要求与豁免流程）
 
 - **修正：`engines.node` 改为 `^24.22.3 || >=26.13.1`，与 DSH `0.3.0-rc.1` 自身的 Node 要求完全一致**（[package.json](../package.json)）：

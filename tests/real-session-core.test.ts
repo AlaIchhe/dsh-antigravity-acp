@@ -30,6 +30,7 @@ import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.j
 import { resolveHttpsProxy } from '../src/runtime/proxy.js'
 import { AntigravityAcpAdapter } from '../src/session/adapter.js'
 import { CatalogStore } from '../src/session/catalog-store.js'
+import { DSH_TOOL_RESULT_PRUNE_MARKER } from '../src/session/session-reuse.js'
 import { createFileSessionStore, readSessionMap } from '../src/session/session-store.js'
 import {
   createRealProxiedFetch,
@@ -847,5 +848,134 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
     expect(r3.text).toContain('COMPACT-FORK-9821')
     expect(r3.text).toContain('RETAINED-TAIL-7744')
     expect(stack.logs.some((line) => line.includes('reused=true'))).toBe(true)
+  }, 180_000)
+
+  it('continues in-flight ACP turn across mid-turn tool-result pruning and forks parked turn for mid-turn compaction without cold replay', async () => {
+    const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!))
+    const sid = `real-prune-midturn-fork-${Date.now()}` as GenerateOptions['sessionId']
+    const effort = ReasoningEffortId('low')
+    const stepTool: ToolSchema = {
+      name: 'fetch_stage_secret',
+      description: 'Fetch the dynamic secret for stage 1 or stage 2. You must call this tool sequentially.',
+      parameters: {
+        type: 'object',
+        properties: { stage: { type: 'number' } },
+        required: ['stage'],
+      },
+    }
+
+    const u1 = createUserMessage({
+      content: [{ type: 'text', text: '请记住第1轮暗号 PRUNE-TURN1-ALPHA，不要调用任何工具，只回复两个字：收到。' }],
+      source: { kind: 'user' },
+    })
+    const r1 = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      tools: [stepTool],
+      messages: [u1],
+    })
+    expect(r1.finishKind).toBe('stop')
+    await stack.sessionStore.flush()
+    const sourceSessionId = (await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId
+    expect(sourceSessionId).toBeTruthy()
+    const a1 = createAssistantMessage({
+      content: r1.blocks,
+      source: { provider: 'antigravity-acp', model: MODEL },
+    })
+
+    // Turn 2 step 1：触发 stage=1 工具调用
+    const u2 = createUserMessage({
+      content: [{ type: 'text', text: '请先调用 fetch_stage_secret(stage=1)，拿到结果后再调用 fetch_stage_secret(stage=2)，两步都完成后把两个暗号一起输出。现在先调用 stage=1。' }],
+      source: { kind: 'user' },
+    })
+    const r2s1 = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      tools: [stepTool],
+      messages: [u1, a1, u2],
+    })
+    expect(r2s1.finishKind).toBe('tool-calls')
+    const call1 = r2s1.blocks.find((b): b is ToolCallBlock => b.type === 'tool-call')
+    expect(call1).toBeTruthy()
+    const a2s1 = createAssistantMessage({
+      content: r2s1.blocks,
+      source: { provider: 'antigravity-acp', model: MODEL },
+    })
+    const bigStage1Text = `STAGE1-SECRET-BETA\n${'P'.repeat(12_000)}\nSTAGE1-TAIL-END`
+    const tr1 = createToolResultMessage({
+      callId: call1!.id,
+      content: [{ type: 'text', text: bigStage1Text }],
+      isError: false,
+    })
+
+    // Turn 2 step 2：交付大工具结果，等待 stage=2 工具调用挂起
+    const r2s2 = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      tools: [stepTool],
+      messages: [u1, a1, u2, a2s1, tr1],
+    })
+    expect(r2s2.finishKind).toBe('tool-calls')
+    const call2 = r2s2.blocks.find((b): b is ToolCallBlock => b.type === 'tool-call')
+    expect(call2).toBeTruthy()
+    const a2s2 = createAssistantMessage({
+      content: r2s2.blocks,
+      source: { provider: 'antigravity-acp', model: MODEL },
+    })
+
+    // 模拟 DSH 阶段 1（tool-result-pruner）在回合步间原地裁剪 tr1 中段
+    const tr1Pruned = {
+      ...tr1,
+      content: [{
+        type: 'text',
+        text: `STAGE1-SECRET-BETA\n${'P'.repeat(100)}${DSH_TOOL_RESULT_PRUNE_MARKER}${'P'.repeat(100)}\nSTAGE1-TAIL-END`,
+      }],
+    } as unknown as RequestMessage
+
+    // 在 Turn 2 仍挂起等待 stage=2 回包时，触发步间阶段 2 压缩（截断点落在被裁剪的 tr1Pruned 上）
+    const compactCmd: RequestMessage = {
+      role: 'user',
+      content: [{ type: 'text', text: '列出你在历史对话和工具结果中看到的第1轮暗号和 stage=1 暗号，不要调用工具。' }],
+    }
+    const midComp = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      purpose: 'compaction',
+      messages: [u1, a1, u2, a2s1, tr1Pruned, compactCmd],
+    })
+    expect(midComp.finishKind).toBe('stop')
+    expect(midComp.text).toContain('PRUNE-TURN1-ALPHA')
+    expect(midComp.text).toContain('STAGE1-SECRET-BETA')
+    expect(stack.logs.some((line) => line.includes('forkedCompaction=true'))).toBe(true)
+    expect(stack.logs.some((line) => line.includes('冷重放超出字节预算'))).toBe(false)
+
+    // 继续在原挂起会话上交付 stage=2 工具结果（历史里 tr1 已被 prune）：不得中止/重建，必须原位完成 Turn 2
+    const tr2 = createToolResultMessage({
+      callId: call2!.id,
+      content: [{ type: 'text', text: 'STAGE2-SECRET-GAMMA' }],
+      isError: false,
+    })
+    const r2done = await runStream(stack.adapter, {
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: effort,
+      sessionId: sid,
+      tools: [stepTool],
+      messages: [u1, a1, u2, a2s1, tr1Pruned, a2s2, tr2],
+    })
+    expect(r2done.finishKind).toBe('stop')
+    expect(r2done.text).toContain('STAGE1-SECRET-BETA')
+    expect(r2done.text).toContain('STAGE2-SECRET-GAMMA')
+    await stack.sessionStore.flush()
+    expect((await readSessionMap(stack.cacheDir))[`${sid}::chat`]?.sessionId).toBe(sourceSessionId)
+    expect(stack.logs.some((line) => line.includes('冷重放超出字节预算'))).toBe(false)
   }, 180_000)
 })
