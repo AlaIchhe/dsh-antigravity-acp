@@ -10,7 +10,9 @@
  *   或误触发长会话全量冷重放（进而撞上上游 429）。
  */
 import { createHash } from 'node:crypto'
-import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+
+type GenerateOptions = LlmGenerateOptions<string>
 import { isDirectUserRequest } from './message-source.js'
 
 export const ROUTE_FINGERPRINT_VERSION = 3

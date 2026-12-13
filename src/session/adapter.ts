@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock,
-  GenerateOptions,
+  GenerateOptions as LlmGenerateOptions,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
@@ -20,6 +20,8 @@ import type {
   RequestMessage,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+
+type GenerateOptions = LlmGenerateOptions<string>
 import type { AnyRequest, RequestPermissionRequest, SessionNotification } from '@agentclientprotocol/sdk'
 import { appDataDirOf, geminiDirOf } from '../accounts/isolation.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
@@ -218,7 +220,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   /** 显式拉取 ACP 模型目录（不发任何聊天 prompt）。 */
   async discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw LlmError.fromFailure({ message: 'Antigravity ACP adapter 已卸载', code: 'AGY_LINK_CLOSED' })
     throwIfAborted(signal)
     const account = this.#options.resolveAccount?.()
     const accountKey = `${account?.id ?? ''}:${account?.revision ?? 0}`
@@ -253,14 +255,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     accountKey: string,
     signal: AbortSignal,
   ): Promise<readonly LlmModelInfo[]> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw LlmError.fromFailure({ message: 'Antigravity ACP adapter 已卸载', code: 'AGY_LINK_CLOSED' })
     this.#clearIdleTimer()
     const link = await this.#options.getLink(this.#handlers, signal)
     this.#observeLink(link)
     this.#registry.retainLinkStream(link)
     try {
       throwIfAborted(signal)
-      if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+      if (this.#disposed) throw LlmError.fromFailure({ message: 'Antigravity ACP adapter 已卸载', code: 'AGY_LINK_CLOSED' })
       const session = await link.newSession({
         cwd: this.#cwd,
         mcpServers: [],
@@ -369,7 +371,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   /* ── 核心回合编排 ────────────────────────────────────────────────── */
 
   async *#streamSerialized(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw LlmError.fromFailure({ message: 'Antigravity ACP adapter 已卸载', code: 'AGY_LINK_CLOSED' })
 
     const existing = this.#registry.getByKey(lockKey)
     if (existing) {
@@ -451,10 +453,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         log: this.#options.log,
       })
       if (decision.kind === 'unrecoverable') {
-        throw new LlmError(
-          `无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`,
-          AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
-        )
+        throw LlmError.fromFailure({
+          message: `无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`,
+          code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
+        })
       }
       if (decision.kind === 'reuse') {
         live = decision.live
@@ -844,7 +846,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live), options.signal)
       if (this.#disposed) {
         turn.abort('adapter 已卸载')
-        throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+        throw LlmError.fromFailure({ message: 'Antigravity ACP adapter 已卸载', code: 'AGY_LINK_CLOSED' })
       }
 
       this.#options.log?.info(

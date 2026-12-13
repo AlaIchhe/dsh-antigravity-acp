@@ -26,6 +26,9 @@ dsh plugin --profile <profile> add dsh-bundle-antigravity-acp
 dsh plugin --profile <profile> add dsh-bundle-antigravity-acp@rc
 ```
 
+> **版本要求**：`2.x` 起要求 DSH `>=0.3.0-rc.1 <0.4.0-0`、Node `>=24.22.3`，并对齐 React 19 与 `dsh-provider-ui@0.3.0`。
+> 仍在使用 DSH `0.2.x` 的环境请继续安装 `1.3.23`（`dsh plugin add dsh-bundle-antigravity-acp@1.3.23`），`2.x` 不再内置对 `0.2.x` 的兼容分支。
+
 > 如需从源码本地安装，先克隆仓库并执行 `npm ci && npm run build`，再以 `dsh plugin --profile <profile> add file:/path/to/dsh-antigravity-acp` 安装（仓库不提交 `dist/`，不支持直接通过 `github:` 安装）。
 
 安装后重载 DSH 服务，在「设置 → Antigravity ACP」里完成账号登录或使用本机 CLI 登录态即可开始对话。

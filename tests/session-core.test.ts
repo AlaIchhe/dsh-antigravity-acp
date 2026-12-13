@@ -20,7 +20,9 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage, StreamChunk, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
+
+type GenerateOptions = LlmGenerateOptions<string>
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'

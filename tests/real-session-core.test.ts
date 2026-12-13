@@ -21,7 +21,9 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, RequestMessage, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
+
+type GenerateOptions = LlmGenerateOptions<string>
 import type { ResolvedAccount } from '../src/accounts/types.js'
 import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
 import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'

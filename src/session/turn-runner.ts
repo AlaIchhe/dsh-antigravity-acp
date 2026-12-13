@@ -33,7 +33,8 @@ import type { TurnUsageAccountingOptions } from './usage-accounting.js'
 
 export const AGY_TURN_ERROR = {
   NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
-  ABORTED: 'AGY_ABORTED',
+  /** 与 DSH `@deepseek-ai/dsh-llm` 内置 `ABORTED` 故障码对齐。 */
+  ABORTED: 'ABORTED',
   REFUSED: 'AGY_AGENT_REFUSED',
   NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
   EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
@@ -529,7 +530,7 @@ export class PromptTurn {
 
   #appendText(blockType: 'text' | 'reasoning', messageId: string | undefined, content: unknown): void {
     if (content && typeof content === 'object' && 'type' in content && content.type !== 'text') {
-      this.#fail({ code: 'AGY_UNSUPPORTED_CONTENT', message: 'ACP 返回了当前 DSH 输出通道尚不能保存的非文本内容' })
+      this.#fail({ code: 'UNSUPPORTED_CONTENT', message: 'ACP 返回了当前 DSH 输出通道尚不能保存的非文本内容' })
       return
     }
     const text = renderContentText(content)

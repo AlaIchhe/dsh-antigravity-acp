@@ -102,7 +102,7 @@ export class AcpRuntimeManager {
 
   /** 获取当前账号对应的可用 `AgentLink`（按需冷启动，同账号并发调用汇聚到同一次启动）。 */
   async getLink(handlers: AgentLinkHandlers, signal?: AbortSignal): Promise<AgentLink> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
+    if (this.#disposed) throw LlmError.fromFailure({ message: 'Antigravity ACP 插件已卸载', code: AGY_LINK_ERROR.LINK_CLOSED })
     signal?.throwIfAborted()
 
     const account = this.#options.resolveAccount()
@@ -150,7 +150,7 @@ export class AcpRuntimeManager {
         if (this.#disposed || abort.signal.aborted) {
           await this.#recycleManaged(managed).catch(() => undefined)
           if (this.#disposed) {
-            throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
+            throw LlmError.fromFailure({ message: 'Antigravity ACP 插件已卸载', code: AGY_LINK_ERROR.LINK_CLOSED })
           }
           throw new LlmError('启动共享 Antigravity ACP 进程时被取消', AGY_ABORTED_CODE)
         }
@@ -346,7 +346,7 @@ export class AcpRuntimeManager {
       await managed.link.close().catch(() => undefined)
       const exited = await managed.handle.waitForExit(AbortSignal.timeout(10_000)).catch(() => false)
       if (!exited) {
-        throw new LlmError('Antigravity ACP 受管进程未能在回收期限内退出', AGY_LINK_ERROR.LINK_CLOSED)
+        throw LlmError.fromFailure({ message: 'Antigravity ACP 受管进程未能在回收期限内退出', code: AGY_LINK_ERROR.LINK_CLOSED })
       }
       await releaseRuntimeDirectory(managed.directory).catch(() => undefined)
     })().finally(() => {
@@ -386,15 +386,15 @@ export class AcpRuntimeManager {
         ? await this.#options.checkLowIntegrity(binary.executablePath)
         : await isLowIntegrityTarget(binary.executablePath, (target) => this.#runIcacls(target))
       if (lowIntegrity) {
-        throw new LlmError(describeLowIntegrity(binary.executablePath), AGY_BINARY_ERROR.LOW_INTEGRITY)
+        throw LlmError.fromFailure({ message: describeLowIntegrity(binary.executablePath), code: AGY_BINARY_ERROR.LOW_INTEGRITY })
       }
       launchSignal.throwIfAborted()
 
       if (account.dir && !hasVerifiedIsolatedSignIn(account.dir)) {
-        throw new LlmError(
-          `隔离账号「${account.alias}」尚未完成有效登录或隔离校验未通过，请先在设置页重新登录`,
-          AGY_LINK_ERROR.LAUNCH_FAILED,
-        )
+        throw LlmError.fromFailure({
+          message: `隔离账号「${account.alias}」尚未完成有效登录或隔离校验未通过，请先在设置页重新登录`,
+          code: AGY_LINK_ERROR.LAUNCH_FAILED,
+        })
       }
 
       launchSignal.throwIfAborted()
@@ -406,10 +406,10 @@ export class AcpRuntimeManager {
           managedAgent = await ensureManagedCustomAgent(this.#options.cacheDir)
         } catch (error) {
           const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
-          throw new LlmError(
-            `托管 CustomAgent 初始化失败（缓存目录不可写或无权限，已阻断启动以避免回退默认 Agent 暴露原生工具）：${detail}`,
-            AGY_LINK_ERROR.LAUNCH_FAILED,
-          )
+          throw LlmError.fromFailure({
+            message: `托管 CustomAgent 初始化失败（缓存目录不可写或无权限，已阻断启动以避免回退默认 Agent 暴露原生工具）：${detail}`,
+            code: AGY_LINK_ERROR.LAUNCH_FAILED,
+          })
         }
       }
       launchSignal.throwIfAborted()
@@ -438,10 +438,10 @@ export class AcpRuntimeManager {
           }
         } catch (error) {
           const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
-          throw new LlmError(
-            `隔离 CLI 设置失败（无法写入插件托管设置目录，已阻断启动以避免用户 permissions 规则绕过桥工具权限闸门）：${detail}`,
-            AGY_LINK_ERROR.LAUNCH_FAILED,
-          )
+          throw LlmError.fromFailure({
+            message: `隔离 CLI 设置失败（无法写入插件托管设置目录，已阻断启动以避免用户 permissions 规则绕过桥工具权限闸门）：${detail}`,
+            code: AGY_LINK_ERROR.LAUNCH_FAILED,
+          })
         }
       }
       launchSignal.throwIfAborted()
@@ -485,7 +485,7 @@ export class AcpRuntimeManager {
       if (launchSignal.aborted) {
         throw new LlmError('等待共享 Antigravity ACP 进程启动时被取消', AGY_ABORTED_CODE)
       }
-      if (this.#disposed) throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
+      if (this.#disposed) throw LlmError.fromFailure({ message: 'Antigravity ACP 插件已卸载', code: AGY_LINK_ERROR.LINK_CLOSED })
 
       this.#options.log?.info(`antigravity-acp: 共享 ACP 进程就绪（账号=${account.id}，来源=${binary.source}）`)
       return {
@@ -515,7 +515,10 @@ export class AcpRuntimeManager {
       const stderr = handle?.collected.stderr?.readFrom(0).text ?? ''
       const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
       const tail = stderr.trim() ? `（stderr: ${redactSensitiveText(stderr.trim()).slice(-240)}）` : ''
-      throw new LlmError(`启动 Antigravity ACP 失败：${detail}${tail}`, AGY_LINK_ERROR.LAUNCH_FAILED)
+      throw LlmError.fromFailure({
+        message: `启动 Antigravity ACP 失败：${detail}${tail}`,
+        code: AGY_LINK_ERROR.LAUNCH_FAILED,
+      })
     }
   }
 
@@ -527,7 +530,7 @@ export class AcpRuntimeManager {
     try {
       return resolveProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined)
     } catch (error) {
-      if (error instanceof ProxyConfigError) throw new LlmError(error.message, 'AGY_PROXY_INVALID')
+      if (error instanceof ProxyConfigError) throw LlmError.fromFailure({ message: error.message, code: 'AGY_PROXY_INVALID' })
       throw error
     }
   }

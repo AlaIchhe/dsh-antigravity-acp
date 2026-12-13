@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
@@ -79,7 +80,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   })
 
   const notifyCatalogChanged = (): void => {
-    ;(ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit('llm/models-updated', AGY_PROVIDER_ID)
+    ctx.emit('llm/models-updated', AGY_PROVIDER_ID)
   }
 
   let runtimeRef: AcpRuntimeManager | undefined
@@ -160,6 +161,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
     },
     resolveParentSessionId: (dshSessionId) => {
+      // DSH 0.3.0 中普通 fork 省略 parentSession（仍保留 isSeeded: true 以走平滑 reset-fresh），
+      // subagent / 侧边会话保留 parentSession，可触发 ACP session/fork 免冷重放。
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean; parentSession?: string } } | undefined } | undefined
       const header = sessions?.get?.(dshSessionId)?.header
       if (header?.isSeeded !== true || !header.parentSession) return undefined
@@ -181,7 +184,9 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     }),
     canReadImages: () => attachmentStore !== undefined,
     readImage: (ref, signal) => {
-      if (!attachmentStore) throw new LlmError('宿主附件服务不可用，无法读取图片', 'AGY_IMAGE_UNAVAILABLE')
+      if (!attachmentStore) {
+        throw LlmError.fromFailure({ message: '宿主附件服务不可用，无法读取图片', code: 'AGY_IMAGE_UNAVAILABLE' })
+      }
       return attachmentStore.readImage(ref, signal)
     },
     log,
@@ -220,10 +225,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // 宿主卸载内存活会话（含进程关闭/重启与 live → cold 切换）时仅释放内存句柄、MCP 作用域与
   // ACP 进程侧活跃会话，保留 sessions.json 持久化映射以便重新打开或重启后 session/resume。
-  const sessionEvents = ctx as unknown as {
-    on(event: 'session/disposed', listener: (session: { id: string }) => void): void
-  }
-  sessionEvents.on('session/disposed', (session) => {
+  ctx.on('session/disposed', (session) => {
     try { adapter.releaseConversation(String(session.id)) }
     catch (error) { log.warn('antigravity-acp: 释放已卸载会话失败', error) }
   })

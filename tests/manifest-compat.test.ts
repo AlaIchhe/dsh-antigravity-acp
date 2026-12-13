@@ -108,12 +108,12 @@ describe('宿主兼容性声明', () => {
     expect(names).toContain('@deepseek-ai/dsh-typert-protocol')
   })
 
-  it('每个受校验 peer 都覆盖 0.2.x 的整个 alpha 段（不得逐 alpha 枚举）', () => {
+  it('每个受校验 peer 都覆盖 0.3.x 段（>=0.3.0-rc.1 <0.4.0-0，不做旧版兼容）', () => {
     for (const [name, range] of peers) {
-      for (const version of ['0.2.1-alpha.4', '0.2.1-alpha.9', '0.2.1-alpha.10', '0.2.1', '0.2.2']) {
+      for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.1', '0.3.9']) {
         expect(satisfies(version, range), `${name} 应满足 ${version}`).toBe(true)
       }
-      for (const version of ['0.3.0-0', '0.3.0', '1.0.0']) {
+      for (const version of ['0.2.3-alpha.4', '0.3.0-alpha.1', '0.4.0-0', '0.4.0', '1.0.0']) {
         expect(satisfies(version, range), `${name} 不应满足 ${version}`).toBe(false)
       }
     }
@@ -152,10 +152,12 @@ describe('宿主兼容性声明', () => {
 
   it('声明 engines.dsh、图标与多语言展示元数据', () => {
     expect(typeof manifest.engines?.dsh).toBe('string')
-    for (const version of ['0.2.1-alpha.4', '0.2.2', '0.2.3-alpha.2']) {
+    for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.2']) {
       expect(satisfies(version, manifest.engines!.dsh!)).toBe(true)
     }
-    expect(satisfies('0.3.0', manifest.engines!.dsh!)).toBe(false)
+    for (const version of ['0.2.3-alpha.4', '0.3.0-alpha.1', '0.4.0-0', '0.4.0']) {
+      expect(satisfies(version, manifest.engines!.dsh!)).toBe(false)
+    }
 
     expect(manifest.icon).toBe('./icon.svg')
     expect(manifest.exports?.['./icon']).toBe('./icon.svg')

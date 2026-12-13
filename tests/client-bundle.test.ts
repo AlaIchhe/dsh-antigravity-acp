@@ -10,9 +10,12 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runInNewContext } from 'node:vm'
-import React from 'react'
-import TestRenderer, { act } from 'react-test-renderer'
+import React, { act } from 'react'
+import * as jsxRuntime from 'react/jsx-runtime'
+import TestRenderer from 'react-test-renderer'
 import { afterEach, describe, expect, it } from 'vitest'
+
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 import { Context } from '@deepseek-ai/cordis'
 import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol'
 import { createAgyAuthDriver } from '../src/accounts/agy-auth-driver.js'
@@ -116,12 +119,14 @@ function loadClientBundleWithService(
 
   const plugin = loaded.factory((id) => {
     if (id === 'react') return React
+    if (id === 'react/jsx-runtime') return jsxRuntime
     throw new Error(`Unexpected require in client bundle: ${id}`)
   })
 
   const mountCalls: Array<{ package: string; descriptors: InvocationDescriptor[] }> = []
   const injectDecls: string[][] = [plugin.inject]
   const slots = new Map<string, RegisteredSlot>()
+  const iconSlots = new Map<string, RegisteredSlot>()
   const eventListeners = new Map<string, Set<(ns?: string) => void>>()
   let mountedFace: Record<string, (...args: unknown[]) => Promise<unknown>> | undefined = overrides?.face
 
@@ -162,7 +167,8 @@ function loadClientBundleWithService(
     slots: {
       inject: (_name: string, fn: () => () => void) => fn(),
       register: (row: RegisteredSlot['row'], component: RegisteredSlot['component']) => {
-        slots.set(row.id, { row, component })
+        if (row.name === 'settings.section.icon') iconSlots.set(row.id, { row, component })
+        else slots.set(row.id, { row, component })
         return () => {}
       },
     },
@@ -183,13 +189,13 @@ function loadClientBundleWithService(
   const emitRemoteEvent = (event: string, ns?: string) => {
     for (const listener of eventListeners.get(event) ?? []) listener(ns)
   }
-  return { plugin, mountCalls, injectDecls, slots, getMountedFace: () => mountedFace, emitRemoteEvent }
+  return { plugin, mountCalls, injectDecls, slots, iconSlots, getMountedFace: () => mountedFace, emitRemoteEvent }
 }
 
 describe('dist/client.js bundled TSX client', () => {
   it('contains zero Node builtins, mounts remote.antigravity once, and enforces inject rules', () => {
     expect(clientBundleSource).not.toMatch(/require\(["']node:/)
-    const { mountCalls, injectDecls, slots } = loadClientBundleWithService()
+    const { mountCalls, injectDecls, slots, iconSlots } = loadClientBundleWithService()
 
     expect(mountCalls).toHaveLength(1)
     expect(mountCalls[0]!.package).toBe(PACKAGE_NAME)
@@ -201,6 +207,7 @@ describe('dist/client.js bundled TSX client', () => {
     expect(injectDecls[0]).not.toContain('remote.llm')
     expect(injectDecls.some((deps) => deps.includes('remote.antigravity'))).toBe(false)
     expect(slots.has('antigravity-acp')).toBe(true)
+    expect(iconSlots.has('antigravity-acp')).toBe(true)
     expect(slots.has('antigravity-quota')).toBe(true)
   })
 
@@ -419,6 +426,8 @@ describe('dist/client.js bundled TSX client', () => {
     let pillTree!: TestRenderer.ReactTestRenderer
     await act(async () => {
       pillTree = TestRenderer.create(React.createElement(pillSlot.component, pillSlot.row.inject!('sess-swr')))
+    })
+    await act(async () => {
       await new Promise((r) => setTimeout(r, 60))
     })
     expect(JSON.stringify(pillTree.toJSON())).toContain('88%')
@@ -471,6 +480,7 @@ describe('dist/client.js bundled TSX client', () => {
     })
     const plugin = loaded!.factory((id) => {
       if (id === 'react') return React
+      if (id === 'react/jsx-runtime') return jsxRuntime
       throw new Error(`Unexpected require in client bundle: ${id}`)
     })
 
@@ -1444,6 +1454,64 @@ describe('dist/client.js bundled TSX client', () => {
     })
     expect(pillTree.toJSON()).toBeNull()
 
+    pillTree.unmount()
+  })
+
+  it('DSH 0.3.0: passes useDocumentPortal/useDocumentViewport to ComposerQuotaPill and renders settings.section.icon', async () => {
+    const face = {
+      readQuota: async () => ({
+        ok: true,
+        value: {
+          status: 'ok',
+          source: 'cli-usage',
+          plan: 'Google AI Pro',
+          updatedAt: '2026-12-13T12:00:00.000Z',
+          groups: [{ key: 'gemini', name: 'Gemini', buckets: [{ name: '5h', remainingPct: 77 }] }],
+        },
+      }),
+    }
+    const { slots, iconSlots } = loadClientBundleWithService(undefined, { face })
+
+    // 1. settings.section.icon 渲染有效 SVG，尺寸响应 size 属性
+    const iconSlot = iconSlots.get('antigravity-acp')!
+    let iconTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      iconTree = TestRenderer.create(React.createElement(iconSlot.component, { size: 16, active: true }))
+    })
+    const svgJson = iconTree.toJSON() as { type?: string; props?: Record<string, unknown> }
+    expect(svgJson.type).toBe('svg')
+    expect(svgJson.props?.width).toBe(16)
+    expect(svgJson.props?.height).toBe(16)
+    iconTree.unmount()
+
+    // 2. AgYQuotaPill 将 DSH 0.3.0 标准槽位钩子透传给 ComposerQuotaPill
+    let portalUsed = false
+    const FakeDocumentPortal = ({ children }: { children?: React.ReactNode }) => {
+      portalUsed = true
+      return React.createElement('div', { 'data-testid': 'dsh-doc-portal' }, children)
+    }
+    let viewportRead = false
+    const pillSlot = slots.get('antigravity-quota')!
+    const pillProps = {
+      ...pillSlot.row.inject!('sess-portal'),
+      useDocumentPortal: () => FakeDocumentPortal,
+      useDocumentViewport: () => {
+        viewportRead = true
+        return { width: 1280, height: 800 }
+      },
+    }
+    let pillTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      pillTree = TestRenderer.create(React.createElement(pillSlot.component, pillProps))
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    expect(viewportRead).toBe(true)
+    const btn = pillTree.root.findByType('button')
+    await act(async () => {
+      btn.props.onClick()
+    })
+    expect(portalUsed).toBe(true)
+    expect(JSON.stringify(pillTree.toJSON())).toContain('dsh-doc-portal')
     pillTree.unmount()
   })
 })

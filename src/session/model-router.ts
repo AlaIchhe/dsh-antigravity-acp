@@ -116,7 +116,10 @@ export async function applySessionSelection(input: {
   let latestOptions = input.configOptions ?? undefined
   const modelSelector = findModelSelector(latestOptions)
   if (!modelSelector) {
-    throw new LlmError('ACP 会话未声明 model 配置选择器，无法设置模型', AGY_ROUTING_ERROR.NO_MODEL_SELECTOR)
+    throw LlmError.fromFailure({
+      message: 'ACP 会话未声明 model 配置选择器，无法设置模型',
+      code: AGY_ROUTING_ERROR.NO_MODEL_SELECTOR,
+    })
   }
 
   // 1. 选模型（若当前会话值已一致且未要求强制同步则跳过无谓往返）。
@@ -131,10 +134,10 @@ export async function applySessionSelection(input: {
     }
     const confirmed = findModelSelector(latestOptions)?.currentValue
     if (confirmed !== undefined && confirmed !== input.model) {
-      throw new LlmError(
-        `ACP agent 未确认所选模型（请求=${input.model}，实际=${confirmed}）`,
-        AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
-      )
+      throw LlmError.fromFailure({
+        message: `ACP agent 未确认所选模型（请求=${input.model}，实际=${confirmed}）`,
+        code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
+      })
     }
   }
 
@@ -143,17 +146,17 @@ export async function applySessionSelection(input: {
   if (requestedEffort !== undefined) {
     const thoughtSelector = findThoughtLevelSelector(latestOptions)
     if (!thoughtSelector || thoughtSelector.options.length === 0) {
-      throw new LlmError(
-        `当前模型或 ACP agent 未声明 thought_level 档位通道，无法应用思考档位 ${requestedEffort}`,
-        AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
-      )
+      throw LlmError.fromFailure({
+        message: `当前模型或 ACP agent 未声明 thought_level 档位通道，无法应用思考档位 ${requestedEffort}`,
+        code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+      })
     }
     const allowed = thoughtSelector.options.map((opt) => opt.value)
     if (!allowed.includes(requestedEffort)) {
-      throw new LlmError(
-        `agent 未声明思考档位 ${requestedEffort}（可选：${allowed.join(' / ')}）。请改选已声明的档位。`,
-        AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
-      )
+      throw LlmError.fromFailure({
+        message: `agent 未声明思考档位 ${requestedEffort}（可选：${allowed.join(' / ')}）。请改选已声明的档位。`,
+        code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+      })
     }
     if (input.force === true || thoughtSelector.currentValue !== requestedEffort) {
       const resp = await input.link.setConfigOption(

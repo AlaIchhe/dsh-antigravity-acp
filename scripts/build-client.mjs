@@ -1,6 +1,7 @@
 /**
  * 使用 rolldown 将 `src/client/index.tsx` 打包成 DSH `window.__ModuleLoader__.load` 单文件 `dist/client.js`。
- * 外部化 `react`（由宿主 shell 提供），并静态断言产物中不包含任何 Node 原生模块导入。
+ * 外部化 React 19 共享模块表基线（`react` / `react/jsx-runtime` / `react-dom` / `react-dom/client`），
+ * 并静态断言产物中不包含任何 Node 原生模块导入。
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -13,10 +14,10 @@ const outFile = join(root, 'dist', 'client.js')
 
 const bundle = await rolldown({
   input: entry,
-  external: ['react'],
+  external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client'],
   platform: 'browser',
   transform: {
-    jsx: { runtime: 'classic' },
+    jsx: { runtime: 'automatic' },
   },
 })
 
@@ -40,11 +41,8 @@ const wrapped = [
   '  factory: (require) => {',
   '    const exports = {};',
   '    const module = { exports };',
-  '    const __optionalRequire = (id) => { try { return require(id); } catch { return undefined; } };',
   chunk.code,
-  '    const plugin = module.exports && module.exports.__esModule ? module.exports.default : module.exports;',
-  '    if (plugin && typeof plugin.__setOptionalRequire === "function") plugin.__setOptionalRequire(__optionalRequire);',
-  '    return plugin;',
+  '    return module.exports && module.exports.__esModule ? module.exports.default : module.exports;',
   '  },',
   '});',
   '',

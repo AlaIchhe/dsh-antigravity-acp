@@ -5,7 +5,9 @@
  * MCP 桥接注册、模型目录残缺前置拦截、优雅退位冷启重试、配置校准与错误分级逻辑。
  */
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions as LlmGenerateOptions } from '@deepseek-ai/dsh-llm'
+
+type GenerateOptions = LlmGenerateOptions<string>
 import type { McpServer as AcpMcpServer, SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AGY_LINK_ERROR, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
@@ -313,10 +315,10 @@ export class SessionLifecycleService {
       const detail = notFound
         ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
         : `session/resume 失败：${error instanceof Error ? error.message : String(error)}`
-      throw new LlmError(
-        `无法接上原 ACP 会话（${detail}）。请新开会话后再试。`,
-        AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
-      )
+      throw LlmError.fromFailure({
+        message: `无法接上原 ACP 会话（${detail}）。请新开会话后再试。`,
+        code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
+      })
     }
   }
 
@@ -409,7 +411,7 @@ export class SessionLifecycleService {
         return undefined
       }
       if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY) {
-        throw new LlmError(error.message, AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY)
+        throw LlmError.fromFailure({ message: error.message, code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
       }
       throw error
     }

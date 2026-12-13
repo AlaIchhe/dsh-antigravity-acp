@@ -1,11 +1,13 @@
 /**
- * 额度展示与输入框旁额度药丸（基于 dsh-provider-ui 统一组件）。
+ * 额度展示与输入框旁额度药丸（基于 dsh-provider-ui 0.3.0 统一组件）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
- * - 额度药丸支持点击弹出 fixed popover（经 portal 挂载到 `document.body`）查看全部额度组与手动刷新。
+ * - 额度药丸通过 DSH 0.3.0 标准槽位钩子 `useDocumentPortal` / `useDocumentViewport` 弹出 popover，
+ *   查看全部额度组与手动刷新。
  */
 import React from 'react'
 import { ComposerQuotaPill, KeyValueRow, Notice, QuotaProgressBar, resolveQuotaTone } from 'dsh-provider-ui'
+import type { DocumentPortalComponent, DocumentViewport } from 'dsh-provider-ui'
 import {
   groupedQuotas as groupQuotaEntries,
   matchQuotaGroupForModel,
@@ -186,12 +188,18 @@ export function AgYQuotaPill({
   api,
   remote,
   locale,
+  useDocumentPortal,
+  useDocumentViewport,
 }: {
   store: ModelDirectoryStoreLike
   api: AntigravityClientApi
   remote?: ClientContextLike['remote']
   locale?: ClientLocaleServiceLike
+  useDocumentPortal?: () => DocumentPortalComponent
+  useDocumentViewport?: () => DocumentViewport
 }) {
+  const DocumentPortal = useDocumentPortal?.()
+  const viewport = useDocumentViewport?.()
   const t = useClientTranslator(locale)
   const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const isAcp = snapshot?.current?.provider === PROVIDER_ID
@@ -352,6 +360,8 @@ export function AgYQuotaPill({
   return (
     <ComposerQuotaPill
       className="antigravity-usage-pill"
+      portal={DocumentPortal}
+      viewport={viewport}
       label={familyName}
       value={value}
       ariaLabel={label}

@@ -4,7 +4,8 @@
  */
 import { LlmError } from '@deepseek-ai/dsh-llm'
 
-export const AGY_ABORTED_CODE = 'AGY_ABORTED'
+/** 对齐 DSH 0.3.0 内置 `ABORTED` 故障码，使 `dsh-llm` 统一按取消态收尾。 */
+export const AGY_ABORTED_CODE = 'ABORTED' as const
 
 export function throwIfAborted(signal?: AbortSignal, message = 'Antigravity ACP 请求已取消'): void {
   if (signal?.aborted) throw new LlmError(message, AGY_ABORTED_CODE)

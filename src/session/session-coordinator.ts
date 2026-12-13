@@ -10,7 +10,9 @@
  * - `unrecoverable`：系统提示变化、历史不合法或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
  */
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
-import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+
+type GenerateOptions = LlmGenerateOptions<string>
 import type { AgentLink } from '../protocol/agent-link.js'
 import { findModelSelector } from './model-router.js'
 import {

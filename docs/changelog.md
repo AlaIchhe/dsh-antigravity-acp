@@ -4,6 +4,31 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.0.0 · 2026-12-13（**破坏性**：升级至 DSH `>=0.3.0-rc.1`、React 19 与 `dsh-provider-ui@0.3.0`，不再兼容 DSH `0.2.x`）
+
+> **升级提示**：本版删除了全部 DSH `0.2.x` 兼容分支。仍在 DSH `0.2.x` 上的环境请保持 `1.3.23`（`dsh plugin add dsh-bundle-antigravity-acp@1.3.23`），升级到 DSH `>=0.3.0-rc.1` 后再安装 `2.x`。
+
+- **清单与依赖**（[package.json](../package.json)、[package-lock.json](../package-lock.json)）：
+  - `engines.node` 升至 `>=24.22.3`，`engines.dsh` 由 `0.2.x` 段改为 `>=0.3.0-rc.1 <0.4.0-0`；
+  - `peerDependencies` 同步收口为 `@deepseek-ai/cordis >=4.2.0 <5` 与 `@deepseek-ai/dsh-{llm,subprocess,typert-protocol} >=0.3.0-rc.1 <0.4.0-0`；`@deepseek-ai/schemastery` 升至 `^3.20.0`；
+  - 开发依赖升到 `@deepseek-ai/dsh-{llm,attachment,subprocess,typert-protocol,session}@0.3.0-rc.1`、`@deepseek-ai/cordis@4.2.0`、`react@19.3.1`、`@types/react@~19.3.3`、`react-test-renderer@19.3.1`、`@types/react-test-renderer@19.3.1` 与 `dsh-provider-ui@^0.3.0`。
+- **Host：对齐 DSH 0.3.0 的 `BuiltinLlmFailureCode` 错误模型**（[src/runtime/abort.ts](../src/runtime/abort.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/model-router.ts](../src/session/model-router.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/index.ts](../src/index.ts)）：
+  - 取消与非支持内容改用 DSH 内置故障码 `ABORTED` / `UNSUPPORTED_CONTENT`（原 `AGY_ABORTED` / `AGY_UNSUPPORTED_CONTENT` 会绕过 `dsh-llm` 的取消态收尾与非文本内容拦截）；
+  - 全部插件专有诊断码（`AGY_LINK_CLOSED`、`AGY_LAUNCH_FAILED`、`AGY_SESSION_UNRECOVERABLE`、`AGY_EFFORT_UNSUPPORTED`、`AGY_IMAGE_UNAVAILABLE`、`AGY_INVALID_IMAGE`、`AGY_NO_MODEL_SELECTOR`、`AGY_MODEL_SELECTION_MISMATCH`、`AGY_UNSUPPORTED_CAPABILITY` 等）统一改由 `LlmError.fromFailure({ message, code })` 构造，匹配 DSH 0.3.0 的失败码声明方式。
+- **Host：移除事件强转并适配 0.3.0 Fork 语义**（[src/index.ts](../src/index.ts)）：
+  - 引入 `@deepseek-ai/dsh-session` 类型声明后，`llm/models-updated` 与 `session/disposed` 均由 `as unknown` 强转改为原生类型安全调用；
+  - 补充 DSH 0.3.0 Fork 行为说明：普通 fork 省略 `header.parentSession` 但保留 `isSeeded: true`（走平滑 `reset-fresh`），subagent / 侧边会话仍保留 `parentSession` 以触发 ACP `session/fork` 免冷重放。
+- **Host：转发适配器对齐 `GenerateOptions<string>`**（[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：按 DSH 0.3.0 `LlmRequestPurpose` 约束把 `GenerateOptions` 收窄为 `GenerateOptions<string>`。
+- **Client：升级至 `dsh-provider-ui@0.3.0` + React 19 自动 JSX 运行时**（[tsconfig.client.json](../tsconfig.client.json)、[scripts/build-client.mjs](../scripts/build-client.mjs)、[src/client/index.tsx](../src/client/index.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：
+  - `tsconfig.client.json` 切换 `"jsx": "react-jsx"`；打包脚本改用 `runtime: 'automatic'`，把 React 19 共享模块表基线 `react` / `react/jsx-runtime` / `react-dom` / `react-dom/client` 全部声明为 `external`；
+  - 删除 `dsh-provider-ui` 0.2.x 的可选 React 桥接（`setPortalRequire` / 打包包装中的 `__optionalRequire`、`__setOptionalRequire` 注入），`dist/client.js` 现仅外部依赖 `react` 与 `react/jsx-runtime`；
+  - 额度药丸改用 DSH 0.3.0 全局标准槽位钩子 `useDocumentPortal` / `useDocumentViewport` 取 portal 与视口，不再自行按需 require React DOM；
+  - 新增 `AntigravityNavIcon` 并经 `registerProviderSettings` 注册到 `settings.section.icon`，设置页侧栏显示 Provider 图标。
+- **测试**（[tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts)、[tests/client-bundle.test.ts](../tests/client-bundle.test.ts)、[tests/session-core.test.ts](../tests/session-core.test.ts)、[tests/real-session-core.test.ts](../tests/real-session-core.test.ts)）：
+  - 兼容性断言改为覆盖 `0.3.x` 段并显式拒绝 `0.2.3-alpha.4`、`0.3.0-alpha.1`、`0.4.0-0`、`0.4.0`；
+  - 客户端用例迁移到 React 19 的 `act`（自 `react` 导入并开启 `IS_REACT_ACT_ENVIRONMENT`），VM loader 提供 `react/jsx-runtime`，`settings.section.icon` 单独断言，并新增 `useDocumentPortal` / `useDocumentViewport` 与导航图标回归。
+- **验证**：`npm run typecheck`（Host + Client 双 tsconfig，0 错误）、`npm run build`（`dist/client.js` 干净构建）与 `npm run test:fast`（14 套件 227/227）全绿通过；`tests/real-session-core.test.ts` 在本机真机凭据下 7/8 通过，唯一失败的跨账号排空用例经实测确认为本机第二个隔离账号被 Google 上游返回 403 停用申诉通告（插件已正确归类 `AGY_UPSTREAM_ERROR_NOTICE`），与本次适配无关。
+
 ## 1.3.23 · 2026-12-13（适配 `agy 1.5.30` 权限设置隔离、修复 #23 跨重启 `AGY_SESSION_UNRECOVERABLE` 锁死并合入 PR #24）
 
 - **安全与兼容（`agy 1.5.30`）：通过 `--cli_dir_name dsh-bridge` 隔离 CLI 设置，阻断 `permissions` / `toolPermission` 绕过桥工具权限闸门**（[src/runtime/isolated-cli-settings.ts](../src/runtime/isolated-cli-settings.ts)、[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)）：

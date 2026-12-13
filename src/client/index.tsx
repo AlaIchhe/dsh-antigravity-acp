@@ -9,9 +9,8 @@
 import {
   registerComposerQuotaSlot,
   registerProviderSettings,
-  setPortalRequire,
 } from 'dsh-provider-ui'
-import type { SlotsServiceLike } from 'dsh-provider-ui'
+import type { SettingsSectionIconProps, SlotsServiceLike } from 'dsh-provider-ui'
 import { PACKAGE_NAME } from '../shared/rpc-contract.js'
 import { registerClientLocales } from './i18n.js'
 import type { ClientLocaleServiceLike } from './i18n.js'
@@ -36,10 +35,20 @@ function isAlreadyRegisteredError(error: unknown): boolean {
   return /already registered/i.test(message)
 }
 
+function AntigravityNavIcon({ size }: SettingsSectionIconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 36 36" fill="none" aria-hidden="true">
+      <circle cx="18" cy="18" r="10.5" stroke="currentColor" strokeWidth="2.4" />
+      <path d="M18 11.4 L22.8 18 L18 24.6 L13.2 18 Z" fill="currentColor" />
+      <circle cx="18" cy="7.5" r="2.2" fill="currentColor" />
+      <circle cx="27.1" cy="23.2" r="1.8" fill="currentColor" />
+    </svg>
+  )
+}
+
 const clientPlugin = {
   name: PACKAGE_NAME,
   inject: ['slots', 'remote', 'remote.settings'],
-  __setOptionalRequire: setPortalRequire,
   apply(ctx: ClientCordisContext): void {
     const getLocale = (): ClientLocaleServiceLike | undefined =>
       ctx.get?.('locale') as ClientLocaleServiceLike | undefined
@@ -91,6 +100,7 @@ const clientPlugin = {
         id: 'antigravity-acp',
         order: 42,
         label: () => 'Antigravity ACP',
+        icon: AntigravityNavIcon,
         inject: () => ({ remote: ctx.remote, api, locale: getLocale() }),
       },
       AntigravitySettingsCard,

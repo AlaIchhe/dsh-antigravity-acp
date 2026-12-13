@@ -169,10 +169,13 @@ function buildHeaderBlocks(system: string | undefined, tools: readonly ToolSchem
 }
 
 async function imageContent(block: ImageBlock, options: ImageContentOptions): Promise<ContentBlock> {
-  if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
+  if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'ABORTED')
   if (block.offloaded) return textBlock('[此图像已由 DSH 卸载，本次没有发送图像像素。]')
   if (!options.supported || !options.readImage) {
-    throw new LlmError('当前 ACP 连接或 DSH 附件服务不支持图像读取，无法发送这张图片；请连接支持图像的 ACP 服务后重试', 'AGY_IMAGE_UNAVAILABLE')
+    throw LlmError.fromFailure({
+      message: '当前 ACP 连接或 DSH 附件服务不支持图像读取，无法发送这张图片；请连接支持图像的 ACP 服务后重试',
+      code: 'AGY_IMAGE_UNAVAILABLE',
+    })
   }
   const stored = await withAbort(options.readImage(block.attachment, options.signal), options.signal, '图像读取已取消')
   if (
@@ -183,7 +186,10 @@ async function imageContent(block: ImageBlock, options: ImageContentOptions): Pr
     || stored.data.byteLength === 0
     || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(stored.ref.mediaType)
   ) {
-    throw new LlmError('DSH 附件读取结果与图像引用不一致，已停止发送', 'AGY_INVALID_IMAGE')
+    throw LlmError.fromFailure({
+      message: 'DSH 附件读取结果与图像引用不一致，已停止发送',
+      code: 'AGY_INVALID_IMAGE',
+    })
   }
   return { type: 'image', mimeType: stored.ref.mediaType, data: Buffer.from(stored.data).toString('base64') }
 }
@@ -194,11 +200,11 @@ async function appendMessageContent(
   options: ImageContentOptions,
 ): Promise<void> {
   for (const message of messages) {
-    if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
+    if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'ABORTED')
     content.push(textBlock(encodeMessage(message)))
     for (const block of message.content) {
       if (block.type === 'image') content.push(await imageContent(block, options))
-      else if (block.type === 'file') throw new LlmError('文件引用必须先由 DSH 投影为可读文本', 'AGY_UNSUPPORTED_CONTENT')
+      else if (block.type === 'file') throw new LlmError('文件引用必须先由 DSH 投影为可读文本', 'UNSUPPORTED_CONTENT')
     }
   }
 }
@@ -425,7 +431,7 @@ export async function buildToolResultContent(
   const content: CallToolResult['content'] = []
   let hasImage = false
   for (const block of blocks) {
-    if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
+    if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'ABORTED')
     if (block.type === 'image') {
       const image = await imageContent(block, options)
       if (image.type === 'image') {
@@ -437,7 +443,7 @@ export async function buildToolResultContent(
     } else if (block.type === 'text') {
       content.push({ type: 'text', text: block.text })
     } else {
-      throw new LlmError(`工具结果包含尚不支持的内容类型：${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
+      throw new LlmError(`工具结果包含尚不支持的内容类型：${block.type}`, 'UNSUPPORTED_CONTENT')
     }
   }
   if (hasImage) content.push({ type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT })
@@ -463,7 +469,7 @@ export async function buildMidTurnHostContent(
   let hasImage = false
   for (const message of messages) {
     for (const block of message.content) {
-      if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
+      if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'ABORTED')
       if (block.type === 'image') {
         const image = await imageContent(block, options)
         if (image.type === 'image') {
@@ -473,7 +479,7 @@ export async function buildMidTurnHostContent(
           content.push({ type: 'text', text: image.text })
         }
       } else if (block.type === 'file') {
-        throw new LlmError('文件引用必须先由 DSH 投影为可读文本', 'AGY_UNSUPPORTED_CONTENT')
+        throw new LlmError('文件引用必须先由 DSH 投影为可读文本', 'UNSUPPORTED_CONTENT')
       }
     }
   }
