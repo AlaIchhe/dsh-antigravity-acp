@@ -42,6 +42,14 @@ export interface ResolveAgentArgsOptions {
     readonly rootDir: string
     readonly agentName: string
   }
+  /**
+   * 可选：把 `agy acp` 的 CLI 设置目录重定向到插件托管的隔离子目录
+   * （屏蔽用户 `settings.json` 的 `permissions` / `toolPermission` 权限旁路，见 docs/claims.md #64）。
+   * 需配合 `ensureIsolatedCliSettings` 先落盘隔离副本；未提供时不下发该 flag。
+   */
+  isolatedCliDir?: {
+    readonly dirName: string
+  }
 }
 
 /**
@@ -51,6 +59,8 @@ export interface ResolveAgentArgsOptions {
  *   （关闭后台遥测与 Antigravity 内置 skill/定制注入，释放 customization 预算并避免提示词冲突）；
  * - 当提供 `options.managedAgent` 且用户未显式传入 `--agent` 时，自动附加
  *   `--add-dir <rootDir> --agent <agentName>` 以启用 `excludeDefaultComponents: true` 裁剪；
+ * - 当提供 `options.isolatedCliDir` 且用户未显式传入 `--cli_dir_name` 时，附加
+ *   `--cli_dir_name <dirName>` 以隔离 CLI 设置（`agy 1.5.30+`）；
  * - 若用户在 `extraArgs` 中已显式指定同名 flag，则尊重用户配置不覆盖。
  */
 export function resolveAgentArgs(
@@ -68,6 +78,9 @@ export function resolveAgentArgs(
   }
   if (options?.managedAgent && !hasFlag(base, ['--agent'])) {
     out.push('--add-dir', options.managedAgent.rootDir, '--agent', options.managedAgent.agentName)
+  }
+  if (options?.isolatedCliDir && !hasFlag(base, ['--cli_dir_name'])) {
+    out.push('--cli_dir_name', options.isolatedCliDir.dirName)
   }
   return out
 }

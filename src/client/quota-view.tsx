@@ -208,26 +208,30 @@ export function AgYQuotaPill({
   // 同步「显示输入框额度药丸」热更新开关；未读取到前不触发药丸渲染与轮询，关闭后立即停止后台定时器。
   React.useEffect(() => {
     let alive = true
+    let syncSeq = 0
     const offLocal = api.subscribeComposerQuotaVisible((visible) => {
+      // 本地保存已确认最新状态：递增 syncSeq 使早先在途的 settings.describe() 失效，防止乱序回写旧值。
+      syncSeq += 1
       if (alive) setPillEnabled(visible)
     })
     const syncFromSettings = async () => {
+      const seq = ++syncSeq
       if (typeof remote?.settings?.describe !== 'function') {
-        if (alive) setPillEnabled(true)
+        if (alive && seq === syncSeq) setPillEnabled(true)
         return
       }
       try {
         const doc = unwrapEnvelope(await remote.settings.describe()) as {
           namespaces?: SettingsNamespaceLike[]
         } | undefined
-        if (!alive) return
+        if (!alive || seq !== syncSeq) return
         const ns = matchSettingsNamespace(doc?.namespaces)
         const visible = ns?.value?.showComposerQuota !== false
         api.setComposerQuotaVisible(visible)
         setPillEnabled(visible)
       } catch {
         // 设置接口瞬时异常时回退默认显示，避免误隐藏。
-        if (alive) setPillEnabled((prev) => (prev === null ? true : prev))
+        if (alive && seq === syncSeq) setPillEnabled((prev) => (prev === null ? true : prev))
       }
     }
     void syncFromSettings()

@@ -33,6 +33,7 @@ import {
 import type { RuntimeDirectory } from './binary.js'
 import { ensureManagedCustomAgent } from './custom-agent.js'
 import { describeLowIntegrity, isLowIntegrityTarget } from './integrity.js'
+import { ensureIsolatedCliSettings, readCliDirOverrides } from './isolated-cli-settings.js'
 import { ProxyConfigError, resolveProxy } from './proxy.js'
 import { redactSensitiveText } from './redact.js'
 import type { AntigravityHostConfig } from '../settings.js'
@@ -53,6 +54,8 @@ export interface AcpRuntimeManagerOptions {
   cacheDir?: string
   /** 仅测试或显式关闭托管 CustomAgent 时设为 true。 */
   disableManagedAgent?: boolean
+  /** 仅测试或显式关闭 CLI 设置隔离（`--cli_dir_name`）时设为 true。 */
+  disableIsolatedCliSettings?: boolean
   /** 判断指定链路是否仍有在途对话；切换账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
   /** 启动受管 ACP 进程前准备本地 loopback OTel `/v1/traces` 接收端点（失败时降级省略，不阻塞启动）。 */
@@ -412,9 +415,43 @@ export class AcpRuntimeManager {
       launchSignal.throwIfAborted()
       directory = await createRuntimeDirectory()
       launchSignal.throwIfAborted()
+
+      // 屏蔽用户 settings.json 的 permissions / toolPermission 权限旁路（docs/claims.md #64）。
+      // 写失败即阻断启动：否则 agy 可能读到缺失的隔离设置并静默回落到用户原设置。
+      const isolationArgs = isolationArgsForAccount(account.dir)
+      let isolatedCliDir: { readonly dirName: string } | undefined
+      if (!this.#options.disableIsolatedCliSettings) {
+        try {
+          // 隔离账号的 `--gemini-dir` / `--app-data-dir` 追加在用户 extraArgs 之后，
+          // Go flag 包后者胜出，故优先采用它来定位隔离副本的落盘目录。
+          const overrides = readCliDirOverrides([...(config.extraArgs ?? []), ...isolationArgs])
+          const isolated = await ensureIsolatedCliSettings({
+            accountHome: account.home,
+            ...(overrides.geminiDir ? { geminiDir: overrides.geminiDir } : {}),
+            ...(overrides.appDataDir ? { appDataDir: overrides.appDataDir } : {}),
+          })
+          isolatedCliDir = { dirName: isolated.cliDirName }
+          if (isolated.strippedKeys.length > 0) {
+            this.#options.log?.info(
+              `antigravity-acp: 已隔离 CLI 设置并剔除权限字段 ${isolated.strippedKeys.join('/')}（账号=${account.id}）`,
+            )
+          }
+        } catch (error) {
+          const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
+          throw new LlmError(
+            `隔离 CLI 设置失败（无法写入插件托管设置目录，已阻断启动以避免用户 permissions 规则绕过桥工具权限闸门）：${detail}`,
+            AGY_LINK_ERROR.LAUNCH_FAILED,
+          )
+        }
+      }
+      launchSignal.throwIfAborted()
+
       const extraArgs = [
-        ...resolveAgentArgs(config.extraArgs, managedAgent ? { managedAgent } : undefined),
-        ...isolationArgsForAccount(account.dir),
+        ...resolveAgentArgs(config.extraArgs, {
+          ...(managedAgent ? { managedAgent } : {}),
+          ...(isolatedCliDir ? { isolatedCliDir } : {}),
+        }),
+        ...isolationArgs,
       ]
       // 不将一次性启动 launchSignal 直接传给常驻 launchAcpAgent，避免启动结算后的晚到 abort 反向击杀共享进程。
       handle = launchAcpAgent(this.#options.subprocess, {

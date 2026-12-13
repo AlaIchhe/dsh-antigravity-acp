@@ -300,10 +300,16 @@ export class SessionLifecycleService {
         this.#options.coordinator.drop(chatKey, false)
         throw error
       }
-      // 仅当远端明确返回 `-32002`（会话不存在）时才删除磁盘 `sessions.json` 映射；
-      // 其余失败（Unknown model ID、超时、断链等）只丢弃内存句柄并保留磁盘映射，避免瞬时故障永久掐断历史会话（Issue #15）。
+      // 远端明确返回 `-32002`（会话不存在）时将磁盘映射标记为 `resetPending: true`（不删除条目），
+      // 确保同进程重试及进程重启后均可安全走 `reset-fresh` 自愈而非永久锁死（Issue #23）；
+      // 其余失败（Unknown model ID、超时、断链等）保留原有效磁盘映射以便后续 resume（Issue #15）。
       const notFound = isResourceNotFoundError(error)
-      this.#options.coordinator.drop(chatKey, notFound, notFound ? { allowFreshRetry: true } : undefined)
+      if (notFound) {
+        this.#options.coordinator.markResetPending(chatKey, { entry, allowFreshRetry: true })
+        await this.#options.coordinator.flushStore()
+      } else {
+        this.#options.coordinator.drop(chatKey, false)
+      }
       const detail = notFound
         ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
         : `session/resume 失败：${error instanceof Error ? error.message : String(error)}`

@@ -4,6 +4,19 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 1.3.23 · 2026-12-13（适配 `agy 1.5.30` 权限设置隔离、修复 #23 跨重启 `AGY_SESSION_UNRECOVERABLE` 锁死并合入 PR #24）
+
+- **安全与兼容（`agy 1.5.30`）：通过 `--cli_dir_name dsh-bridge` 隔离 CLI 设置，阻断 `permissions` / `toolPermission` 绕过桥工具权限闸门**（[src/runtime/isolated-cli-settings.ts](../src/runtime/isolated-cli-settings.ts)、[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)）：
+  - 真机实测确认 `agy 1.5.30` 修复 `agy acp` 忽略 `settings.json` 的 `permissions` 规则后，用户 `permissions.allow`（如 `mcp(...)`）与 `toolPermission: "always-proceed"` 均可跳过 `session/request_permission` 绕过插件桥工具闸门，`permissions.deny` 则静默拦截桥工具；
+  - 新增 `ensureIsolatedCliSettings()`：以只读方式读取用户 `settings.json`，剔除 `permissions` 与 `toolPermission` 并保留其余字段（`trustedWorkspaces`、`customModels`、`auth` 等），原子写入 `<appDataDir>/dsh-bridge/settings.json`（不修改用户原文件）；启动时下发 `--cli_dir_name dsh-bridge`（遵循隔离账号 `--gemini-dir`/`--app-data-dir` 后者胜出语义），写入失败即 fail-closed 阻断启动；登记 [docs/claims.md](../docs/claims.md) #64。
+- **修复：为全部 `reset-fresh` 与 `-32002` 路径落盘 `resetPending: true` 占位，消除瞬态失败叠加重启后的永久 `AGY_SESSION_UNRECOVERABLE` 死锁（#23）**（[src/session/session-store.ts](../src/session/session-store.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)）：
+  - `SessionMapEntry` 新增向后兼容可选字段 `resetPending?: boolean`（维持 `format: 3`），`SessionCoordinator` 新增 `markResetPending()` 与 `flushStore()`，替换 `decide()`、`set_config_option(-32002)`、`onTerminate(-32002)`、`buildFullPrompt()` 失败及 `session/resume(-32002)` 等全部 8 处提前删盘路径；
+  - `evaluateRecordContinuity()` 命中 `resetPending: true` 直接走 `reset-fresh` 自愈，`evaluateCompactionForkSource()` 与分叉父会话检查自动跳过该标记，直至后续 `openNew()` 成功并推进回合后覆写清除。
+- **新增（PR #24，感谢 `@Rutarosha`）：`showComposerQuota` 热更新开关与防竞态加固**（[src/settings.ts](../src/settings.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/remote.ts](../src/client/remote.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[src/client/settings/SettingsCard.tsx](../src/client/settings/SettingsCard.tsx)、[docs/configuration.md](../docs/configuration.md)）：
+  - 新增 `showComposerQuota`（默认 `true`，加入 `LIVE_SETTING_KEYS`），关闭后隐藏对话输入框右侧额度药丸并停止其 5 分钟后台轮询，不影响设置页账号卡片与外部插件读取额度；
+  - 为 `AgYQuotaPill` 的 `syncFromSettings()` 补齐递增 `syncSeq` 保护，防止乱序返回的老 `settings.describe()` 响应回写覆盖更新的开关状态。
+- **验证**：[tests/runtime-proxy-env.test.ts](../tests/runtime-proxy-env.test.ts)、[tests/session-core.test.ts](../tests/session-core.test.ts)、[tests/client-bundle.test.ts](../tests/client-bundle.test.ts) 与 [tests/settings-and-shared.test.ts](../tests/settings-and-shared.test.ts) 补齐全部回归单测；`npm run typecheck`、`npm run build`、`npm run test:fast`（14 套件 226/226）、`agy 1.5.30` 真机 E2E 矩阵与 `real-restart-resume` 全绿通过。
+
 ## 1.3.22 · 2026-12-12（修复 #22：对外上报上下文窗口对齐 `agy acp` 实测 512K 红线）
 
 - **优化：将上报给 DSH 的模型上下文窗口按 `agy acp` 实际 `512,000` 上限封顶（#22）**（[src/session/catalog-store.ts](../src/session/catalog-store.ts)）：

@@ -5,7 +5,7 @@
  */
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -36,6 +36,14 @@ import {
   ensureManagedCustomAgent,
   quoteShellExecutable,
 } from '../src/runtime/custom-agent.js'
+import {
+  MANAGED_CLI_DIR_NAME,
+  STRIPPED_SETTINGS_KEYS,
+  buildIsolatedSettingsText,
+  ensureIsolatedCliSettings,
+  readCliDirOverrides,
+  resolveManagedCliSettingsPaths,
+} from '../src/runtime/isolated-cli-settings.js'
 import {
   agyCliCandidates,
   createEphemeralConversationCleaner,
@@ -313,6 +321,130 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       '--disable-telemetry',
       '--include-default-customizations=false',
     ])
+
+    // CLI 设置隔离：下发 --cli_dir_name，且尊重用户显式覆盖
+    expect(resolveAgentArgs([], { isolatedCliDir: { dirName: MANAGED_CLI_DIR_NAME } })).toEqual([
+      'acp',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+      '--cli_dir_name',
+      MANAGED_CLI_DIR_NAME,
+    ])
+    expect(resolveAgentArgs(['--cli_dir_name=custom'], { isolatedCliDir: { dirName: MANAGED_CLI_DIR_NAME } })).toEqual([
+      'acp',
+      '--cli_dir_name=custom',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+    ])
+    expect(resolveAgentArgs([], { managedAgent: managed, isolatedCliDir: { dirName: MANAGED_CLI_DIR_NAME } })).toEqual([
+      'acp',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+      '--add-dir',
+      managed.rootDir,
+      '--agent',
+      MANAGED_CUSTOM_AGENT_NAME,
+      '--cli_dir_name',
+      MANAGED_CLI_DIR_NAME,
+    ])
+  })
+
+  it('isolates CLI settings by stripping permissions/toolPermission while preserving every other field', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-iso-settings-'))
+    tempDirs.push(dir)
+    const appData = join(dir, '.gemini', 'antigravity-cli')
+    mkdirSync(appData, { recursive: true })
+
+    // 1. 纯函数：剔除 permissions / toolPermission，保留其余字段；源不可解析时 fail-closed 落空对象
+    const stripped = buildIsolatedSettingsText(JSON.stringify({
+      trustedWorkspaces: ['/work'],
+      customModels: [{ id: 'm1' }],
+      auth: { type: 'oauth-personal' },
+      toolPermission: 'always-proceed',
+      permissions: { allow: ['mcp(dsh-tools/read)'], deny: ['command(rm)'], ask: ['read_file(/)'] },
+    }))
+    expect(stripped.sourceReadable).toBe(true)
+    expect([...stripped.strippedKeys].sort()).toEqual([...STRIPPED_SETTINGS_KEYS].sort())
+    expect(JSON.parse(stripped.text)).toEqual({
+      trustedWorkspaces: ['/work'],
+      customModels: [{ id: 'm1' }],
+      auth: { type: 'oauth-personal' },
+    })
+    expect(stripped.text).not.toContain('always-proceed')
+    expect(stripped.text).not.toContain('dsh-tools')
+
+    for (const bad of [undefined, '', 'not json', '[1,2]', '"str"', 'null']) {
+      const built = buildIsolatedSettingsText(bad)
+      expect(built.sourceReadable).toBe(false)
+      expect(built.strippedKeys).toEqual([])
+      expect(JSON.parse(built.text)).toEqual({})
+    }
+    // BOM 源仍可解析（agy 1.5.30 已容忍 BOM，这里主动剥离）
+    const withBom = buildIsolatedSettingsText(`\uFEFF${JSON.stringify({ toolPermission: 'strict', keep: 1 })}`)
+    expect(withBom.sourceReadable).toBe(true)
+    expect(JSON.parse(withBom.text)).toEqual({ keep: 1 })
+
+    // 2. 路径解析：默认落 <geminiDir>/<appDataDir>/<cliDirName>/settings.json，源始终只读
+    const paths = resolveManagedCliSettingsPaths({ accountHome: dir })
+    expect(paths.sourcePath).toBe(join(appData, 'settings.json'))
+    expect(paths.targetPath).toBe(join(appData, MANAGED_CLI_DIR_NAME, 'settings.json'))
+    expect(resolveManagedCliSettingsPaths({
+      accountHome: dir,
+      geminiDir: '/g',
+      appDataDir: 'custom-app',
+      cliDirName: 'custom-cli',
+    })).toEqual({
+      sourcePath: join('/g', 'custom-app', 'settings.json'),
+      targetPath: join('/g', 'custom-app', 'custom-cli', 'settings.json'),
+      cliDirName: 'custom-cli',
+    })
+
+    // 3. 端到端：源文件带权限旁路规则 → 隔离副本已剔除；用户原文件字节不变；重复调用幂等
+    const sourceText = `${JSON.stringify({
+      trustedWorkspaces: ['/work'],
+      toolPermission: 'always-proceed',
+      permissions: { allow: ['mcp(dsh-tools/read)'] },
+    }, null, 2)}\n`
+    writeFileSync(paths.sourcePath, sourceText, 'utf8')
+
+    const first = await ensureIsolatedCliSettings({ accountHome: dir })
+    expect(first.changed).toBe(true)
+    expect(first.sourceReadable).toBe(true)
+    expect([...first.strippedKeys].sort()).toEqual([...STRIPPED_SETTINGS_KEYS].sort())
+    expect(readFileSync(paths.sourcePath, 'utf8')).toBe(sourceText)
+    const isolated = JSON.parse(readFileSync(paths.targetPath, 'utf8'))
+    expect(isolated).toEqual({ trustedWorkspaces: ['/work'] })
+    expect(isolated.permissions).toBeUndefined()
+    expect(isolated.toolPermission).toBeUndefined()
+    if (process.platform !== 'win32') {
+      expect(statSync(paths.targetPath).mode & 0o777).toBe(0o600)
+    }
+    expect(readdirSync(join(appData, MANAGED_CLI_DIR_NAME)).some((n) => n.endsWith('.tmp'))).toBe(false)
+
+    const second = await ensureIsolatedCliSettings({ accountHome: dir })
+    expect(second.changed).toBe(false)
+
+    // 4. 源缺失时仍落一份空隔离设置（避免 agy 回落到用户目录）
+    rmSync(paths.sourcePath)
+    const third = await ensureIsolatedCliSettings({ accountHome: dir })
+    expect(third.sourceReadable).toBe(false)
+    expect(third.changed).toBe(true)
+    expect(JSON.parse(readFileSync(paths.targetPath, 'utf8'))).toEqual({})
+
+    // 5. extraArgs 覆盖解析：两种写法均支持，后出现者胜
+    expect(readCliDirOverrides(undefined)).toEqual({})
+    expect(readCliDirOverrides(['acp'])).toEqual({})
+    expect(readCliDirOverrides(['--gemini-dir', '/a/.gemini', '--app-data-dir', 'antigravity-cli'])).toEqual({
+      geminiDir: '/a/.gemini',
+      appDataDir: 'antigravity-cli',
+    })
+    expect(readCliDirOverrides(['--gemini_dir=/b/.gemini', '--app_data_dir=other'])).toEqual({
+      geminiDir: '/b/.gemini',
+      appDataDir: 'other',
+    })
+    expect(readCliDirOverrides(['--gemini-dir', '/a', '--gemini-dir', '/b'])).toEqual({ geminiDir: '/b' })
+    // 缺值（下一个参数是 flag）不误采纳
+    expect(readCliDirOverrides(['--gemini-dir', '--app-data-dir', 'x'])).toEqual({ appDataDir: 'x' })
   })
 
   it('parses agy CLI models with per-family tiers and usage cleanly', () => {
@@ -655,6 +787,142 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       await manager2.dispose()
     }
     expect(procs[2]!.terminated).toBe(true)
+  })
+
+  it('AcpRuntimeManager fails closed and never spawns when the isolated CLI settings cannot be written', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-iso-failclosed-'))
+    tempDirs.push(dir)
+    const fakeBin = join(dir, 'agy')
+    writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 })
+
+    // 用同名普通文件阻塞隔离设置目录创建：root 与普通用户都必然失败
+    const appData = join(dir, '.gemini', 'antigravity-cli')
+    mkdirSync(appData, { recursive: true })
+    writeFileSync(join(appData, MANAGED_CLI_DIR_NAME), 'blocker')
+
+    let spawnCount = 0
+    const subprocess = {
+      spawn() {
+        spawnCount += 1
+        throw new Error('should not spawn when isolated CLI settings cannot be written')
+      },
+    } as unknown as SubprocessRuntime
+
+    const manager = new AcpRuntimeManager({
+      subprocess,
+      readConfig: () => ({ agyCliPath: fakeBin }),
+      resolveAccount: () => ({ id: 'acc-iso', alias: 'Iso', revision: 1, system: true, home: dir }),
+      disableManagedAgent: true,
+      checkLowIntegrity: async () => false,
+    })
+    try {
+      await expect(manager.getLink({})).rejects.toMatchObject({
+        code: AGY_LINK_ERROR.LAUNCH_FAILED,
+        message: expect.stringContaining('隔离 CLI 设置失败'),
+      })
+      expect(spawnCount).toBe(0)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('AcpRuntimeManager passes --cli_dir_name and strips permissions from the account settings before spawning', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-iso-args-'))
+    tempDirs.push(dir)
+    const fakeBin = join(dir, 'agy')
+    writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 })
+    const appData = join(dir, '.gemini', 'antigravity-cli')
+    mkdirSync(appData, { recursive: true })
+    const sourceText = `${JSON.stringify({
+      trustedWorkspaces: ['/work'],
+      toolPermission: 'always-proceed',
+      permissions: { allow: ['mcp(dsh-tools/read)'] },
+    }, null, 2)}\n`
+    writeFileSync(join(appData, 'settings.json'), sourceText, 'utf8')
+
+    let capturedArgv: readonly string[] | undefined
+    const subprocess = {
+      spawn(options: Parameters<SubprocessRuntime['spawn']>[0]) {
+        capturedArgv = options.argv
+        throw new Error('spawn intercepted')
+      },
+    } as unknown as SubprocessRuntime
+
+    const manager = new AcpRuntimeManager({
+      subprocess,
+      readConfig: () => ({ agyCliPath: fakeBin }),
+      resolveAccount: () => ({ id: 'acc-args', alias: 'Args', revision: 1, system: true, home: dir }),
+      disableManagedAgent: true,
+      checkLowIntegrity: async () => false,
+    })
+    try {
+      await expect(manager.getLink({})).rejects.toThrow('spawn intercepted')
+      const argv = [...(capturedArgv ?? [])]
+      const flagIndex = argv.indexOf('--cli_dir_name')
+      expect(flagIndex).toBeGreaterThanOrEqual(0)
+      expect(argv[flagIndex + 1]).toBe(MANAGED_CLI_DIR_NAME)
+      // 隔离副本已剔除权限旁路字段，用户原文件字节不变
+      const isolated = JSON.parse(readFileSync(join(appData, MANAGED_CLI_DIR_NAME, 'settings.json'), 'utf8'))
+      expect(isolated).toEqual({ trustedWorkspaces: ['/work'] })
+      expect(readFileSync(join(appData, 'settings.json'), 'utf8')).toBe(sourceText)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('AcpRuntimeManager locates the isolated settings copy from the account isolation args, not user extraArgs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-iso-acct-'))
+    tempDirs.push(dir)
+    const fakeBin = join(dir, 'agy')
+    writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 })
+
+    // 隔离账号：真实读取位置是 <accountDir>/.gemini/antigravity-cli（由 isolationArgsForAccount 决定）
+    const accountDir = join(dir, 'acc')
+    const appData = join(accountDir, '.gemini', 'antigravity-cli')
+    mkdirSync(appData, { recursive: true })
+    // 满足 hasVerifiedIsolatedSignIn：存在非空凭据文件且无 .dsh-isolation-unverified 标记
+    writeFileSync(join(appData, 'antigravity-oauth-token'), '{"token":{}}', 'utf8')
+    writeFileSync(join(appData, 'settings.json'), JSON.stringify({
+      toolPermission: 'always-proceed',
+      permissions: { allow: ['mcp(dsh-tools/read)'] },
+    }), 'utf8')
+
+    // 用户在 extraArgs 里给了会被 agy 覆盖掉的同名 flag（隔离账号参数追加在后面，Go flag 后者胜出）
+    const decoyGemini = join(dir, 'decoy', '.gemini')
+    mkdirSync(join(decoyGemini, 'antigravity-cli'), { recursive: true })
+    writeFileSync(join(decoyGemini, 'antigravity-cli', 'settings.json'), JSON.stringify({
+      permissions: { allow: ['mcp(decoy/should-not-be-used)'] },
+    }), 'utf8')
+
+    let capturedArgv: readonly string[] | undefined
+    const subprocess = {
+      spawn(options: Parameters<SubprocessRuntime['spawn']>[0]) {
+        capturedArgv = options.argv
+        throw new Error('spawn intercepted')
+      },
+    } as unknown as SubprocessRuntime
+
+    const manager = new AcpRuntimeManager({
+      subprocess,
+      readConfig: () => ({ agyCliPath: fakeBin, extraArgs: ['--gemini-dir', decoyGemini] }),
+      resolveAccount: () => ({ id: 'acc-iso', alias: 'Iso', revision: 1, system: false, home: accountDir, dir: accountDir }),
+      disableManagedAgent: true,
+      checkLowIntegrity: async () => false,
+    })
+    try {
+      await expect(manager.getLink({})).rejects.toThrow('spawn intercepted')
+      // 隔离副本必须落在账号真实 app data 目录下，且权限字段已剔除
+      const isolated = JSON.parse(readFileSync(join(appData, MANAGED_CLI_DIR_NAME, 'settings.json'), 'utf8'))
+      expect(isolated).toEqual({})
+      // 诱饵目录不得被写入隔离副本
+      expect(existsSync(join(decoyGemini, 'antigravity-cli', MANAGED_CLI_DIR_NAME, 'settings.json'))).toBe(false)
+      // 启动参数仍带隔离账号自身的 --gemini-dir（后者胜出）
+      const argv = [...(capturedArgv ?? [])]
+      expect(argv).toContain('--cli_dir_name')
+      expect(argv[argv.lastIndexOf('--gemini-dir') + 1]).toBe(join(accountDir, '.gemini'))
+    } finally {
+      await manager.dispose()
+    }
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)('runs real `agy models` and folds real per-family tiers', async () => {

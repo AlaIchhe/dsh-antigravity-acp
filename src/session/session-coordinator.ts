@@ -113,6 +113,7 @@ export interface EvaluatedRecord {
   turnMessageIds?: Record<string, string>
   cancelled?: boolean
   inFlight?: boolean
+  resetPending?: boolean
 }
 
 const MAX_TURN_MESSAGE_IDS = 64
@@ -144,6 +145,9 @@ export function evaluateRecordContinuity(
 ):
   | { ok: true; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
+  if (record.resetPending === true) {
+    return { ok: false, kind: 'reset-fresh', reason: '会话已标记待重建（上一轮重建未完成或远端会话已失效），按新会话继续（历史保留）' }
+  }
   if (record.inFlight === true) {
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
   }
@@ -243,6 +247,9 @@ export function evaluateCompactionForkSource(
 ):
   | { ok: true; source: CompactionForkSource }
   | { ok: false; reason: string } {
+  if (record.resetPending === true) {
+    return { ok: false, reason: '源会话已标记待重建，跳过压缩分叉' }
+  }
   if (record.inFlight === true) {
     return { ok: false, reason: '源会话仍在途，跳过压缩分叉' }
   }
@@ -429,6 +436,39 @@ export class SessionCoordinator {
   }
 
   /**
+   * 丢弃内存句柄并将磁盘映射标记为 `resetPending: true`（不删除条目），
+   * 避免 `openNew()` 瞬态失败或 `-32002` 后发生进程重启 / 插件重载导致永久锁死（Issue #23）。
+   */
+  markResetPending(
+    key: string,
+    options?: {
+      live?: LiveSession
+      entry?: SessionMapEntry
+      allowFreshRetry?: boolean
+    },
+  ): void {
+    const live = options?.live ?? this.#live.get(key)
+    this.#live.delete(key)
+    this.#compactionPendingReset.delete(key)
+    if (options?.allowFreshRetry === true) this.#recoverableFreshResets.add(key)
+    else this.#recoverableFreshResets.delete(key)
+    if (!this.#store) return
+    const existing = options?.entry ?? this.#store.peek(key)
+    const base = existing ?? (live ? this.snapshotEntry(live) : undefined)
+    if (!base) return
+    this.#store.set(key, {
+      ...base,
+      resetPending: true,
+      updatedAt: Math.max(Date.now(), base.updatedAt),
+    })
+  }
+
+  /** 等待队列中的持久化写入落盘（供关键状态转换确保跨崩溃/重启不丢失）。 */
+  async flushStore(): Promise<void> {
+    await this.#store?.flush()
+  }
+
+  /**
    * 决定本轮聊天对指定 `key` 应走哪条路径。
    */
   async decide(input: {
@@ -474,20 +514,25 @@ export class SessionCoordinator {
         && live.accountRevision !== undefined
         && live.accountRevision !== currentAccountRevision
       ) {
-        this.drop(key, true)
+        this.markResetPending(key, { live })
+        await this.#store?.flush()
         return { kind: 'reset-fresh', reason: '当前账号已重新登录，按新会话继续（历史保留）' }
       }
       const check = evaluateRecordContinuity(live, options, this.#cwd, currentAccountId)
       if (!check.ok) {
-        // 仅 reset-fresh 需要销毁旧映射准备重建；unrecoverable 仅拒绝本次异常请求，
-        // 绝不顺手清空原本有效的会话映射，避免把一次性异常放大为永久「无映射」死锁。
-        if (check.kind === 'reset-fresh') this.drop(key, true)
+        // 仅 reset-fresh 需放弃旧句柄并写盘标记待重建（保留占位而非删空，防止重启后锁死）；
+        // unrecoverable 仅拒绝本次异常请求，绝不顺手清空原本有效的会话映射。
+        if (check.kind === 'reset-fresh') {
+          this.markResetPending(key, { live })
+          await this.#store?.flush()
+        }
         return { kind: check.kind, reason: check.reason }
       }
       // 第 1 轮未挂 MCP 桥，本轮首次带上工具：旧 ACP 会话上没有 dsh-tools server，必须重建挂载。
       const needsTools = (options.tools?.length ?? 0) > 0
       if (!live.usesTools && needsTools) {
-        this.drop(key, true)
+        this.markResetPending(key, { live })
+        await this.#store?.flush()
         return { kind: 'reset-fresh', reason: '当前会话首次启用工具，需新建 ACP 会话以挂载 MCP 桥' }
       }
       const linkAlive = !live.link.closed
@@ -589,7 +634,10 @@ export class SessionCoordinator {
     }
     const check = evaluateRecordContinuity(entry, options, this.#cwd, currentAccountId)
     if (!check.ok) {
-      if (check.kind === 'reset-fresh') this.#store?.delete(key)
+      if (check.kind === 'reset-fresh' && entry.resetPending !== true) {
+        this.markResetPending(key, { entry })
+        await this.#store?.flush()
+      }
       return { kind: check.kind, reason: check.reason }
     }
     if (check.deltaStartIndex !== undefined) {

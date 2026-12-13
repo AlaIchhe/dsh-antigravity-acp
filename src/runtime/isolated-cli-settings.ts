@@ -1,0 +1,164 @@
+/**
+ * 隔离 `agy acp` 实际读取的 CLI 设置目录（`--cli_dir_name`）。
+ *
+ * 背景（见 docs/claims.md #64）：
+ * - `agy 1.5.30` 修复了 `agy acp` 忽略 `settings.json` 中 `permissions` 规则的问题，
+ *   合法形状为 `{"permissions":{"allow":[...],"deny":[...],"ask":[...]}}`；
+ * - 真机实测：`allow` 命中桥工具（`mcp(<server>/<tool>)`）时 `agy` **不再发**
+ *   `session/request_permission` 而直接放行，插件 `handleRequestPermission` 的参数校验、
+ *   去重与回调全部失效；`deny` 则让桥工具被静默拒绝且插件毫无感知。
+ *   `toolPermission: "always-proceed"` 同样可绕过该闸门；
+ * - 原生 `read_file` 的 `PreToolUse force_ask` hook 优先级高于 `allow` 规则，不受影响；
+ * - `--cli_dir_name <name>` 只重定向 `<appDataDir>/<name>/{settings.json,cache,log}`，
+ *   凭据、`conversations/`、`brain/` 与 `conversation_summaries.db` 仍在 `<appDataDir>` 根，
+ *   跨进程 `session/resume` 与多账号隔离均不受影响。
+ *
+ * 因此本模块把用户 `settings.json` 复制到 `<appDataDir>/<cliDirName>/settings.json` 并剔除
+ * `permissions` / `toolPermission`，**绝不修改用户原文件**。
+ */
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { writeAtomicText } from '../storage/atomic-json.js'
+
+/** 插件托管的 CLI 设置子目录名（传给 `--cli_dir_name`）。 */
+export const MANAGED_CLI_DIR_NAME = 'dsh-bridge'
+
+/** `agy` 默认 app data 目录名（与 `src/accounts/isolation.ts` 的 `APP_DATA_DIR_NAME` 一致）。 */
+export const DEFAULT_APP_DATA_DIR_NAME = 'antigravity-cli'
+
+/**
+ * 必须从隔离副本中剔除的字段：二者都能让 `agy` 跳过 `session/request_permission`，
+ * 使插件的权限闸门失效。剔除后 `agy` 回落到默认 `toolPermission=request-review`。
+ */
+export const STRIPPED_SETTINGS_KEYS = ['permissions', 'toolPermission'] as const
+
+const MAX_SOURCE_SETTINGS_BYTES = 1_048_576
+
+export interface ManagedCliSettingsPaths {
+  /** 用户原始 `settings.json`（只读）。 */
+  readonly sourcePath: string
+  /** 插件托管的隔离副本。 */
+  readonly targetPath: string
+  readonly cliDirName: string
+}
+
+export interface EnsureIsolatedCliSettingsInput {
+  /** 账号 HOME（系统账号为 `homedir()`，隔离账号为 `<accountDir>`）。 */
+  readonly accountHome: string
+  /** 覆盖 `.gemini`（对应 `--gemini-dir`）；缺省 `<accountHome>/.gemini`。 */
+  readonly geminiDir?: string | undefined
+  /** 覆盖 app data 目录名（对应 `--app-data-dir`）；缺省 `antigravity-cli`。 */
+  readonly appDataDir?: string | undefined
+  readonly cliDirName?: string | undefined
+}
+
+export interface IsolatedCliSettingsResult extends ManagedCliSettingsPaths {
+  /** 实际从副本中剔除的字段名（源文件中存在且被移除）。 */
+  readonly strippedKeys: readonly string[]
+  /** 源文件是否存在且可解析为 JSON 对象。 */
+  readonly sourceReadable: boolean
+  /** 隔离副本内容是否发生变更（幂等写入时为 false）。 */
+  readonly changed: boolean
+}
+
+/** 解析托管 CLI 设置目录的源/目标路径。 */
+export function resolveManagedCliSettingsPaths(input: EnsureIsolatedCliSettingsInput): ManagedCliSettingsPaths {
+  const cliDirName = input.cliDirName?.trim() || MANAGED_CLI_DIR_NAME
+  const geminiDir = input.geminiDir?.trim() || join(input.accountHome, '.gemini')
+  const appDataDir = join(geminiDir, input.appDataDir?.trim() || DEFAULT_APP_DATA_DIR_NAME)
+  return {
+    sourcePath: join(appDataDir, 'settings.json'),
+    targetPath: join(appDataDir, cliDirName, 'settings.json'),
+    cliDirName,
+  }
+}
+
+/**
+ * 从用户 `settings.json` 文本构造隔离副本文本。
+ *
+ * - 源不可读 / 非 JSON 对象 / 超限时返回 `{}`（fail-closed：宁可不带任何设置，也不放行权限旁路）；
+ * - 保留其余全部字段（如 `trustedWorkspaces`、`customModels`、`auth`），仅剔除 `STRIPPED_SETTINGS_KEYS`。
+ */
+export function buildIsolatedSettingsText(sourceText: string | undefined): {
+  readonly text: string
+  readonly strippedKeys: readonly string[]
+  readonly sourceReadable: boolean
+} {
+  const empty = { text: `${JSON.stringify({}, null, 2)}\n`, strippedKeys: [] as readonly string[], sourceReadable: false }
+  if (sourceText === undefined) return empty
+  // `agy 1.5.30` 已能容忍 BOM，这里仍主动剥离以保证本模块自身可解析。
+  const normalized = sourceText.charCodeAt(0) === 0xfeff ? sourceText.slice(1) : sourceText
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(normalized)
+  } catch {
+    return empty
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return empty
+  const record = { ...(parsed as Record<string, unknown>) }
+  const strippedKeys: string[] = []
+  for (const key of STRIPPED_SETTINGS_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(record, key)) {
+      delete record[key]
+      strippedKeys.push(key)
+    }
+  }
+  return { text: `${JSON.stringify(record, null, 2)}\n`, strippedKeys, sourceReadable: true }
+}
+
+/**
+ * 幂等准备插件托管的隔离 CLI 设置：读取用户 `settings.json`（只读），
+ * 剔除权限相关字段后写入 `<appDataDir>/<cliDirName>/settings.json`。
+ *
+ * 写入失败会抛出，由调用方阻断启动——否则 `agy` 会读到一份缺失或不存在的隔离设置，
+ * 行为取决于版本，可能静默回落到用户原设置而重新打开权限旁路。
+ */
+export async function ensureIsolatedCliSettings(
+  input: EnsureIsolatedCliSettingsInput,
+): Promise<IsolatedCliSettingsResult> {
+  const paths = resolveManagedCliSettingsPaths(input)
+  const sourceText = await readFile(paths.sourcePath, 'utf8')
+    .then((text) => (Buffer.byteLength(text, 'utf8') <= MAX_SOURCE_SETTINGS_BYTES ? text : undefined))
+    .catch(() => undefined)
+  const built = buildIsolatedSettingsText(sourceText)
+  const existing = await readFile(paths.targetPath, 'utf8').catch(() => undefined)
+  const changed = existing !== built.text
+  if (changed) await writeAtomicText(paths.targetPath, built.text, 0o600)
+  return { ...paths, strippedKeys: built.strippedKeys, sourceReadable: built.sourceReadable, changed }
+}
+
+const CLI_DIR_FLAG_NAMES = {
+  geminiDir: ['--gemini-dir', '--gemini_dir'],
+  appDataDir: ['--app-data-dir', '--app_data_dir'],
+} as const
+
+/**
+ * 从 `extraArgs` 中解析 `--gemini-dir` / `--app-data-dir` 覆盖值（同时支持
+ * `--flag value` 与 `--flag=value` 两种写法），使隔离副本与 `agy` 实际读取位置一致。
+ *
+ * 取最后一次出现，与 Go `flag` 包「后出现者胜」的语义一致。
+ */
+export function readCliDirOverrides(extraArgs: readonly string[] | undefined): {
+  readonly geminiDir?: string
+  readonly appDataDir?: string
+} {
+  const result: { geminiDir?: string; appDataDir?: string } = {}
+  const args = extraArgs ?? []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === undefined) continue
+    for (const [key, names] of Object.entries(CLI_DIR_FLAG_NAMES) as [keyof typeof CLI_DIR_FLAG_NAMES, readonly string[]][]) {
+      for (const name of names) {
+        if (arg === name) {
+          const next = args[i + 1]?.trim()
+          // 下一个参数以 `-` 开头视为缺值，交给 agy 自身报错
+          if (next && !next.startsWith('-')) result[key] = next
+        } else if (arg.startsWith(`${name}=`)) {
+          const value = arg.slice(name.length + 1).trim()
+          if (value) result[key] = value
+        }
+      }
+    }
+  }
+  return result
+}

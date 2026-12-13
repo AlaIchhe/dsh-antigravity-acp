@@ -493,8 +493,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
               this.#options.log?.warn(
                 `antigravity-acp: 复用会话 session=${liveRef.sessionId} 在远端已不存在（-32002），已清理失效映射并重建会话`,
               )
-              this.#coordinator.drop(chatKey, true, { allowFreshRetry: true })
+              this.#coordinator.markResetPending(chatKey, { live: liveRef, allowFreshRetry: true })
+              await this.#coordinator.flushStore()
               this.#bridge.invalidateScope(bridgeOwner, '远端 ACP 会话已不存在（-32002）')
+              resetFreshForPriorHistory = priorProviderHistory
               live = undefined
               reused = false
               deltaStartIndex = undefined
@@ -751,7 +753,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         this.#bridge.invalidateScope(bridgeOwner, reason)
         if (chatKey !== undefined) {
-          this.#coordinator.drop(chatKey, info?.resourceNotFound === true, { allowFreshRetry: true })
+          if (info?.resourceNotFound === true) {
+            this.#coordinator.markResetPending(chatKey, { allowFreshRetry: true })
+          } else {
+            this.#coordinator.drop(chatKey, false, { allowFreshRetry: true })
+          }
         }
         if (active) this.#registry.cleanupActive(lockKey, active)
         // 方案 A 故障隔离：若共享链路仍存活且有其它并发对话运行中，只关闭故障会话，不误杀其它会话。
@@ -822,7 +828,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
         void this.#lifecycle.closeSessionQuietly(link, sessionId)
         if (live) {
-          this.#coordinator.drop(chatKey, !reused, !reused && priorProviderHistory ? { allowFreshRetry: true } : undefined)
+          if (!reused && priorProviderHistory) {
+            this.#coordinator.markResetPending(chatKey, { allowFreshRetry: true })
+            await this.#coordinator.flushStore()
+          } else {
+            this.#coordinator.drop(chatKey, false)
+          }
         }
       }
       throw error

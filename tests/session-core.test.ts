@@ -395,7 +395,7 @@ describe('v1.0 session core invariants and adapter regressions', () => {
     }))
     expect(budgeted.entries.at(-1)).toEqual({ role: 'tool', toolCallId: calls[1]!.id, content: latestResult.content, isError: false })
 
-    // 内存与磁盘使用相同决策；拒绝时保留映射，合法迟到结果才清除旧映射。
+    // 内存与磁盘使用相同决策；拒绝时保留映射，合法迟到结果改为写入 resetPending 磁盘占位（防止重建失败后重启锁死，Issue #23）。
     for (const inMemory of [true, false]) {
       const dir = mkdtempSync(join(tmpdir(), 'agy-late-record-'))
       dirs.push(dir)
@@ -412,7 +412,7 @@ describe('v1.0 session core invariants and adapter regressions', () => {
         expect(await store.get('late::chat')).toMatchObject({ sessionId: 'old-acp' })
         expect(await decide(fresh)).toMatchObject({ kind: 'reset-fresh' })
         expect(coordinator.getLive('late::chat')).toBeUndefined()
-        expect(await store.get('late::chat')).toBeUndefined()
+        expect(await store.get('late::chat')).toMatchObject({ sessionId: 'old-acp', resetPending: true })
       } finally {
         await store.close()
       }
@@ -3549,7 +3549,7 @@ describe('v1.0 session core invariants and adapter regressions', () => {
     expect(r3.finishReason?.kind).toBe('stop')
     expect(r3.blocks[0]).toEqual({ type: 'text', text: 'reply:link-4:gemini-4-neon' })
 
-    // 4. 只有远端明确返回 -32002（会话确实不存在）时，才删除 sessions.json 映射
+    // 4. 只有远端明确返回 -32002（会话确实不存在）时，才将 sessions.json 映射标记为 resetPending（不再 resume，但跨重启可 reset-fresh 自愈，Issue #23）
     currentLink.closed = true
     currentLink.failResumeWithNotFound = true
     const a3 = createAssistantMessage({ content: r3.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
@@ -3561,7 +3561,7 @@ describe('v1.0 session core invariants and adapter regressions', () => {
       sessionId: sid,
       messages: [u1, a1, u2, a2, u3Ok, a3, u4],
     })).rejects.toThrow(/-32002/)
-    expect(await store.get(`${String(sid)}::chat`)).toBeUndefined()
+    expect(await store.get(`${String(sid)}::chat`)).toMatchObject({ sessionId: 'acp-link-1-1', resetPending: true })
 
     // 5. 并发两个对话撞上同一污染链路 link-5（缺 neon），以及活会话 reuse 切模型撞 Unknown model ID：
     //    两者必须共享同一次退位并汇聚到新健康链路，且不中断会话延续
@@ -5008,5 +5008,409 @@ describe('v1.0 session core invariants and adapter regressions', () => {
     expect(cont.isHostContext(goalReq)).toBe(false)
     expect(cont.isHostContext(notice)).toBe(true)
     expect(cont.trimTrailingHostContext([sys, longHist, asst, goalReq]).at(-1)).toBe(goalReq)
+  })
+
+  it('Issue #23: persists resetPending placeholder across all reset-fresh / -32002 paths so process restarts after transient openNew failures self-heal instead of deadlocking', async () => {
+    const defaultConfigOptions = [
+      { id: 'model', category: 'model', name: 'Model', type: 'select', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Neon' }] },
+      { id: 'thought_level', category: 'thought_level', name: 'Effort', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
+    ]
+    const makeNotFoundError = () => new AgentLinkError(
+      AGY_LINK_ERROR.AGENT_REFUSED,
+      'ACP 请求被拒绝: Resource not found',
+      { jsonRpc: { code: -32002, message: 'Resource not found' } },
+    )
+    // 1. 磁盘 reset-fresh（前缀变化）→ openNew 瞬态认证失败 → 彻底模拟进程重启（全新 store + adapter）→ 下一轮安全 reset-fresh 自愈
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-issue23-disk-'))
+      dirs.push(dir)
+      const sid = 'sess-issue23-disk' as GenerateOptions['sessionId']
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'orig prompt' }], source: { kind: 'user' } })
+      const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'orig reply' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+      const u1Edited = createUserMessage({ content: [{ type: 'text', text: 'edited prompt (prefix changed)' }], source: { kind: 'user' } })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 'follow up after restart' }], source: { kind: 'user' } })
+      const seedOpts: GenerateOptions = {
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('low'),
+        sessionId: sid,
+        messages: [u1],
+      }
+      const store1 = createFileSessionStore(dir)
+      store1.set(`${String(sid)}::chat`, {
+        sessionId: 'acp-old-disk',
+        cwd: '/work',
+        sentCount: 1,
+        sentHash: prefixHash([u1]),
+        outputHash: outputHash(a1.content),
+        route: routeFingerprint(seedOpts),
+        routeBase: routeBaseFingerprint(seedOpts),
+        routeSystem: routeSystemFingerprint(seedOpts),
+        routeVersion: ROUTE_FINGERPRINT_VERSION,
+        updatedAt: Date.now(),
+      })
+      await store1.flush()
+
+      let failNew = true
+      let activeHandlers: AgentLinkHandlers | undefined
+      let newCount = 0
+      const makeLink = (): AgentLink => ({
+        closed: false,
+        capabilities: { loadSession: true, sessionCapabilities: { resume: {}, fork: {} } },
+        async newSession() {
+          newCount += 1
+          if (failNew) throw new Error('ACP 请求被拒绝 (session/new): Authentication required')
+          return { sessionId: `acp-healed-${newCount}`, configOptions: defaultConfigOptions }
+        },
+        async resumeSession() { throw new Error('should not resume resetPending entry') },
+        async setConfigOption() { return {} },
+        async prompt({ sessionId: s }: { sessionId: string }) {
+          activeHandlers?.onSessionUpdate?.({
+            sessionId: s,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'healed-ok' } },
+          } as never)
+          return { stopReason: 'end_turn' }
+        },
+        async cancel() {},
+        async closeSession() {},
+        async dispose() {},
+      }) as unknown as AgentLink
+
+      const nextOpts: GenerateOptions = { ...seedOpts, messages: [u1Edited, a1, u2] }
+      const adapter1 = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog: new CatalogStore({ cacheDir: dir }),
+        sessionStore: store1,
+        getLink: async (h) => { activeHandlers = h; return makeLink() },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      try {
+        await expect((async () => { for await (const _ of adapter1.stream(nextOpts)) { /* noop */ } })())
+          .rejects.toThrow(/Authentication required/)
+        // 磁盘映射不得被删空，必须带有 resetPending: true
+        const onDisk = (await readSessionMap(dir))[`${String(sid)}::chat`]
+        expect(onDisk).toMatchObject({ sessionId: 'acp-old-disk', resetPending: true })
+        // 压缩分叉必须跳过 resetPending 源会话
+        expect(evaluateCompactionForkSource(onDisk!, nextOpts, '/work').ok).toBe(false)
+      } finally {
+        await adapter1.dispose()
+        await store1.close()
+      }
+
+      // 模拟进程完全重启：全新 store 从磁盘加载，内存 #recoverableFreshResets 全空
+      failNew = false
+      const store2 = createFileSessionStore(dir)
+      const adapter2 = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog: new CatalogStore({ cacheDir: dir }),
+        sessionStore: store2,
+        getLink: async (h) => { activeHandlers = h; return makeLink() },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      try {
+        let finishKind = ''
+        let text = ''
+        for await (const chunk of adapter2.stream(nextOpts)) {
+          if (chunk.type === 'text-delta') text += chunk.text
+          if (chunk.type === 'finish') finishKind = chunk.reason.kind
+        }
+        expect(finishKind).toBe('stop')
+        expect(text).toBe('healed-ok')
+        await store2.flush()
+        // 新会话成功完成后，磁盘条目已覆写为新 sessionId 且清除 resetPending
+        const healedDisk = (await readSessionMap(dir))[`${String(sid)}::chat`]
+        expect(healedDisk?.sessionId).toBe('acp-healed-2')
+        expect(healedDisk?.resetPending).toBeUndefined()
+      } finally {
+        await adapter2.dispose()
+        await store2.close()
+      }
+    }
+
+    // 2. 覆盖其余 7 处路径：live(accountRevision / first-tools) + resume(-32002) + setConfigOption(-32002) + prompt(-32002) + buildFullPrompt 失败
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-issue23-all-'))
+      dirs.push(dir)
+      const store = createFileSessionStore(dir)
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
+      const a1 = createAssistantMessage({ content: [{ type: 'text', text: 'hello' }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } })
+      const baseOpts: GenerateOptions = {
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('low'),
+        messages: [u1],
+      }
+      const makeEntry = (id: string) => ({
+        sessionId: id,
+        cwd: '/work',
+        sentCount: 1,
+        sentHash: prefixHash([u1]),
+        outputHash: outputHash(a1.content),
+        route: routeFingerprint(baseOpts),
+        routeBase: routeBaseFingerprint(baseOpts),
+        routeSystem: routeSystemFingerprint(baseOpts),
+        routeVersion: ROUTE_FINGERPRINT_VERSION,
+        accountId: 'acc-1',
+        updatedAt: Date.now(),
+      })
+
+      // 2a. live 账号重登 (L477) & 首次启用工具 (L490) 均保留 resetPending 占位
+      const coord = new SessionCoordinator('/work', store)
+      for (const [k, mode] of [['relogin::chat', 'relogin'], ['tools::chat', 'tools']] as const) {
+        const entry = makeEntry(`acp-${mode}`)
+        store.set(k, entry)
+        await store.flush()
+        coord.registerResumed({
+          key: k,
+          entry,
+          link: { closed: false } as AgentLink,
+          usesTools: false,
+          accountRevision: 1,
+        })
+        const decision = await coord.decide({
+          key: k,
+          options: {
+            ...baseOpts,
+            messages: [u1, a1, u2],
+            ...(mode === 'tools' ? { tools: [{ name: 't1', description: 'd', parameters: { type: 'object', properties: {} } }] } : {}),
+          },
+          hasPriorHistory: true,
+          resumeEnabled: true,
+          hasValidBridgeScope: () => true,
+          currentAccountId: 'acc-1',
+          currentAccountRevision: mode === 'relogin' ? 2 : 1,
+        })
+        expect(decision.kind).toBe('reset-fresh')
+        expect((await readSessionMap(dir))[k]).toMatchObject({ sessionId: `acp-${mode}`, resetPending: true })
+      }
+
+      // 2b. session/resume 命中 -32002 → 抛错同时写盘 resetPending: true，跨重启新 adapter 自动 reset-fresh
+      const sidResume = 'sess-issue23-resume' as GenerateOptions['sessionId']
+      store.set(`${String(sidResume)}::chat`, makeEntry('acp-gone-resume'))
+      await store.flush()
+      let activeHandlers: AgentLinkHandlers | undefined
+      let newCalls = 0
+      const mkResumeLink = (): AgentLink => ({
+        closed: false,
+        capabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+        async newSession() { newCalls += 1; return { sessionId: `acp-reborn-${newCalls}`, configOptions: defaultConfigOptions } },
+        async resumeSession() { throw makeNotFoundError() },
+        async setConfigOption() { return {} },
+        async prompt({ sessionId: s }: { sessionId: string }) {
+          activeHandlers?.onSessionUpdate?.({
+            sessionId: s,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reborn' } },
+          } as never)
+          return { stopReason: 'end_turn' }
+        },
+        async cancel() {},
+        async closeSession() {},
+        async dispose() {},
+      }) as unknown as AgentLink
+      const resumeOpts: GenerateOptions = { ...baseOpts, sessionId: sidResume, messages: [u1, a1, u2] }
+      const aResume1 = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog: new CatalogStore({ cacheDir: dir }),
+        sessionStore: store,
+        getLink: async (h) => { activeHandlers = h; return mkResumeLink() },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      await expect((async () => { for await (const _ of aResume1.stream(resumeOpts)) { /* noop */ } })())
+        .rejects.toMatchObject({ code: 'AGY_SESSION_UNRECOVERABLE' })
+      expect((await readSessionMap(dir))[`${String(sidResume)}::chat`]).toMatchObject({
+        sessionId: 'acp-gone-resume',
+        resetPending: true,
+      })
+      await aResume1.dispose()
+      await store.close()
+
+      // 重启后直接自愈
+      const storeRestart = createFileSessionStore(dir)
+      const aResume2 = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog: new CatalogStore({ cacheDir: dir }),
+        sessionStore: storeRestart,
+        getLink: async (h) => { activeHandlers = h; return mkResumeLink() },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      try {
+        let text = ''
+        for await (const c of aResume2.stream(resumeOpts)) if (c.type === 'text-delta') text += c.text
+        expect(text).toBe('reborn')
+        expect(newCalls).toBe(1)
+      } finally {
+        await aResume2.dispose()
+        await storeRestart.close()
+      }
+
+      // 2c. 复用会话 set_config_option 命中 -32002 且紧接着 openNew 失败 → 磁盘保留 resetPending: true，重启后自愈
+      const dirCfg = mkdtempSync(join(tmpdir(), 'agy-issue23-cfg-'))
+      dirs.push(dirCfg)
+      const storeCfg1 = createFileSessionStore(dirCfg)
+      const sidCfg = 'sess-issue23-cfg' as GenerateOptions['sessionId']
+      let cfgNewCalls = 0
+      let failCfgNew = false
+      let failSetCfgNotFound = false
+      let cfgHandlers: AgentLinkHandlers | undefined
+      const cfgLink = {
+        closed: false,
+        capabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+        async newSession() {
+          cfgNewCalls += 1
+          if (failCfgNew) throw new Error('transient newSession failure')
+          return {
+            sessionId: `acp-cfg-${cfgNewCalls}`,
+            configOptions: [
+              { id: 'model', category: 'model', name: 'Model', type: 'select', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Neon' }] },
+              { id: 'thought_level', category: 'thought_level', name: 'Effort', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
+            ],
+          }
+        },
+        async resumeSession() { throw new Error('should not resume resetPending entry') },
+        async setConfigOption() {
+          if (failSetCfgNotFound) throw makeNotFoundError()
+          return {}
+        },
+        async prompt({ sessionId: s }: { sessionId: string }) {
+          cfgHandlers?.onSessionUpdate?.({
+            sessionId: s,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok-${s}` } },
+          } as never)
+          return { stopReason: 'end_turn' }
+        },
+        async cancel() {},
+        async closeSession() {},
+        async dispose() {},
+      } as unknown as AgentLink
+      const aCfg1 = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog: new CatalogStore({ cacheDir: dirCfg }),
+        sessionStore: storeCfg1,
+        getLink: async (h) => { cfgHandlers = h; return cfgLink },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      const rCfg1Blocks: ContentBlock[] = []
+      for await (const c of aCfg1.stream({ ...baseOpts, sessionId: sidCfg, messages: [u1] })) {
+        if (c.type === 'block-end') rCfg1Blocks.push(c.block)
+      }
+      const aCfg1Msg = createAssistantMessage({ content: rCfg1Blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+      // 切档位触发 set_config_option 报 -32002，紧接着 openNew 瞬态失败
+      failSetCfgNotFound = true
+      failCfgNew = true
+      const cfgTurn2Opts: GenerateOptions = {
+        ...baseOpts,
+        sessionId: sidCfg,
+        reasoningEffort: ReasoningEffortId('high'),
+        messages: [u1, aCfg1Msg, u2],
+      }
+      await expect((async () => { for await (const _ of aCfg1.stream(cfgTurn2Opts)) { /* noop */ } })())
+        .rejects.toThrow('transient newSession failure')
+      expect((await readSessionMap(dirCfg))[`${String(sidCfg)}::chat`]).toMatchObject({
+        sessionId: 'acp-cfg-1',
+        resetPending: true,
+      })
+      await aCfg1.dispose()
+      await storeCfg1.close()
+
+      // 重启后恢复
+      failSetCfgNotFound = false
+      failCfgNew = false
+      const storeCfg2 = createFileSessionStore(dirCfg)
+      const aCfg2 = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog: new CatalogStore({ cacheDir: dirCfg }),
+        sessionStore: storeCfg2,
+        getLink: async (h) => { cfgHandlers = h; return cfgLink },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      try {
+        let text = ''
+        for await (const c of aCfg2.stream(cfgTurn2Opts)) if (c.type === 'text-delta') text += c.text
+        expect(text).toBe('ok-acp-cfg-3')
+      } finally {
+        await aCfg2.dispose()
+        await storeCfg2.close()
+      }
+
+      // 2d. 运行期 prompt 报 -32002（onTerminate resourceNotFound=true）→ 磁盘保留 resetPending: true，重启后自愈
+      const dirRun = mkdtempSync(join(tmpdir(), 'agy-issue23-run-'))
+      dirs.push(dirRun)
+      const storeRun1 = createFileSessionStore(dirRun)
+      const sidRun = 'sess-issue23-run' as GenerateOptions['sessionId']
+      let runNewCalls = 0
+      let failPromptNotFound = false
+      let runHandlers: AgentLinkHandlers | undefined
+      const runLink = {
+        closed: false,
+        capabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+        async newSession() { runNewCalls += 1; return { sessionId: `acp-run-${runNewCalls}`, configOptions: defaultConfigOptions } },
+        async resumeSession() { throw new Error('should not resume resetPending entry') },
+        async setConfigOption() { return {} },
+        async prompt({ sessionId: s }: { sessionId: string }) {
+          if (failPromptNotFound) throw makeNotFoundError()
+          runHandlers?.onSessionUpdate?.({
+            sessionId: s,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `run-${s}` } },
+          } as never)
+          return { stopReason: 'end_turn' }
+        },
+        async cancel() {},
+        async closeSession() {},
+        async dispose() {},
+      } as unknown as AgentLink
+      const aRun1 = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog: new CatalogStore({ cacheDir: dirRun }),
+        sessionStore: storeRun1,
+        getLink: async (h) => { runHandlers = h; return runLink },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      const rRun1Blocks: ContentBlock[] = []
+      for await (const c of aRun1.stream({ ...baseOpts, sessionId: sidRun, messages: [u1] })) {
+        if (c.type === 'block-end') rRun1Blocks.push(c.block)
+      }
+      const aRun1Msg = createAssistantMessage({ content: rRun1Blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+      failPromptNotFound = true
+      const runTurn2Opts: GenerateOptions = { ...baseOpts, sessionId: sidRun, messages: [u1, aRun1Msg, u2] }
+      let errFinish = ''
+      for await (const c of aRun1.stream(runTurn2Opts)) {
+        if (c.type === 'finish') errFinish = c.reason.kind
+      }
+      expect(errFinish).toBe('error')
+      await storeRun1.flush()
+      expect((await readSessionMap(dirRun))[`${String(sidRun)}::chat`]).toMatchObject({
+        sessionId: 'acp-run-1',
+        resetPending: true,
+      })
+      await aRun1.dispose()
+      await storeRun1.close()
+
+      failPromptNotFound = false
+      const storeRun2 = createFileSessionStore(dirRun)
+      const aRun2 = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog: new CatalogStore({ cacheDir: dirRun }),
+        sessionStore: storeRun2,
+        getLink: async (h) => { runHandlers = h; return runLink },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      try {
+        let text = ''
+        for await (const c of aRun2.stream(runTurn2Opts)) if (c.type === 'text-delta') text += c.text
+        expect(text).toBe('run-acp-run-2')
+      } finally {
+        await aRun2.dispose()
+        await storeRun2.close()
+      }
+    }
   })
 })

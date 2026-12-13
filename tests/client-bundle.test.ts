@@ -1383,4 +1383,67 @@ describe('dist/client.js bundled TSX client', () => {
     settingsTree.unmount()
     pillTree.unmount()
   })
+
+  it('discards out-of-order stale settings.describe responses so showComposerQuota never reverts to an older value', async () => {
+    const resolvers: Array<(value: boolean) => void> = []
+    const face = {
+      readQuota: async () => ({
+        ok: true as const,
+        value: {
+          status: 'ok' as const,
+          updatedAt: '2026-12-13T00:00:00Z',
+          groups: [{ name: 'Gemini Models', models: ['gemini-4-neon'], buckets: [{ name: '5h', window: '5h', remainingPct: 88, disabled: false }] }],
+        },
+      }),
+      listModels: async () => ({ ok: true as const, value: { status: 'ok' as const, models: [] } }),
+      listAccounts: async () => ({
+        ok: true as const,
+        value: { activeAccountId: 'primary', accounts: [{ id: 'primary', alias: '主账号', system: true, active: true, ready: true }], auth: { phase: 'idle' as const }, cliInstalled: true },
+      }),
+    }
+    const settings = {
+      describe: () => new Promise((resolve) => {
+        resolvers.push((visible) => resolve({
+          ok: true,
+          value: {
+            writable: true,
+            namespaces: [{ ns: 'llm-antigravity-acp', revision: resolvers.length, value: { hiddenModels: [], showComposerQuota: visible } }],
+          },
+        }))
+      }),
+      mutate: async () => ({ ok: true, value: { revision: 1 } }),
+    }
+
+    const { slots, emitRemoteEvent } = loadClientBundleWithService(undefined, { face, settings })
+    const pillSlot = slots.get('antigravity-quota')!
+    const pillProps = pillSlot.row.inject!('sess-race-pill')
+
+    let pillTree!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      pillTree = TestRenderer.create(React.createElement(pillSlot.component, pillProps))
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(resolvers.length).toBe(1)
+
+    // 第一次 describe 仍在途，触发第二次更新并先返回 false
+    await act(async () => {
+      emitRemoteEvent('settings/document-updated', 'llm-antigravity-acp')
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(resolvers.length).toBe(2)
+    await act(async () => {
+      resolvers[1]!(false)
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(pillTree.toJSON()).toBeNull()
+
+    // 此时迟到的第一次 describe 返回旧值 true，必须被丢弃，药丸保持隐藏
+    await act(async () => {
+      resolvers[0]!(true)
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(pillTree.toJSON()).toBeNull()
+
+    pillTree.unmount()
+  })
 })

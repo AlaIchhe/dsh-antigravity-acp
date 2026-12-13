@@ -41,6 +41,12 @@ export interface SessionMapEntry {
   cancelled?: boolean
   /** prompt 已发出但尚未正常收尾（用于崩溃/重启或取消超时后安全 `reset-fresh`，避免复用脏会话也避免误报无映射）。 */
   inFlight?: boolean
+  /**
+   * 已决定重建（`reset-fresh`）或远端明确返回 `-32002`（会话已失效），等待下一轮开新会话覆写。
+   * 保留磁盘占位而非提前删除条目，防止 `openNew()` 瞬态失败或 `-32002` 后发生进程重启 / 插件重载，
+   * 导致永久锁死为 `AGY_SESSION_UNRECOVERABLE`（Issue #23）。
+   */
+  resetPending?: boolean
 }
 
 interface SessionMapFile {
@@ -193,6 +199,7 @@ export async function readSessionMap(cacheDir: string): Promise<Record<string, S
         ...(turnMessageIds !== undefined ? { turnMessageIds } : {}),
         ...(row.cancelled === true ? { cancelled: true } : {}),
         ...(row.inFlight === true ? { inFlight: true } : {}),
+        ...(row.resetPending === true ? { resetPending: true } : {}),
       }
     }
     return entries
@@ -219,6 +226,12 @@ export class SessionStore {
 
   async get(key: string): Promise<SessionMapEntry | undefined> {
     await this.#ensureLoaded()
+    const entry = this.#entries[key]
+    return entry ? { ...entry } : undefined
+  }
+
+  /** 读取内存中已加载的条目快照（不触发磁盘加载）；供已初始化后的同步状态更新路径使用。 */
+  peek(key: string): SessionMapEntry | undefined {
     const entry = this.#entries[key]
     return entry ? { ...entry } : undefined
   }
