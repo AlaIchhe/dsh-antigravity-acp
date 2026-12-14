@@ -1,9 +1,7 @@
 /**
- * 单个 ACP prompt 回合状态机：session/update → DSH StreamChunk、
+ * 单个 ACP prompt 回合状态机：显式 `TurnPhase` 生命周期、session/update → DSH StreamChunk、
  * MCP 工具 park 聚合、权限路由、用量对账与上游错误通告拦截。
  */
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type {
   ConfigOptionUpdate,
   ContentBlock,
@@ -15,10 +13,15 @@ import type {
   SessionUpdate,
   StopReason,
 } from '@agentclientprotocol/sdk'
-import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
+import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { BridgeParkedCall, BridgeToolResult, McpToolBridge, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
+import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
+import { isRecord } from '../core/guards.js'
+import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
+import { isResourceNotFoundError } from '../protocol/agent-link.js'
+import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
 import {
   describePermissionRequest,
   extractAutoReviewMeta,
@@ -26,24 +29,20 @@ import {
   matchOffloadedMediaRead,
   parsePermissionHandoff,
 } from './permission.js'
-import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
-import { inspectToolArguments, safeKeyNames } from './tool-args.js'
-import { TurnUsageAccounting } from './usage-accounting.js'
+import { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED, classifyUpstreamErrorNotice } from './upstream-errors.js'
 import type { TurnUsageAccountingOptions } from './usage-accounting.js'
+import { TurnUsageAccounting } from './usage-accounting.js'
 
-export const AGY_TURN_ERROR = {
-  NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
-  /** 与 DSH `@deepseek-ai/dsh-llm` 内置 `ABORTED` 故障码对齐。 */
-  ABORTED: 'ABORTED',
-  REFUSED: 'AGY_AGENT_REFUSED',
-  NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
-  EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
-  UPSTREAM_ERROR_NOTICE: 'AGY_UPSTREAM_ERROR_NOTICE',
-  /** 与 DSH `@deepseek-ai/dsh-llm` 的 `QUOTA_EXCEEDED_CODE` 对齐（不在默认重试集合中，且立即触发 `agent/error` disarm `/goal`）。 */
-  QUOTA: 'QUOTA',
-} as const
+export {
+  AGY_TURN_ERROR,
+  AGY_TURN_UNEXPECTED,
+  classifyUpstreamErrorNotice,
+  describeUpstreamErrorNotice,
+  isModelNotFoundErrorText,
+} from './upstream-errors.js'
 
-export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
+/** 显式回合阶段状态机，取代散落的布尔标志组合。 */
+export type TurnPhase = 'idle' | 'streaming' | 'awaiting-tools' | 'settled' | 'terminated'
 
 type FinishChunk = Extract<StreamChunk, { type: 'finish' }>
 
@@ -93,19 +92,18 @@ export class PromptTurn {
   readonly #parked: BridgeParkedCall[] = []
   #settledWaiters: Array<() => void> = []
   readonly #usage: TurnUsageAccounting
+  #phase: TurnPhase = 'idle'
+  #promptStarted = false
+  #promptSettled = false
+  #producerDone = false
   #nextIndex = 0
   #open: OpenBlock | undefined
-  #producerDone = false
-  #roundEnded = false
-  #promptSettled = false
-  #promptStarted = false
   #failure: LlmFailure | undefined
   #aborted = false
   #truncated = false
   #parkTimer: ReturnType<typeof setTimeout> | undefined
   #promptTimer: RequestTimerControl | undefined
   #abortCleanup: (() => void) | undefined
-  #terminated = false
   #hasOutput = false
   #hasDeliveredImage = false
   #nativeRefusals = 0
@@ -118,7 +116,16 @@ export class PromptTurn {
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
     PromptTurnOptions,
-    'onConfigOptions' | 'onUsageUpdate' | 'onTerminate' | 'onPromptSettled' | 'onNativeRefusal' | 'onNativeAutoApproved' | 'onPermissionDiagnostic' | 'onBridgePermission' | 'onOffloadedMediaPermission' | 'onArgumentIssues'
+    | 'onConfigOptions'
+    | 'onUsageUpdate'
+    | 'onTerminate'
+    | 'onPromptSettled'
+    | 'onNativeRefusal'
+    | 'onNativeAutoApproved'
+    | 'onPermissionDiagnostic'
+    | 'onBridgePermission'
+    | 'onOffloadedMediaPermission'
+    | 'onArgumentIssues'
   >
 
   constructor(sessionId: string, options: PromptTurnOptions) {
@@ -134,23 +141,45 @@ export class PromptTurn {
     this.#callbacks = options
   }
 
-  get promptSettled(): boolean { return this.#promptSettled }
-  get promptStarted(): boolean { return this.#promptStarted }
-  get roundEnded(): boolean { return this.#roundEnded }
-  get terminated(): boolean { return this.#terminated }
-  get lastMessageId(): string | undefined { return this.#lastMessageId }
-  get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
+  get phase(): TurnPhase {
+    return this.#phase
+  }
+
+  get promptSettled(): boolean {
+    return this.#promptSettled
+  }
+
+  get promptStarted(): boolean {
+    return this.#promptStarted
+  }
+
+  get roundEnded(): boolean {
+    return this.#phase === 'awaiting-tools' || this.#phase === 'settled' || this.#phase === 'terminated'
+  }
+
+  get terminated(): boolean {
+    return this.#phase === 'terminated'
+  }
+
+  get lastMessageId(): string | undefined {
+    return this.#lastMessageId
+  }
+
+  get parkedCalls(): readonly BridgeParkedCall[] {
+    return this.#parked
+  }
+
   get awaitingToolResults(): boolean {
-    return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
+    return this.#phase === 'awaiting-tools' && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }
 
   noteOtelUsage(sample: OtelUsageSample): boolean {
-    if (sample.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) return false
+    if (sample.sessionId !== this.sessionId || this.terminated || this.#promptSettled) return false
     return this.#usage.noteOtelUsage(sample)
   }
 
   handleSessionUpdate(notification: SessionNotification): void {
-    if (notification.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) return
+    if (notification.sessionId !== this.sessionId || this.terminated || this.#promptSettled) return
     this.#promptTimer?.touch()
     if (notification.update.sessionUpdate === 'usage_update') {
       const update = notification.update as { size?: number; used?: number }
@@ -160,7 +189,7 @@ export class PromptTurn {
       this.#callbacks.onUsageUpdate?.(update.size, update.used)
       return
     }
-    if (this.#roundEnded) {
+    if (this.roundEnded) {
       this.#deferred.push({ kind: 'update', update: notification.update })
       return
     }
@@ -168,13 +197,14 @@ export class PromptTurn {
   }
 
   handleRequestPermission(request: RequestPermissionRequest): RequestPermissionResponse {
-    if (request.sessionId !== this.sessionId || this.#terminated || this.#promptSettled) {
+    if (request.sessionId !== this.sessionId || this.terminated || this.#promptSettled) {
       this.#reportPermissionDiagnostic(request)
       return { outcome: { outcome: 'cancelled' } }
     }
     this.#promptTimer?.touch()
-    const rejection = request.options.find((option) => option.kind === 'reject_once')
-      ?? request.options.find((option) => option.kind === 'reject_always')
+    const rejection =
+      request.options.find((option) => option.kind === 'reject_once') ??
+      request.options.find((option) => option.kind === 'reject_always')
     const handoff = parsePermissionHandoff(request, {
       sessionId: this.sessionId,
       serverName: BRIDGE_MCP_SERVER_NAME,
@@ -209,12 +239,12 @@ export class PromptTurn {
   }
 
   handleUnexpectedNativeRequest(method: string): void {
-    if (this.#terminated || this.#promptSettled) return
+    if (this.terminated || this.#promptSettled) return
     this.#recordNativeRefusal('request', method)
   }
 
   handleParkedCall(call: BridgeParkedCall): void {
-    if (this.#terminated || this.#promptSettled) return
+    if (this.terminated || this.#promptSettled) return
     this.#promptTimer?.touch()
     if (this.#oneShot) {
       this.#fail({
@@ -223,7 +253,7 @@ export class PromptTurn {
       })
       return
     }
-    if (this.#roundEnded) {
+    if (this.roundEnded) {
       this.#deferred.push({ kind: 'call', call })
       return
     }
@@ -232,21 +262,24 @@ export class PromptTurn {
 
   startPrompt(prompt: PromptContent, signal?: AbortSignal): void {
     this.#promptStarted = true
+    if (this.#phase === 'idle') this.#phase = 'streaming'
     if (signal) this.#attachAbort(signal)
-    if (this.#terminated) return
+    if (this.terminated) return
     const response = this.#link.prompt(
       { sessionId: this.sessionId, prompt },
       {
         timeoutMs: this.#promptTimeoutMs,
-        onTimerControl: (control) => { this.#promptTimer = control },
+        onTimerControl: (control) => {
+          this.#promptTimer = control
+        },
       },
     )
     void this.#drive(response)
   }
 
   resume(signal?: AbortSignal): void {
-    if (this.#terminated) return
-    this.#roundEnded = false
+    if (this.terminated) return
+    this.#phase = 'streaming'
     this.#producerDone = false
     this.#nextIndex = 0
     this.#open = undefined
@@ -266,7 +299,7 @@ export class PromptTurn {
     const deferred = this.#deferred
     this.#deferred = []
     for (const item of deferred) {
-      if (this.#roundEnded || this.#terminated) {
+      if (this.roundEnded || this.terminated) {
         this.#deferred.push(item)
         continue
       }
@@ -289,7 +322,7 @@ export class PromptTurn {
   }
 
   abort(reason: string): void {
-    if (this.#terminated) return
+    if (this.terminated) return
     this.#aborted = true
     this.#fail({ code: AGY_TURN_ERROR.ABORTED, message: reason })
   }
@@ -318,9 +351,9 @@ export class PromptTurn {
     this.#abortCleanup = undefined
   }
 
-  finishRound(usage?: TokenUsage): void {
-    if (this.#roundEnded) return
-    this.#roundEnded = true
+  finishRound(usage?: TokenUsage, terminating = false): void {
+    if (this.roundEnded) return
+    this.#phase = terminating ? 'terminated' : this.#promptSettled ? 'settled' : 'awaiting-tools'
     this.closeOpenBlock()
     if (usage) this.#push({ type: 'usage', usage })
     this.#push({ type: 'finish', reason: this.#resolveFinish() })
@@ -328,7 +361,7 @@ export class PromptTurn {
     this.#wake()
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     this.#parkTimer = undefined
-    if (this.#promptSettled) this.dispose()
+    if (this.#promptSettled || terminating) this.dispose()
     else if (this.awaitingToolResults) this.#promptTimer?.pause()
   }
 
@@ -349,6 +382,7 @@ export class PromptTurn {
       this.#parkTimer = undefined
       this.finishRound(this.#usage.emitIntermediateStep())
     }, this.#parkSettleMs)
+    this.#parkTimer.unref?.()
   }
 
   #recordNativeRefusal(kind: 'permission' | 'request', detail: string): void {
@@ -357,11 +391,13 @@ export class PromptTurn {
   }
 
   #reportPermissionDiagnostic(request: RequestPermissionRequest): void {
-    this.#callbacks.onPermissionDiagnostic?.(describePermissionRequest(request, {
-      sessionId: this.sessionId,
-      serverName: BRIDGE_MCP_SERVER_NAME,
-      toolNames: this.#bridge.exposedToolNames(this.bridgeOwner),
-    }))
+    this.#callbacks.onPermissionDiagnostic?.(
+      describePermissionRequest(request, {
+        sessionId: this.sessionId,
+        serverName: BRIDGE_MCP_SERVER_NAME,
+        toolNames: this.#bridge.exposedToolNames(this.bridgeOwner),
+      }),
+    )
   }
 
   #reportArgumentIssues(handoff: { name: string; arguments: string }): void {
@@ -369,7 +405,11 @@ export class PromptTurn {
     const tool = this.#bridge.exposedToolSchemas(this.bridgeOwner).find((item) => item.name === handoff.name)
     if (!tool) return
     let args: unknown
-    try { args = JSON.parse(handoff.arguments) } catch { return }
+    try {
+      args = JSON.parse(handoff.arguments)
+    } catch {
+      return
+    }
     const { missing, unknown } = inspectToolArguments(tool, args)
     if (missing.length === 0 && unknown.length === 0) return
     this.#callbacks.onArgumentIssues({
@@ -388,12 +428,18 @@ export class PromptTurn {
     } catch (error) {
       this.#markPromptSettled()
       const resourceNotFound = isResourceNotFoundError(error)
-      this.#fail({
-        code: readErrorCode(error),
-        message: resourceNotFound
-          ? '远端 ACP 会话已不存在或被清理（-32002），请重试以新建会话继续'
-          : (error instanceof Error ? error.message : String(error)),
-      }, false, resourceNotFound)
+      this.#fail(
+        {
+          code: readErrorCode(error),
+          message: resourceNotFound
+            ? '远端 ACP 会话已不存在或被清理（-32002），请重试以新建会话继续'
+            : error instanceof Error
+              ? error.message
+              : String(error),
+        },
+        false,
+        resourceNotFound,
+      )
     }
   }
 
@@ -414,16 +460,22 @@ export class PromptTurn {
     }
     if (response.stopReason === 'end_turn' && !this.#hasOutput) {
       if (this.#nativeRefusals > 0) {
-        this.#fail({
-          code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
-          message: `Antigravity ACP 本轮因拒绝了 ${this.#nativeRefusals} 次非预期原生能力或未识别工具权限请求而空结束回合`,
-        }, true)
+        this.#fail(
+          {
+            code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
+            message: `Antigravity ACP 本轮因拒绝了 ${this.#nativeRefusals} 次非预期原生能力或未识别工具权限请求而空结束回合`,
+          },
+          true,
+        )
         return
       }
-      this.#fail({
-        code: AGY_TURN_ERROR.EMPTY_RESPONSE,
-        message: 'Antigravity ACP 已结束回合，但没有返回可见文本或工具调用；本次不是成功回复',
-      }, true)
+      this.#fail(
+        {
+          code: AGY_TURN_ERROR.EMPTY_RESPONSE,
+          message: 'Antigravity ACP 已结束回合，但没有返回可见文本或工具调用；本次不是成功回复',
+        },
+        true,
+      )
       return
     }
     if (response.stopReason === 'end_turn') {
@@ -444,7 +496,10 @@ export class PromptTurn {
       case 'refusal':
         return { code: AGY_TURN_ERROR.REFUSED, message: 'Antigravity ACP agent 拒绝了本轮请求（stopReason=refusal）' }
       case 'cancelled':
-        return { code: AGY_TURN_UNEXPECTED, message: 'Antigravity ACP agent 在未收到调用方 abort 的情况下取消了本轮（stopReason=cancelled）' }
+        return {
+          code: AGY_TURN_UNEXPECTED,
+          message: 'Antigravity ACP agent 在未收到调用方 abort 的情况下取消了本轮（stopReason=cancelled）',
+        }
       case 'max_tokens':
       case 'max_turn_requests':
         this.#truncated = true
@@ -457,10 +512,10 @@ export class PromptTurn {
   #fail(failure: LlmFailure, clean = false, resourceNotFound = false): void {
     if (this.#failure) return
     this.#failure = failure
-    this.finishRound()
+    this.finishRound(undefined, true)
     this.dispose()
     this.#deferred = []
-    this.#terminated = true
+    this.#phase = 'terminated'
     if (this.#promptStarted && !this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
     this.#callbacks.onTerminate(failure.message, {
       ...(clean ? { clean: true } : {}),
@@ -471,9 +526,7 @@ export class PromptTurn {
 
   #resolveFinish(): FinishChunk['reason'] {
     if (this.#failure) {
-      return this.#aborted
-        ? { kind: 'aborted', failure: this.#failure }
-        : { kind: 'error', failure: this.#failure }
+      return this.#aborted ? { kind: 'aborted', failure: this.#failure } : { kind: 'error', failure: this.#failure }
     }
     if (this.#parked.some((call) => this.#bridge.hasPending(call.callId))) return { kind: 'tool-calls' }
     if (this.#truncated) return { kind: 'max-tokens' }
@@ -495,22 +548,22 @@ export class PromptTurn {
       }
       case 'tool_call':
       case 'tool_call_update': {
-        const toolCallId = 'toolCallId' in update && typeof update.toolCallId === 'string'
-          ? update.toolCallId
-          : undefined
+        const toolCallId =
+          'toolCallId' in update && typeof update.toolCallId === 'string' ? update.toolCallId : undefined
         if (update.sessionUpdate === 'tool_call') {
           const autoReview = extractAutoReviewMeta((update as { _meta?: unknown })._meta)
           if (
-            autoReview
-            && !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME)
-            && autoReview.escalated !== true
-            && !/(escalat|ask|deny|reject)/i.test(autoReview.decision ?? '')
+            autoReview &&
+            !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME) &&
+            autoReview.escalated !== true &&
+            !/(escalat|ask|deny|reject)/i.test(autoReview.decision ?? '')
           ) {
-            const toolName = 'name' in update && typeof update.name === 'string'
-              ? update.name
-              : 'title' in update && typeof update.title === 'string'
-                ? update.title
-                : undefined
+            const toolName =
+              'name' in update && typeof update.name === 'string'
+                ? update.name
+                : 'title' in update && typeof update.title === 'string'
+                  ? update.title
+                  : undefined
             this.#callbacks.onNativeAutoApproved?.({
               ...(toolCallId ? { toolCallId } : {}),
               ...(toolName ? { toolName } : {}),
@@ -529,7 +582,7 @@ export class PromptTurn {
   }
 
   #appendText(blockType: 'text' | 'reasoning', messageId: string | undefined, content: unknown): void {
-    if (content && typeof content === 'object' && 'type' in content && content.type !== 'text') {
+    if (isRecord(content) && 'type' in content && content.type !== 'text') {
       this.#fail({ code: 'UNSUPPORTED_CONTENT', message: 'ACP 返回了当前 DSH 输出通道尚不能保存的非文本内容' })
       return
     }
@@ -548,9 +601,11 @@ export class PromptTurn {
       this.#push({ type: 'block-start', index: this.#open.index, blockType })
     }
     this.#open.parts.push(text)
-    this.#push(blockType === 'text'
-      ? { type: 'text-delta', index: this.#open.index, text }
-      : { type: 'reasoning-delta', index: this.#open.index, text })
+    this.#push(
+      blockType === 'text'
+        ? { type: 'text-delta', index: this.#open.index, text }
+        : { type: 'reasoning-delta', index: this.#open.index, text },
+    )
   }
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
@@ -589,124 +644,15 @@ export class PromptTurn {
   }
 }
 
-export function isModelNotFoundErrorText(text: string): boolean {
-  return /unknown model key\s+\S+\s*:\s*model not found|Unknown model ID\b/i.test(text)
-}
-
-function clipNoticeDetail(raw: string): string {
-  const trimmed = raw.trim()
-  return trimmed.length > 200 ? `${trimmed.slice(0, 200)}…` : trimmed
-}
-
-/**
- * 识别 `agy acp` 的 `sendStepUpdatesForGen` 以 `\n⚠ %s\n` 正文 + `stopReason: "end_turn"`
- * 透出的上游错误通告，返回结构化 `LlmFailure`：
- * - 额度/积分耗尽类通告统一归类到 DSH 标准 `QUOTA` 码（不触发默认重试，且立刻经 `agent/error` disarm `/goal`）；
- * - 验证、封禁/账单、模型不可用、执行器报错、高流量过载及标准 `STATUS (code NNN):` 通告归类到 `AGY_UPSTREAM_ERROR_NOTICE`。
- */
-export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean): LlmFailure | undefined {
-  if (toolCallSeen) return undefined
-  if (/^\s*⚠\s*Verification Required\s*$/i.test(text)) {
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: '上游返回了「⚠ Verification Required」，当前 Google 账号需要完成验证后才能继续对话；请在设置页点击刷新额度获取验证链接，或直接在浏览器完成账号验证后重试',
-    }
-  }
-  const fiveHourMatch = /^\s*⚠\s*(5-hour\s+(?:third-party\s+)?usage\s+limit\s+reached[^\n]*?)\s*$/i.exec(text)
-  if (fiveHourMatch !== null) {
-    const detail = clipNoticeDetail(fiveHourMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.QUOTA,
-      message: `上游返回了「${detail}」，当前模型已触及 5 小时滚动额度上限；请稍后重试或切换其它模型`,
-    }
-  }
-  const quotaExplicitMatch = /^\s*⚠\s*((?:individual\s+quota\s+reached|(?:model\s+)?(?:quota|usage)\s+limit\s+reached|you\s+have\s+exhausted\s+your\s+quota|out\s+of\s+ai\s+credits|organization\s+prepaid\s+ai\s+credits\b)[^\n]*?)\s*$/i.exec(text)
-  if (quotaExplicitMatch !== null) {
-    const detail = clipNoticeDetail(quotaExplicitMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.QUOTA,
-      message: `上游返回了额度耗尽通告（${detail}），当前账号或模型可用额度已耗尽；请等待重置、切换其它模型或升级套餐后再继续`,
-    }
-  }
-  if (/^\s*⚠?\s*The requested model was not found,\s*or your project does not have access to it\.?\s*$/i.test(text)) {
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: '上游返回了模型不可用错误（The requested model was not found, or your project does not have access to it）：当前账号或项目无法访问所选模型，请刷新模型目录或切换其它模型',
-    }
-  }
-  const billingOrSuspendedMatch = /^\s*⚠\s+([^\n]*(?:account\s+(?:has been\s+)?(?:suspended|disabled)|billing|terms of service|appeal)[^\n]*)$/im.exec(text)
-  if (billingOrSuspendedMatch !== null) {
-    const detail = clipNoticeDetail(billingOrSuspendedMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游返回了账号/账单拦截通告（HTTP 403）：${detail}。请按上游提示核实账号状态或账单设置后重试`,
-    }
-  }
-  const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*$/i.exec(text)
-  if (executorMatch !== null) {
-    const rawDetail = executorMatch[1] ?? ''
-    const detail = clipNoticeDetail(rawDetail)
-    if (isModelNotFoundErrorText(rawDetail)) {
-      return {
-        code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-        message: `上游执行器报错（${detail}）：常驻 ACP 进程的模型目录缓存短暂缺失当前模型，本步未产生有效回复；请稍后重试或新开会话`,
-      }
-    }
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游执行器报错并结束了本轮，正文只有这条通告：${detail}`
-        + ' 上游失败被 agent 当成正文返回，本轮没有任何产出；请稍后重试',
-    }
-  }
-  const statusMatch = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
-  if (statusMatch !== null) {
-    const status = statusMatch[1] ?? ''
-    const code = statusMatch[2] ?? ''
-    const rawDetail = statusMatch[3] ?? ''
-    const detail = clipNoticeDetail(rawDetail)
-    const isQuotaStatus = status === 'RESOURCE_EXHAUSTED'
-      && /\b(?:quota|usage\s+limit|ai\s+credits?|resets?\s+in)\b/i.test(rawDetail)
-    return {
-      code: isQuotaStatus ? AGY_TURN_ERROR.QUOTA : AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游以 ${status} (HTTP ${code}) 结束了本轮，正文只有这条通告：${detail}`
-        + ' 上游失败被 agent 当成正文返回，本轮没有任何产出；先检查本轮注入的指令或稍后重试',
-    }
-  }
-  // 泛化单行 `⚠ ...` 额度/积分耗尽兜底（防上游调整文案再次漏判导致 /goal 死循环空转）
-  const genericQuotaMatch = /^\s*⚠\s+([^\n]*(?:\b(?:quota|ai\s+credits?)\b[^\n]*(?:reached|exhausted|exceeded|empty|depleted|resets?\s+in)|\b(?:reached|exhausted|exceeded)\b[^\n]*\b(?:quota|usage\s+limit|ai\s+credits?)\b)[^\n]*?)\s*$/i.exec(text)
-  if (genericQuotaMatch !== null) {
-    const detail = clipNoticeDetail(genericQuotaMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.QUOTA,
-      message: `上游返回了额度耗尽通告（${detail}），当前账号或模型可用额度已耗尽；请等待重置、切换其它模型或升级套餐后再继续`,
-    }
-  }
-  // 单行 `⚠ ...` 高流量/服务过载通告
-  const overloadMatch = /^\s*⚠\s+([^\n]*(?:experiencing\s+high\s+traffic|temporarily\s+unavailable|servers?\s+(?:are\s+)?overloaded)[^\n]*?)\s*$/i.exec(text)
-  if (overloadMatch !== null) {
-    const detail = clipNoticeDetail(overloadMatch[1] ?? '')
-    return {
-      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游返回了服务繁忙/过载通告（${detail}），本轮未产生有效回复；请稍后重试`,
-    }
-  }
-  return undefined
-}
-
-export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
-  return classifyUpstreamErrorNotice(text, toolCallSeen)?.message
-}
-
 function readErrorCode(error: unknown): string {
-  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') return error.code
+  if (isRecord(error) && typeof error.code === 'string') return error.code
   return AGY_TURN_UNEXPECTED
 }
 
 function renderContentText(content: unknown): string | undefined {
   if (typeof content === 'string') return content
-  if (content && typeof content === 'object' && 'type' in content) {
-    const block = content as { type: string; text?: unknown }
-    if (block.type === 'text' && typeof block.text === 'string') return block.text
+  if (isRecord(content) && content.type === 'text' && typeof content.text === 'string') {
+    return content.text
   }
   return undefined
 }

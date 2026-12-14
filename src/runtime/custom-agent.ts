@@ -17,9 +17,9 @@
  *   `{"decision":"deny"}` hook（上游 `CompileToolMatcher` 自动加 `\A(?:...)\z` 全串锚定，
  *   不会误伤 `mcp_dsh-tools_*` 桥工具）。
  */
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { writeAtomicText } from '../storage/atomic-json.js'
+import { writeAtomicIfChanged } from '../storage/atomic-fs.js'
 import { resolveCacheDir } from './binary.js'
 
 export const MANAGED_CUSTOM_AGENT_NAME = 'dsh-bridge'
@@ -54,15 +54,10 @@ export const MANAGED_DENY_NATIVE_HOOK_SCRIPT =
  * - Windows（win32）：双引号包裹且不把普通路径分隔符 `\` 或 UNC `\\server\share\node.exe` 翻倍，
  *   仅去除控制字符并按 Windows 规则转义引号前及尾部的反斜杠。
  */
-export function quoteShellExecutable(
-  execPath: string,
-  platform: NodeJS.Platform = process.platform,
-): string {
+export function quoteShellExecutable(execPath: string, platform: NodeJS.Platform = process.platform): string {
   const sanitized = execPath.replace(/[\0\r\n]/g, '')
   if (platform === 'win32') {
-    const escaped = sanitized
-      .replace(/(\\*)"/g, '$1$1\\"')
-      .replace(/(\\+)$/, '$1$1')
+    const escaped = sanitized.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')
     return `"${escaped}"`
   }
   return `'${sanitized.replace(/'/g, "'\\''")}'`
@@ -117,13 +112,6 @@ export interface ManagedCustomAgentProfile {
   readonly denyHookScriptFile: string
 }
 
-async function writeIfChanged(filePath: string, content: string): Promise<void> {
-  const existing = await readFile(filePath, 'utf8').catch(() => undefined)
-  if (existing !== content) {
-    await writeAtomicText(filePath, content, 0o600)
-  }
-}
-
 /**
  * 幂等准备插件托管的最小 `agent.md` 与 `PreToolUse` `force_ask` hook：
  * - 位于 `<cacheDir>/managed-agent/.agents/` 下（目录权限 0700）；
@@ -132,6 +120,7 @@ async function writeIfChanged(filePath: string, content: string): Promise<void> 
 export async function ensureManagedCustomAgent(
   cacheDir: string = resolveCacheDir(),
   nodeExecutable: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<ManagedCustomAgentProfile> {
   const rootDir = join(cacheDir, MANAGED_CUSTOM_AGENT_DIRNAME)
   const dotAgentsDir = join(rootDir, '.agents')
@@ -144,10 +133,10 @@ export async function ensureManagedCustomAgent(
 
   await mkdir(agentDir, { recursive: true, mode: 0o700 })
   await mkdir(hooksDir, { recursive: true, mode: 0o700 })
-  await writeIfChanged(hookScriptFile, MANAGED_FORCE_ASK_HOOK_SCRIPT)
-  await writeIfChanged(denyHookScriptFile, MANAGED_DENY_NATIVE_HOOK_SCRIPT)
-  await writeIfChanged(hooksFile, buildManagedHooksJson(nodeExecutable))
-  await writeIfChanged(agentFile, MANAGED_CUSTOM_AGENT_MARKDOWN)
+  await writeAtomicIfChanged(hookScriptFile, MANAGED_FORCE_ASK_HOOK_SCRIPT, 0o600)
+  await writeAtomicIfChanged(denyHookScriptFile, MANAGED_DENY_NATIVE_HOOK_SCRIPT, 0o600)
+  await writeAtomicIfChanged(hooksFile, buildManagedHooksJson(nodeExecutable, platform), 0o600)
+  await writeAtomicIfChanged(agentFile, MANAGED_CUSTOM_AGENT_MARKDOWN, 0o600)
 
   return {
     rootDir,

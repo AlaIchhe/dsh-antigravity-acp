@@ -1,33 +1,29 @@
 /**
- * 额度展示与输入框旁额度药丸（基于 dsh-provider-ui 0.3.0 统一组件）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.0.1`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
- * - 额度药丸通过 DSH 0.3.0 标准槽位钩子 `useDocumentPortal` / `useDocumentViewport` 弹出 popover，
- *   查看全部额度组与手动刷新。
+ * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
+ *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`。
  */
+
+import { ComposerQuotaPill, KeyValueRow, Notice, QuotaProgressBar, resolveQuotaTone, Stack } from 'dsh-provider-ui'
 import React from 'react'
-import { ComposerQuotaPill, KeyValueRow, Notice, QuotaProgressBar, resolveQuotaTone } from 'dsh-provider-ui'
-import type { DocumentPortalComponent, DocumentViewport } from 'dsh-provider-ui'
 import {
+  type GroupedQuotaEntry,
   groupedQuotas as groupQuotaEntries,
-  matchQuotaGroupForModel,
   modelDisplayGroup,
   resolveQuotaGroupForModel,
 } from '../shared/model-groups.js'
-import type { GroupedQuotaEntry, QuotaGroupMatch } from '../shared/model-groups.js'
-import { PROVIDER_ID, SETTINGS_ENTRY_ID, matchSettingsNamespace } from '../shared/rpc-contract.js'
-import type { QuotaBucket, QuotaSnapshot, SettingsNamespaceLike } from '../shared/rpc-contract.js'
-import { createStaticTranslator, useClientTranslator } from './i18n.js'
-import type { ClientLocaleServiceLike, TranslateFn } from './i18n.js'
-import { unwrapEnvelope } from './remote.js'
+import { PROVIDER_ID, type QuotaBucket, type QuotaSnapshot } from '../shared/rpc-contract.js'
+import { mergeQuotaUpdate, useComposerQuotaVisibility, useQuotaSnapshot } from './hooks.js'
+import { type ClientLocaleServiceLike, createStaticTranslator, type TranslateFn, useClientTranslator } from './i18n.js'
 import type { AntigravityClientApi, ClientContextLike } from './remote.js'
 
 const POLL_INTERVAL_MS = 300_000
 const DEFAULT_T = createStaticTranslator('zh')
 const SAFE_VERIFICATION_PREFIX = 'https://accounts.google.com/v3/signin/continue?'
 
-export { matchQuotaGroupForModel, resolveQuotaGroupForModel }
-export type { GroupedQuotaEntry, QuotaGroupMatch }
+export { mergeQuotaUpdate }
 
 export function bucketPercentage(bucket: QuotaBucket): number | undefined {
   if (typeof bucket.remainingPct === 'number' && Number.isFinite(bucket.remainingPct)) {
@@ -40,7 +36,11 @@ export function bucketPercentage(bucket: QuotaBucket): number | undefined {
 }
 
 export function bucketRemainingAmount(bucket: QuotaBucket): number | undefined {
-  if (typeof bucket.remainingAmount === 'number' && Number.isFinite(bucket.remainingAmount) && bucket.remainingAmount >= 0) {
+  if (
+    typeof bucket.remainingAmount === 'number' &&
+    Number.isFinite(bucket.remainingAmount) &&
+    bucket.remainingAmount >= 0
+  ) {
     return bucket.remainingAmount
   }
   return undefined
@@ -76,111 +76,109 @@ function resetCountdown(resetTime: string | undefined, t: TranslateFn): string {
   if (minutes < 60) return t('quota.resetMin', { m: minutes })
   const hours = Math.floor(minutes / 60)
   const remMin = minutes % 60
-  if (hours < 24) return remMin > 0 ? t('quota.resetHourMin', { h: hours, m: remMin }) : t('quota.resetHour', { h: hours })
+  if (hours < 24)
+    return remMin > 0 ? t('quota.resetHourMin', { h: hours, m: remMin }) : t('quota.resetHour', { h: hours })
   const days = Math.floor(hours / 24)
   return t('quota.resetDayHour', { d: days, h: hours % 24 })
 }
 
-/**
- * 将后端返回的额度组按预设家族聚合，同时保留未命中预设家族的原始组（绝不静默丢弃）。
- */
-export function groupedQuotas(
-  data: QuotaSnapshot | null | undefined,
-  t: TranslateFn = DEFAULT_T,
-): GroupedQuotaEntry[] {
+export function groupedQuotas(data: QuotaSnapshot | null | undefined, t: TranslateFn = DEFAULT_T): GroupedQuotaEntry[] {
   return groupQuotaEntries(data, t('quota.otherGroup'))
 }
 
-/**
- * SWR 合并额度更新：新快照成功时完整替换；刷新失败但已有上次成功数据时，保留原有额度分组与进度条，
- * 仅附带错误提示，避免偶发抖动把界面清空成空白报错。
- */
-export function mergeQuotaUpdate(prev: QuotaSnapshot | null, next: QuotaSnapshot): QuotaSnapshot {
-  if (next.status === 'ok') return next
-  if (prev && prev.status === 'ok' && prev.groups.length > 0) {
-    return {
-      ...prev,
-      ...(next.error ? { error: next.error } : {}),
-    }
-  }
-  return next
+function isSafeVerificationUrl(url: string | undefined): url is string {
+  return typeof url === 'string' && url.startsWith(SAFE_VERIFICATION_PREFIX)
 }
 
-export function QuotaDetails({
-  data,
-  t = DEFAULT_T,
-}: {
-  data: QuotaSnapshot | null
-  t?: TranslateFn
-}) {
-  const groups = groupedQuotas(data, t)
-  const verificationUrl = data?.error?.verificationUrl?.startsWith(SAFE_VERIFICATION_PREFIX)
-    ? data.error.verificationUrl
-    : undefined
+function QuotaErrorNotice({ error, t }: { error: NonNullable<QuotaSnapshot['error']>; t: TranslateFn }) {
   return (
-    <div style={{ display: 'grid', gap: '10px' }}>
-      {data?.error?.message ? (
-        <Notice kind="error">
-          <div style={{ display: 'grid', gap: '6px' }}>
-            <span>{data.error.message}</span>
-            {verificationUrl ? (
-              <a
-                href={verificationUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{ fontWeight: 600, textDecoration: 'underline' }}
-              >
-                {t('quota.openVerification')}
-              </a>
-            ) : null}
-          </div>
-        </Notice>
-      ) : null}
-      {groups.length > 0 ? (
-        groups.map((group) => (
-          <section key={group.key} aria-label={group.name} style={{ display: 'grid', gap: '6px' }}>
-            <strong style={{ fontSize: '12px' }}>{group.name}</strong>
-            {group.buckets.length > 0 ? (
-              <div style={{ display: 'grid', gap: '6px' }}>
-                {group.buckets.map((bucket, idx) => {
-                  const pct = bucketPercentage(bucket)
-                  const amount = bucketRemainingAmount(bucket)
-                  const value = formatBucketValue(bucket, t)
-                  const showBar = pct !== undefined || bucket.disabled || amount === undefined
-                  return (
-                    <div key={`${group.key}-${idx}`} style={{ display: 'grid', gap: '3px' }}>
-                      <KeyValueRow label={windowLabel(bucket, t)} value={value} />
-                      {showBar ? (
-                        <QuotaProgressBar
-                          pct={pct}
-                          disabled={bucket.disabled}
-                          label={`${group.name} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`}
-                        />
-                      ) : null}
-                      {bucket.resetTime || bucket.disabled ? (
-                        <div className="dpui-field-desc">
-                          {bucket.disabled ? (bucket.description ?? t('quota.disabledWindow')) : resetCountdown(bucket.resetTime, t)}
-                        </div>
-                      ) : null}
-                    </div>
-                  )
-                })}
-              </div>
-            ) : (
-              <span className="dpui-field-desc">{t('quota.noBuckets')}</span>
-            )}
-          </section>
-        ))
-      ) : data?.status !== 'error' ? (
-        <span className="dpui-field-desc">{data ? t('quota.noData') : t('quota.loadingQuota')}</span>
-      ) : null}
-    </div>
+    <Notice kind="error">
+      <Stack gap="4px">
+        <span>{error.message}</span>
+        {isSafeVerificationUrl(error.verificationUrl) ? (
+          <a href={error.verificationUrl} target="_blank" rel="noreferrer noopener">
+            {t('quota.openVerification')}
+          </a>
+        ) : null}
+      </Stack>
+    </Notice>
+  )
+}
+
+export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | null | undefined; t?: TranslateFn }) {
+  if (!data) {
+    return <span className="dpui-muted">{t('quota.loadingQuota')}</span>
+  }
+  const groups = groupedQuotas(data, t)
+  if (data.status === 'error' && groups.length === 0) {
+    if (data.error) return <QuotaErrorNotice error={data.error} t={t} />
+    return <Notice kind="error">{t('quota.readFailed')}</Notice>
+  }
+  if (groups.length === 0) {
+    return <span className="dpui-muted">{t('quota.noData')}</span>
+  }
+  return (
+    <Stack gap="10px">
+      {data.status === 'error' && data.error ? <QuotaErrorNotice error={data.error} t={t} /> : null}
+      {groups.map((group) => (
+        <Stack key={group.key} gap="4px">
+          <strong className="dpui-field-label">{group.name}</strong>
+          {group.description ? <span className="dpui-field-desc">{group.description}</span> : null}
+          {group.buckets.length === 0 ? (
+            <span className="dpui-field-desc">{t('quota.noBuckets')}</span>
+          ) : (
+            group.buckets.map((bucket) => {
+              const pct = bucketPercentage(bucket)
+              const amount = bucketRemainingAmount(bucket)
+              const countdown = resetCountdown(bucket.resetTime, t)
+              const valueText = formatBucketValue(bucket, t)
+              if (pct === undefined && !bucket.disabled && amount !== undefined) {
+                return (
+                  <KeyValueRow
+                    key={`${group.key}:${bucket.name}`}
+                    label={windowLabel(bucket, t)}
+                    value={countdown ? `${valueText} · ${countdown}` : valueText}
+                  />
+                )
+              }
+              return (
+                <QuotaProgressBar
+                  key={`${group.key}:${bucket.name}`}
+                  size="sm"
+                  label={windowLabel(bucket, t)}
+                  valueText={valueText}
+                  subtitle={bucket.disabled ? t('quota.disabledWindow') : countdown || undefined}
+                  percent={pct ?? null}
+                  disabled={bucket.disabled}
+                />
+              )
+            })
+          )}
+        </Stack>
+      ))}
+    </Stack>
   )
 }
 
 export interface ModelDirectoryStoreLike {
+  getState(): { selected?: { provider?: string; model?: string } }
   subscribe(listener: () => void): () => void
-  getSnapshot(): { current?: { provider?: string; model?: string } } | undefined
+}
+
+function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string; model?: string } {
+  const [selected, setSelected] = React.useState<{ provider?: string; model?: string }>(
+    () => store?.getState()?.selected ?? {},
+  )
+  React.useEffect(() => {
+    if (!store) return
+    const sync = (): void => {
+      const next = store.getState()?.selected ?? {}
+      setSelected((prev) => (prev.provider === next.provider && prev.model === next.model ? prev : next))
+    }
+    sync()
+    return store.subscribe(sync)
+  }, [store])
+  return selected
 }
 
 export function AgYQuotaPill({
@@ -188,137 +186,21 @@ export function AgYQuotaPill({
   api,
   remote,
   locale,
-  useDocumentPortal,
-  useDocumentViewport,
 }: {
-  store: ModelDirectoryStoreLike
+  store?: ModelDirectoryStoreLike
   api: AntigravityClientApi
   remote?: ClientContextLike['remote']
   locale?: ClientLocaleServiceLike
-  useDocumentPortal?: () => DocumentPortalComponent
-  useDocumentViewport?: () => DocumentViewport
 }) {
-  const DocumentPortal = useDocumentPortal?.()
-  const viewport = useDocumentViewport?.()
   const t = useClientTranslator(locale)
-  const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
-  const isAcp = snapshot?.current?.provider === PROVIDER_ID
-  const model = snapshot?.current?.model
-  const [pillEnabled, setPillEnabled] = React.useState<boolean | null>(() => {
-    const cached = api.getComposerQuotaVisible()
-    if (cached !== undefined) return cached
-    return typeof remote?.settings?.describe === 'function' ? null : true
+  const { provider, model } = useSelectedModel(store)
+  const isAcp = provider === PROVIDER_ID
+  const pillEnabled = useComposerQuotaVisibility(remote, api, isAcp)
+  const { data, refreshing, refresh } = useQuotaSnapshot({
+    api,
+    enabled: isAcp && pillEnabled === true,
+    pollIntervalMs: POLL_INTERVAL_MS,
   })
-  const [data, setData] = React.useState<QuotaSnapshot | null>(() => api.getCachedCurrentQuota())
-  const [refreshing, setRefreshing] = React.useState(false)
-  const loadRef = React.useRef<((force: boolean) => Promise<void>) | undefined>(undefined)
-
-  // 同步「显示输入框额度药丸」热更新开关；未读取到前不触发药丸渲染与轮询，关闭后立即停止后台定时器。
-  React.useEffect(() => {
-    let alive = true
-    let syncSeq = 0
-    const offLocal = api.subscribeComposerQuotaVisible((visible) => {
-      // 本地保存已确认最新状态：递增 syncSeq 使早先在途的 settings.describe() 失效，防止乱序回写旧值。
-      syncSeq += 1
-      if (alive) setPillEnabled(visible)
-    })
-    const syncFromSettings = async () => {
-      const seq = ++syncSeq
-      if (typeof remote?.settings?.describe !== 'function') {
-        if (alive && seq === syncSeq) setPillEnabled(true)
-        return
-      }
-      try {
-        const doc = unwrapEnvelope(await remote.settings.describe()) as {
-          namespaces?: SettingsNamespaceLike[]
-        } | undefined
-        if (!alive || seq !== syncSeq) return
-        const ns = matchSettingsNamespace(doc?.namespaces)
-        const visible = ns?.value?.showComposerQuota !== false
-        api.setComposerQuotaVisible(visible)
-        setPillEnabled(visible)
-      } catch {
-        // 设置接口瞬时异常时回退默认显示，避免误隐藏。
-        if (alive && seq === syncSeq) setPillEnabled((prev) => (prev === null ? true : prev))
-      }
-    }
-    void syncFromSettings()
-    const offSettings = remote?.$on?.('settings/document-updated', (ns) => {
-      if (!ns || ns === SETTINGS_ENTRY_ID || ns.endsWith(`:${SETTINGS_ENTRY_ID}`)) {
-        void syncFromSettings()
-      }
-    })
-    return () => {
-      alive = false
-      offLocal()
-      if (typeof offSettings === 'function') offSettings()
-    }
-  }, [api, remote])
-
-  // 同账号下切模型不重发 RPC：单次快照已含所有额度组，仅前端切换展示分组。
-  React.useEffect(() => {
-    if (!isAcp || pillEnabled !== true) return
-    let alive = true
-    let lastAttemptAt = 0
-    let loadSeq = 0
-    const cached = api.getCachedCurrentQuota()
-    setData(cached)
-    const load = async (force: boolean) => {
-      const seq = ++loadSeq
-      lastAttemptAt = Date.now()
-      if (alive && force) setRefreshing(true)
-      try {
-        const value = await api.readCurrentQuota({ force })
-        if (alive && seq === loadSeq) setData((prev) => mergeQuotaUpdate(prev, value))
-      } catch (error) {
-        if (alive && seq === loadSeq) {
-          const failure: QuotaSnapshot = {
-            status: 'error',
-            updatedAt: new Date().toISOString(),
-            groups: [],
-            error: { code: 'request-failed', message: error instanceof Error ? error.message : String(error) },
-          }
-          setData((prev) => mergeQuotaUpdate(prev, failure))
-        }
-      } finally {
-        if (alive && seq === loadSeq) setRefreshing(false)
-      }
-    }
-    const isPageHidden = (): boolean =>
-      typeof document !== 'undefined' && document.visibilityState === 'hidden'
-    loadRef.current = load
-    void load(false)
-    const offQuota = api.subscribeCurrentQuota((next) => { if (alive) setData(next) })
-    const offAccount = api.subscribeAccountChanged(() => {
-      loadSeq += 1
-      if (alive) setRefreshing(false)
-      // 无论新账号有无缓存都要先同步（无缓存时置 null），防止切到未登录账号时药丸继续串显旧账号额度。
-      if (alive) setData(api.getCachedCurrentQuota())
-      void load(false)
-    })
-    const timer = setInterval(() => {
-      if (!isPageHidden()) void load(false)
-    }, POLL_INTERVAL_MS)
-    const onVisibilityChange = () => {
-      if (!isPageHidden() && Date.now() - lastAttemptAt >= POLL_INTERVAL_MS) {
-        void load(false)
-      }
-    }
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', onVisibilityChange)
-    }
-    return () => {
-      alive = false
-      loadRef.current = undefined
-      setRefreshing(false)
-      offQuota()
-      offAccount()
-      clearInterval(timer)
-      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-        document.removeEventListener('visibilitychange', onVisibilityChange)
-      }
-    }
-  }, [api, isAcp, pillEnabled])
 
   if (!isAcp || pillEnabled !== true) return null
 
@@ -332,8 +214,11 @@ export function AgYQuotaPill({
   const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
   const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
   const failed = data?.status === 'error'
-  const familyName = group?.name
-    ?? (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
+  const allDisabled = buckets.length > 0 && buckets.every((b) => b.disabled)
+  const familyName =
+    group?.name ??
+    (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
+
   const value = failed
     ? t('quota.readFailed')
     : !data
@@ -344,7 +229,10 @@ export function AgYQuotaPill({
           ? `${Math.round(worst)}%`
           : worstCount !== undefined
             ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
-            : (buckets.some((b) => b.disabled) ? t('quota.disabled') : t('quota.unknown'))
+            : buckets.some((b) => b.disabled)
+              ? t('quota.disabled')
+              : t('quota.unknown')
+
   const tone = failed
     ? 'error'
     : worst !== undefined
@@ -352,34 +240,28 @@ export function AgYQuotaPill({
       : worstCount !== undefined
         ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
         : resolveQuotaTone(undefined)
+
   const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
-  const label = failed
-    ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `：${data.error.message}` : ''}`
+  const ariaLabel = failed
+    ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `${t('quota.separator')}${data.error.message}` : ''}`
     : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${formatBucketValue(b, t)}`).join(' · ')}` : ''}`
 
   return (
     <ComposerQuotaPill
       className="antigravity-usage-pill"
-      portal={DocumentPortal}
-      viewport={viewport}
-      label={familyName}
-      value={value}
-      ariaLabel={label}
-      title={label}
+      label={`${familyName} · ${value}`}
+      title={data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('quota.popoverTitle')}
+      ariaLabel={ariaLabel}
+      percent={worst ?? (worstCount !== undefined ? (worstCount === 0 ? 0 : 100) : null)}
       tone={tone}
-      miniBars={buckets
-        .filter((bucket) => bucket.disabled || bucketPercentage(bucket) !== undefined)
-        .map((bucket) => ({
-          pct: bucketPercentage(bucket),
-          disabled: bucket.disabled,
-          label: `${familyName} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`,
-        }))}
-      popoverTitle={data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('quota.popoverTitle')}
-      popoverAriaLabel={t('quota.popoverTitle')}
-      onRefresh={() => { void loadRef.current?.(true) }}
+      stale={failed && groups.length > 0}
+      unavailable={failed && groups.length === 0}
+      disabled={allDisabled}
+      onRefresh={() => {
+        void refresh(true)
+      }}
       refreshing={refreshing}
-      refreshLabel={t('quota.refresh')}
-      refreshingLabel={t('accounts.refreshing')}
+      refreshLabel={refreshing ? t('accounts.refreshing') : t('quota.refresh')}
       closeLabel={t('quota.close')}
     >
       <QuotaDetails data={data} t={t} />

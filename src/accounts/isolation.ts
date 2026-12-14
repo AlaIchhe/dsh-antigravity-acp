@@ -10,35 +10,30 @@
  * - 唯一写凭据入口仅限显式「导入 Refresh Token」：仅写入不含 `client_id` / `client_secret`
  *   的过期种子文件，后续换发与校验全部交由官方 `agy` 自身完成。
  */
-import { lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { writeAtomicJson } from '../storage/atomic-json.js'
+import {
+  APP_DATA_DIR_NAME,
+  appDataDirOf,
+  CLI_TOKEN_FILENAME,
+  CLI_TOKEN_SUBPATH,
+  geminiDirOf,
+} from '../runtime/agy-paths.js'
+import { writeAtomicJson, writeAtomicJsonSync } from '../storage/atomic-fs.js'
 
-export const APP_DATA_DIR_NAME = 'antigravity-cli'
-export const CLI_TOKEN_FILENAME = 'antigravity-oauth-token'
-export const CLI_TOKEN_SUBPATH = ['.gemini', APP_DATA_DIR_NAME, CLI_TOKEN_FILENAME] as const
+export { APP_DATA_DIR_NAME, appDataDirOf, CLI_TOKEN_FILENAME, CLI_TOKEN_SUBPATH, geminiDirOf }
+
 export const ISOLATION_UNVERIFIED_FILENAME = '.dsh-isolation-unverified'
 
 const MAX_EMAIL_LEN = 254
 const EMAIL_SHAPE = /^[^\s@<>"',;:]+@[^\s@<>"',;:]+\.[^\s@<>"',;:]+$/
-const LOG_EMAIL_PATTERNS = [
-  /OAuth: authenticated successfully as (\S+)/g,
-  /applyAuthResult: email=([^,\s]+)/g,
-] as const
+const LOG_EMAIL_PATTERNS = [/OAuth: authenticated successfully as (\S+)/g, /applyAuthResult: email=([^,\s]+)/g] as const
 
 export interface StoreFileStat {
   readonly size: number
   readonly mtimeMs: number
   readonly ctimeMs: number
   readonly ino: number
-}
-
-export function geminiDirOf(accountDir: string): string {
-  return join(accountDir, '.gemini')
-}
-
-export function appDataDirOf(accountDir: string): string {
-  return join(accountDir, '.gemini', APP_DATA_DIR_NAME)
 }
 
 export function isolationUnverifiedFileOf(accountDir: string): string {
@@ -67,7 +62,8 @@ export function isIsolationUnverified(accountDir: string): boolean {
 
 export function markIsolationUnverified(accountDir: string): void {
   mkdirSync(accountDir, { recursive: true, mode: 0o700 })
-  writeFileSync(isolationUnverifiedFileOf(accountDir), `${new Date().toISOString()}\n`, { mode: 0o600 })
+  // 使用原子临时文件 + rename 写入，避免目录内存在恶意符号链接时被覆写目标文件。
+  writeAtomicJsonSync(isolationUnverifiedFileOf(accountDir), { unverifiedAt: new Date().toISOString() }, 0o600)
 }
 
 export function clearIsolationUnverified(accountDir: string): void {
@@ -111,11 +107,11 @@ export function hasUpdatedIsolatedStoreFile(
   for (const [name, stat] of after.entries()) {
     const prev = before.get(name)
     if (
-      !prev
-      || prev.size !== stat.size
-      || prev.mtimeMs !== stat.mtimeMs
-      || prev.ctimeMs !== stat.ctimeMs
-      || prev.ino !== stat.ino
+      !prev ||
+      prev.size !== stat.size ||
+      prev.mtimeMs !== stat.mtimeMs ||
+      prev.ctimeMs !== stat.ctimeMs ||
+      prev.ino !== stat.ino
     ) {
       return true
     }
@@ -124,7 +120,7 @@ export function hasUpdatedIsolatedStoreFile(
 }
 
 /**
- * 从官方 `agy acp --log-file` 日志中提取最后一次记录的登录邮箱（不含任何凭据）。
+ * 从官方 `agy acp --login --log-file` 日志中提取最后一次记录的登录邮箱（不含任何凭据）。
  */
 export function emailFromAgyLog(text: string): string | undefined {
   if (typeof text !== 'string' || text.length === 0) return undefined
@@ -148,14 +144,18 @@ export function emailFromAgyLog(text: string): string | undefined {
  */
 export async function writeRefreshTokenSeed(accountDir: string, refreshToken: string): Promise<string> {
   const tokenPath = join(accountDir, ...CLI_TOKEN_SUBPATH)
-  await writeAtomicJson(tokenPath, {
-    token: {
-      access_token: '',
-      token_type: 'Bearer',
-      refresh_token: refreshToken,
-      expiry: '1970-01-01T00:00:00Z',
+  await writeAtomicJson(
+    tokenPath,
+    {
+      token: {
+        access_token: '',
+        token_type: 'Bearer',
+        refresh_token: refreshToken,
+        expiry: '1970-01-01T00:00:00Z',
+      },
+      auth_method: 'consumer',
     },
-    auth_method: 'consumer',
-  }, 0o600)
+    0o600,
+  )
   return tokenPath
 }

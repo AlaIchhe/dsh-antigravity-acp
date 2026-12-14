@@ -1,0 +1,1613 @@
+/**
+ * 模型目录缓存、热切换、目录收缩自愈与污染链路退位回归测试。
+ */
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { SessionConfigOption } from '@agentclientprotocol/sdk'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
+import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
+import { AntigravityAcpAdapter } from '../src/session/adapter.js'
+import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
+import { routeFingerprint } from '../src/session/session-reuse.js'
+import { createFileSessionStore } from '../src/session/session-store.js'
+import { AGY_TURN_ERROR } from '../src/session/turn-runner.js'
+import { configOptionsFor, type GenerateOptions } from './helpers/session-fixtures.js'
+
+const dirs: string[] = []
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+describe('session catalog, model routing & poisoned-link recovery', () => {
+  it('CatalogStore isolates thought_level per model, unions CLI family tiers, ignores non-authoritative currentValue, and omits tierless models', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
+    dirs.push(cacheDir)
+
+    const store = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+        { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['low', 'medium', 'high', 'xhigh'] },
+        { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', tiers: ['low', 'medium', 'high'] },
+        { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', tiers: [] },
+      ],
+    })
+    await store.refreshCliModels(true)
+
+    // 聊天会话在 Hydrogen 上选了 xhigh
+    store.observeConfigOptions(
+      configOptionsFor('gemini-4-hydrogen', 'xhigh', [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra High' },
+      ]),
+      { authoritative: true },
+    )
+
+    // Hydrogen 拿到 xhigh 且 defaultEffort=xhigh
+    const hydrogen = await store.resolveModel('antigravity-acp', 'gemini-4-hydrogen')
+    expect(hydrogen.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'medium', 'high', 'xhigh'])
+    expect(hydrogen.reasoning?.defaultEffort?.toString()).toBe('xhigh')
+
+    // Claude Sonnet 5.5 绝不能被 Hydrogen 的 xhigh 污染！
+    const claude = await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')
+    expect(claude.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'medium', 'high'])
+    expect(claude.reasoning?.defaultEffort?.toString()).toBe('medium')
+
+    // 无档位模型 Orchestrator 必须省略 reasoning
+    const orchestrator = await store.resolveModel('antigravity-acp', 'gemini-pro-orchestrator')
+    expect(orchestrator.reasoning).toBeUndefined()
+
+    // 后台标题请求在 Hydrogen 上用了 low（authoritative: false）：绝不能覆盖 Hydrogen 的 xhigh
+    store.observeConfigOptions(
+      configOptionsFor('gemini-4-hydrogen', 'low', [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra High' },
+      ]),
+      { authoritative: false },
+    )
+    expect(
+      (await store.resolveModel('antigravity-acp', 'gemini-4-hydrogen')).reasoning?.defaultEffort?.toString(),
+    ).toBe('xhigh')
+
+    // 从磁盘重新加载缓存后，分模型 thought_level 同样恢复
+    await store.flush()
+    const reloaded = new CatalogStore({ cacheDir })
+    expect(
+      (await reloaded.resolveModel('antigravity-acp', 'gemini-4-hydrogen')).reasoning?.defaultEffort?.toString(),
+    ).toBe('xhigh')
+  })
+
+  it('CatalogStore coalesces concurrent first-time model resolutions into a single agy models run', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
+    dirs.push(cacheDir)
+
+    const makeGate = () => {
+      let resolve!: () => void
+      const promise = new Promise<void>((res) => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+
+    let runs = 0
+    let entered = makeGate()
+    let gate: ReturnType<typeof makeGate> | undefined = makeGate()
+    const store = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => {
+        runs += 1
+        entered.resolve()
+        if (gate) await gate.promise
+        return [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+          { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', tiers: ['low', 'medium', 'high'] },
+        ]
+      },
+    })
+
+    // DSH 的 buildModelCatalog 会对目录里每个模型并发 resolveModel
+    const pending = Array.from({ length: 32 }, () => store.resolveModel('antigravity-acp', 'gemini-4-neon'))
+    await entered.promise
+    expect(runs).toBe(1)
+    gate.resolve()
+    await Promise.all(pending)
+    expect(runs).toBe(1)
+    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).reasoning?.efforts.length).toBe(3)
+    expect(runs).toBe(1)
+
+    // 并发 force 刷新同样只跑一次；完成后可再次刷新
+    entered = makeGate()
+    gate = makeGate()
+    const forced = Promise.all([store.refreshCliModels(true), store.refreshCliModels(true)])
+    await entered.promise
+    expect(runs).toBe(2)
+    gate.resolve()
+    await forced
+    expect(runs).toBe(2)
+
+    entered = makeGate()
+    gate = undefined
+    await store.refreshCliModels(true)
+    expect(runs).toBe(3)
+  })
+
+  it('CatalogStore clears in-flight refresh on failure and discards stale results across clearCliModels()', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-race-'))
+    dirs.push(cacheDir)
+
+    type CliRow = { id: string; name: string; tiers: string[] }
+    const makeGate = () => {
+      let resolve!: () => void
+      const promise = new Promise<void>((res) => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+    const makeDeferred = <T>() => {
+      let resolve!: (value: T) => void
+      let reject!: (reason?: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    let runs = 0
+    let changedCount = 0
+    const gates = [makeDeferred<CliRow[]>(), makeDeferred<CliRow[]>(), makeDeferred<CliRow[]>()]
+    const entered = [makeGate(), makeGate(), makeGate()]
+
+    const store = new CatalogStore({
+      cacheDir,
+      onCatalogChanged: () => {
+        changedCount += 1
+      },
+      loadCliModels: async () => {
+        const idx = runs
+        runs += 1
+        entered[idx]!.resolve()
+        return await gates[idx]!.promise
+      },
+    })
+
+    // 1. 首次并发刷新失败后应清空在途状态，不阻断后续重试
+    const failedBatch = Promise.all([
+      store.resolveModel('antigravity-acp', 'model-a'),
+      store.resolveModel('antigravity-acp', 'model-a'),
+    ])
+    await entered[0]!.promise
+    expect(runs).toBe(1)
+    gates[0]!.reject(new Error('agy cli unavailable'))
+    await failedBatch
+    expect(runs).toBe(1)
+    expect(changedCount).toBe(0)
+
+    // 2. 在途刷新期间切账号/改路径触发 clearCliModels()：应立即允许新一轮加载，
+    //    旧结果晚到时必须丢弃，且不得清掉新刷新的在途句柄
+    const staleRun = store.resolveModel('antigravity-acp', 'model-a')
+    await entered[1]!.promise
+    expect(runs).toBe(2)
+
+    store.clearCliModels()
+
+    const freshRun1 = store.resolveModel('antigravity-acp', 'model-b')
+    await entered[2]!.promise
+    expect(runs).toBe(3)
+
+    // 旧刷新先返回：应被世代守卫丢弃，不写状态、不触发 onCatalogChanged
+    gates[1]!.resolve([{ id: 'model-a', name: 'Stale A', tiers: ['low', 'medium', 'high', 'xhigh'] }])
+    await staleRun
+    expect(changedCount).toBe(0)
+
+    // 旧刷新退出后，新刷新仍处于单飞状态，后续并发调用应复用第 3 次而非拉起第 4 次
+    const freshRun2 = store.resolveModel('antigravity-acp', 'model-b')
+    gates[2]!.resolve([{ id: 'model-b', name: 'Fresh B', tiers: ['low', 'high'] }])
+    const [resolved1, resolved2] = await Promise.all([freshRun1, freshRun2])
+    expect(runs).toBe(3)
+    expect(changedCount).toBe(1)
+    expect(resolved1.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
+    expect(resolved2.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
+    expect((await store.listAllModels('antigravity-acp')).map((m) => m.id)).toEqual(['model-b'])
+  })
+
+  it('CatalogStore returns conservative fallback contextWindow before observation without polluting cache, caps reported window at 512K, and preserves raw observed values on disk', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-ctx-'))
+    dirs.push(cacheDir)
+
+    expect(defaultContextWindowFor('gemini-4-neon')).toBe(512_000)
+    expect(defaultContextWindowFor('claude-sonnet-5-5')).toBe(200_000)
+    expect(defaultContextWindowFor('gpt-oss-120b-medium')).toBe(128_000)
+
+    const store = new CatalogStore({ cacheDir })
+    store.observeConfigOptions(configOptionsFor('gemini-4-neon', 'high'), { authoritative: true })
+
+    // 未跑过真实回合前，resolveModel 提供家族保守兜底（Gemini 已对齐 agy acp 512K 红线），不拉高 200K/128K 模型
+    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
+    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(200_000)
+    expect((await store.resolveModel('antigravity-acp', 'gpt-oss-120b-medium')).context?.contextWindow).toBe(128_000)
+
+    // 兜底值不得写入 catalog.json 伪装为实测值
+    await store.flush()
+    const savedBefore = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
+      models: Array<{ id: string; contextWindow?: number }>
+    }
+    expect(savedBefore.models.find((m) => m.id === 'claude-sonnet-5-5')?.contextWindow).toBeUndefined()
+
+    // 上游标称 1M 在对外上报时封顶为 512,000（Issue #22），但 catalog.json 保留原始观测值；<= 512K 的观测值原样透传
+    store.noteContextWindow('gemini-4-neon', 1_048_576)
+    store.noteContextWindow('claude-sonnet-5-5', 400_000)
+    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
+    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(400_000)
+    await store.flush()
+    const savedAfter = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
+      models: Array<{ id: string; contextWindow?: number }>
+    }
+    expect(savedAfter.models.find((m) => m.id === 'gemini-4-neon')?.contextWindow).toBe(1_048_576)
+    const reloaded = new CatalogStore({ cacheDir })
+    expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
+    expect((await reloaded.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(400_000)
+  })
+
+  it('hot-switches effort and model in-place on live reuse and cross-process resume without replay or defaultEffort pollution', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-inplace-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    const EFFORTS_NEON = [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Extra High' },
+    ]
+    const EFFORTS_CLAUDE = [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ]
+    const makeOpts = (model: string, effort: string) => [
+      {
+        id: 'model',
+        name: 'Model',
+        type: 'select' as const,
+        category: 'model' as const,
+        currentValue: model,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        type: 'select' as const,
+        category: 'thought_level' as const,
+        currentValue: effort,
+        options: model === 'claude-opus-5-5' ? EFFORTS_CLAUDE : EFFORTS_NEON,
+      },
+    ]
+
+    let currentModel = 'gemini-4-neon'
+    let currentEffort = 'high' // agent server default
+    let newSessionCalls = 0
+    let resumeSessionCalls = 0
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = []
+    const promptPayloads: Array<{ sessionId: string; text: string }> = []
+    let handlersRef: { onSessionUpdate: (n: unknown) => void } | undefined
+
+    const makeMockLink = () => ({
+      closed: false,
+      initializeResponse: {
+        agentCapabilities: {
+          promptCapabilities: { image: false },
+          sessionCapabilities: { resume: {} },
+        },
+      },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      newSession: async () => {
+        newSessionCalls += 1
+        currentModel = 'gemini-4-neon'
+        currentEffort = 'high'
+        return { sessionId: `acp-sess-${newSessionCalls}`, configOptions: makeOpts(currentModel, currentEffort) }
+      },
+      resumeSession: async (params: { sessionId: string }) => {
+        resumeSessionCalls += 1
+        return { sessionId: params.sessionId, configOptions: makeOpts(currentModel, currentEffort) }
+      },
+      setConfigOption: async (params: { sessionId: string; configId: string; value: string }) => {
+        setConfigCalls.push(params)
+        if (params.configId === 'model') currentModel = params.value
+        if (params.configId === 'thought_level') currentEffort = params.value
+        return { configOptions: makeOpts(currentModel, currentEffort) }
+      },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined,
+      prompt: async (params: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const text = params.prompt.map((b) => b.text ?? '').join('\n')
+        promptPayloads.push({ sessionId: params.sessionId, text })
+        handlersRef?.onSessionUpdate({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `reply:${currentModel}:${currentEffort}` },
+          },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    })
+
+    const link1 = makeMockLink()
+    let activeLink = link1
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (handlers) => {
+        handlersRef = handlers as { onSessionUpdate: (n: unknown) => void }
+        return activeLink as never
+      },
+      recycleLink: async () => undefined,
+      resolveAccount: () => ({ id: 'primary', revision: 1 }),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+      }
+      return blocks
+    }
+
+    const sid = 'dsh-inplace-1' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn-1' }], source: { kind: 'user' } })
+    // Turn 1: gemini-4-neon + medium（显式覆写为 medium，不应把全局 defaultEffort 从 high 改写成 medium！）
+    const b1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('medium'),
+      sessionId: sid,
+      messages: [u1],
+    })
+    expect(newSessionCalls).toBe(1)
+    expect((await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')).reasoning?.defaultEffort?.toString()).toBe(
+      'high',
+    )
+
+    // Turn 2: 思考档位 medium → high（live 原位切换，零 newSession、零冷重放）
+    const a1 = createAssistantMessage({ content: b1, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn-2' }], source: { kind: 'user' } })
+    const b2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2],
+    })
+    expect(newSessionCalls).toBe(1)
+    expect(promptPayloads[1]?.sessionId).toBe('acp-sess-1')
+    expect(promptPayloads[1]?.text).not.toContain('<dsh-conversation-history>')
+    expect(promptPayloads[1]?.text).toContain('turn-2')
+    expect(setConfigCalls).toContainEqual({ sessionId: 'acp-sess-1', configId: 'thought_level', value: 'high' })
+
+    // Turn 3: 模型切到 claude-opus-5-5 + low（live 原位跨家族切换，零 newSession、零冷重放，也不污染全局 defaultEffort）
+    const a2 = createAssistantMessage({ content: b2, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'turn-3' }], source: { kind: 'user' } })
+    const b3 = await run({
+      provider: 'antigravity-acp',
+      model: 'claude-opus-5-5',
+      reasoningEffort: ReasoningEffortId('low'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3],
+    })
+    expect(newSessionCalls).toBe(1)
+    expect(promptPayloads[2]?.sessionId).toBe('acp-sess-1')
+    expect(promptPayloads[2]?.text).not.toContain('<dsh-conversation-history>')
+    expect(promptPayloads[2]?.text).toContain('turn-3')
+    expect((await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')).reasoning?.defaultEffort?.toString()).toBe(
+      'high',
+    )
+
+    // Turn 4: 尝试给 claude-opus-5-5 设不支持的 xhigh → 抛 AGY_EFFORT_UNSUPPORTED，但保留原会话与准确状态
+    const a3 = createAssistantMessage({
+      content: b3,
+      source: { provider: 'antigravity-acp', model: 'claude-opus-5-5' },
+    })
+    const u4 = createUserMessage({ content: [{ type: 'text', text: 'turn-4' }], source: { kind: 'user' } })
+    await expect(
+      run({
+        provider: 'antigravity-acp',
+        model: 'claude-opus-5-5',
+        reasoningEffort: ReasoningEffortId('xhigh'),
+        sessionId: sid,
+        messages: [u1, a1, u2, a2, u3, a3, u4],
+      }),
+    ).rejects.toThrow(/xhigh/)
+
+    // Turn 5: 模拟进程重启 / 空闲回收（清内存，仅保留 sessions.json），切回 gemini-4-neon + xhigh → 走 session/resume 原位切换，零冷重放！
+    await store.flush()
+    adapter.releaseConversation(String(sid))
+    activeLink = makeMockLink()
+    const b4 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('xhigh'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3, a3, u4],
+    })
+    expect(newSessionCalls).toBe(1)
+    expect(resumeSessionCalls).toBe(1)
+    expect(promptPayloads[3]?.sessionId).toBe('acp-sess-1')
+    expect(promptPayloads[3]?.text).not.toContain('<dsh-conversation-history>')
+    expect(promptPayloads[3]?.text).toContain('turn-4')
+    expect((b4[0] as { text?: string })?.text).toBe('reply:gemini-4-neon:xhigh')
+    // 全局 defaultEffort 仍为 high，未被 xhigh 污染
+    expect((await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')).reasoning?.defaultEffort?.toString()).toBe(
+      'high',
+    )
+
+    // sessions.json 已落盘为新 route（gemini-4-neon + xhigh）
+    await store.flush()
+    const persisted = await store.get(`${String(sid)}::chat`)
+    expect(persisted?.route).toBe(
+      routeFingerprint({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('xhigh'),
+        system: undefined,
+      }),
+    )
+
+    await adapter.dispose()
+    await store.close()
+  })
+
+  it('forces session/set_config_option on reuse after upstream model-not-found or shrunken model list to prevent silent model drift', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-model-drift-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let handlersRef: { onSessionUpdate: (n: unknown) => void } | undefined
+    let newSessionCalls = 0
+    let degraded = false
+    let failNextChatWithModelNotFound = false
+    let activeModelOnServer = 'gemini-4-neon'
+    let activeEffortOnServer = 'high'
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = []
+
+    const makeOpts = (model: string, effort: string, shrink: boolean): SessionConfigOption[] => [
+      {
+        type: 'select',
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        currentValue: model,
+        options: shrink
+          ? [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }]
+          : [
+              { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+            ],
+      },
+      {
+        type: 'select',
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        currentValue: effort,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ]
+
+    const fakeLink = {
+      closed: false,
+      setHandlers: (h: unknown) => {
+        handlersRef = h as { onSessionUpdate: (n: unknown) => void }
+      },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      newSession: async () => {
+        newSessionCalls += 1
+        const defaultModel = degraded ? 'gemini-4-hydrogen' : 'gemini-4-neon'
+        if (degraded) activeModelOnServer = 'gemini-4-hydrogen'
+        return {
+          sessionId: `acp-drift-${newSessionCalls}`,
+          configOptions: makeOpts(defaultModel, 'high', degraded),
+        }
+      },
+      resumeSession: async (params: { sessionId: string }) => ({
+        sessionId: params.sessionId,
+        configOptions: makeOpts(activeModelOnServer, activeEffortOnServer, degraded),
+      }),
+      setConfigOption: async (params: { sessionId: string; configId: string; value: string }) => {
+        setConfigCalls.push(params)
+        if (degraded && params.configId === 'model' && params.value === 'gemini-4-neon') {
+          throw new Error('ACP 请求被拒绝 (session/set_config_option): Unknown model ID: gemini-4-neon')
+        }
+        if (params.configId === 'model') activeModelOnServer = params.value
+        if (params.configId === 'thought_level') activeEffortOnServer = params.value
+        return { configOptions: makeOpts(activeModelOnServer, activeEffortOnServer, degraded) }
+      },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined,
+      prompt: async (params: { sessionId: string }) => {
+        if (failNextChatWithModelNotFound) {
+          failNextChatWithModelNotFound = false
+          activeModelOnServer = 'gemini-4-hydrogen'
+          handlersRef?.onSessionUpdate({
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found\n',
+              },
+            },
+          })
+          return { stopReason: 'end_turn' as const }
+        }
+        handlersRef?.onSessionUpdate({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `ok:${activeModelOnServer}:${activeEffortOnServer}` },
+          },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    }
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (handlers) => {
+        handlersRef = handlers as { onSessionUpdate: (n: unknown) => void }
+        return fakeLink as never
+      },
+      recycleLink: async () => undefined,
+      resolveAccount: () => ({ id: 'primary', revision: 1 }),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let finishReason: { kind: string; failure?: { code: string; message: string } } | undefined
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishReason = chunk.reason as never
+      }
+      return { blocks, finishReason }
+    }
+
+    const sid = 'dsh-drift-1' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn-1' }], source: { kind: 'user' } })
+    const r1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1],
+    })
+    expect(r1.finishReason?.kind).toBe('stop')
+    expect(r1.blocks[0]).toEqual({ type: 'text', text: 'ok:gemini-4-neon:high' })
+    expect(setConfigCalls).toHaveLength(0)
+
+    // 场景 A：后台 one-shot（如 session-title / timeline）触发 session/new 时上游列表短暂收缩为 count=1（缺 gemini-4-neon）
+    degraded = true
+    await expect(
+      run({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        purpose: 'session-title',
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'summarize' }], source: { kind: 'user' } })],
+      }),
+    ).rejects.toThrow('Unknown model ID: gemini-4-neon')
+
+    // 随后上游恢复完整模型列表，但主会话服务端状态已漂移到 gemini-4-hydrogen；
+    // 复用主会话时即使本地缓存仍是 gemini-4-neon，也必须强制重发 session/set_config_option 拉回！
+    degraded = false
+    const a1 = createAssistantMessage({
+      content: r1.blocks,
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn-2' }], source: { kind: 'user' } })
+    setConfigCalls.length = 0
+    const r2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2],
+    })
+    expect(r2.finishReason?.kind).toBe('stop')
+    expect(r2.blocks[0]).toEqual({ type: 'text', text: 'ok:gemini-4-neon:high' })
+    expect(setConfigCalls).toEqual([
+      { sessionId: 'acp-drift-1', configId: 'model', value: 'gemini-4-neon' },
+      { sessionId: 'acp-drift-1', configId: 'thought_level', value: 'high' },
+    ])
+
+    // 场景 B：主会话自身在回合中遭遇 ⚠ agent executor error: ... unknown model key MODEL_PLACEHOLDER_M532: model not found
+    // 必须按 AGY_UPSTREAM_ERROR_NOTICE 失败收尾，且下一轮「继续」复用时强制重发 set_config_option 拉回原模型
+    const a2 = createAssistantMessage({
+      content: r2.blocks,
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'turn-3' }], source: { kind: 'user' } })
+    failNextChatWithModelNotFound = true
+    setConfigCalls.length = 0
+    const r3 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3],
+    })
+    expect(r3.finishReason?.kind).toBe('error')
+    expect(r3.finishReason?.failure?.code).toBe(AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE)
+
+    const u4 = createUserMessage({ content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } })
+    setConfigCalls.length = 0
+    const r4 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3, u4],
+    })
+    expect(r4.finishReason?.kind).toBe('stop')
+    expect(r4.blocks[0]).toEqual({ type: 'text', text: 'ok:gemini-4-neon:high' })
+    expect(setConfigCalls).toEqual([
+      { sessionId: 'acp-drift-1', configId: 'model', value: 'gemini-4-neon' },
+      { sessionId: 'acp-drift-1', configId: 'thought_level', value: 'high' },
+    ])
+
+    await adapter.dispose()
+    await store.close()
+  })
+
+  it('enforces default mode, self-heals -32002 on reuse config sync, warns on autoReview native bypass, and cleans ephemeral aux sessions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-hardening-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let handlers: AgentLinkHandlers | undefined
+    let newCalls = 0
+    let failNextSetConfigWithNotFound = false
+    const setModes: Array<{ sessionId: string; modeId: string }> = []
+    const cleanedEphemerals: string[] = []
+    const warnings: string[] = []
+
+    const fakeLink = {
+      closed: false,
+      supportsSystemPromptAppend: () => false,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async () => {
+        newCalls += 1
+        return {
+          sessionId: `acp-hard-${newCalls}`,
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+          modes: {
+            currentModeId: 'auto',
+            availableModes: [{ id: 'default' }, { id: 'auto' }, { id: 'accept-edits' }],
+          },
+        }
+      },
+      setConfigOption: async (req: { sessionId: string; value: string }) => {
+        if (failNextSetConfigWithNotFound) {
+          failNextSetConfigWithNotFound = false
+          throw new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'session not found', {
+            jsonRpc: { code: -32002, message: 'session not found' },
+          })
+        }
+        return { configOptions: configOptionsFor('gemini-4-neon', req.value === 'medium' ? 'medium' : 'high') }
+      },
+      setMode: async (req: { sessionId: string; modeId: string }) => {
+        setModes.push(req)
+        return {}
+      },
+      closeSession: async () => {},
+      cancel: async () => {},
+      prompt: async (req: { sessionId: string }) => {
+        // 模拟 agy 1.5.25 意外自动放行了非桥原生工具（autoReview 元数据）
+        handlers?.onSessionUpdate?.({
+          sessionId: req.sessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: `native-bypass-${newCalls}`,
+            name: 'read_file',
+            _meta: {
+              antigravity: { autoReview: { decision: 'auto_approved', trigger: 'workspace_read', escalated: false } },
+            },
+          },
+        } as never)
+        handlers?.onSessionUpdate?.({
+          sessionId: req.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${req.sessionId}` } },
+        } as never)
+        return { stopReason: 'end_turn' as const }
+      },
+    }
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      getLink: async (h) => {
+        handlers = h
+        return fakeLink as never
+      },
+      recycleLink: async () => {},
+      sessionStore: store,
+      onEphemeralSessionClosed: (sid) => {
+        cleanedEphemerals.push(sid)
+      },
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      log: {
+        info: () => {},
+        warn: (msg) => {
+          warnings.push(msg)
+        },
+      },
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let finishReason: { kind: string } | undefined
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishReason = chunk.reason
+      }
+      return { blocks, finishReason }
+    }
+
+    const chatSid = 'dsh-hard-1' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
+    const r1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: chatSid,
+      messages: [u1],
+    })
+    expect(r1.finishReason?.kind).toBe('stop')
+    // 1. 强制将 auto 拉回 default
+    expect(setModes).toContainEqual({ sessionId: 'acp-hard-1', modeId: 'default' })
+    // 2. 捕获并告警非桥原生工具的 autoReview 放行
+    expect(warnings.some((w) => w.includes('autoReview') && w.includes('read_file'))).toBe(true)
+
+    // 3. 复用会话切档位时若服务端返 -32002：自动清理失效映射并新建 acp-hard-2 完成回合
+    const a1 = createAssistantMessage({
+      content: r1.blocks,
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'switch effort' }], source: { kind: 'user' } })
+    failNextSetConfigWithNotFound = true
+    const r2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('medium'),
+      sessionId: chatSid,
+      messages: [u1, a1, u2],
+    })
+    expect(r2.finishReason?.kind).toBe('stop')
+    expect(newCalls).toBe(2)
+    expect(warnings.some((w) => w.includes('-32002'))).toBe(true)
+
+    // 4. 一次性辅助会话结束后自动回调磁盘清理
+    const rAux = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      purpose: 'session-title',
+      messages: [u1],
+    })
+    expect(rAux.finishReason?.kind).toBe('stop')
+    await new Promise((r) => setTimeout(r, 10))
+    expect(cleanedEphemerals).toEqual(['acp-hard-3'])
+
+    await adapter.dispose()
+    await store.close()
+  })
+
+  it('discoverModels coalesces concurrent probes, never leaks link busy count on abort, and prepareCall drains retired link', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-discover-race-'))
+    dirs.push(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    let newSessionCalls = 0
+    let idleNotified = 0
+    let releaseNewSession!: () => void
+    let newSessionEntered!: () => void
+    const newSessionGate = new Promise<void>((r) => {
+      newSessionEntered = r
+    })
+    const newSessionBlocker = new Promise<void>((r) => {
+      releaseNewSession = r
+    })
+
+    let getLinkCalls = 0
+    let releaseGetLink!: () => void
+    const getLinkBlocker = new Promise<void>((r) => {
+      releaseGetLink = r
+    })
+
+    const fakeLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      supportsSystemPromptAppend: () => false,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async () => {
+        newSessionCalls += 1
+        if (newSessionCalls === 1) {
+          newSessionEntered()
+          await newSessionBlocker
+        }
+        return {
+          sessionId: `probe-${newSessionCalls}`,
+          configOptions: configOptionsFor('gemini-4-neon', 'high'),
+        }
+      },
+      closeSession: async () => {},
+      cancel: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as const }),
+    }
+
+    let blockNextGetLink = false
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      canReadImages: () => true,
+      getLink: async () => {
+        getLinkCalls += 1
+        if (blockNextGetLink) {
+          blockNextGetLink = false
+          await getLinkBlocker
+        }
+        return fakeLink as unknown as AgentLink
+      },
+      recycleLink: async () => {},
+      onLinkIdle: () => {
+        idleNotified += 1
+      },
+      readSettings: () => ({}),
+    })
+
+    // 1. 并发 discoverModels 单飞，且单方取消不误伤同行者
+    const ac1 = new AbortController()
+    const p1 = adapter.discoverModels(ac1.signal)
+    const p2 = adapter.discoverModels()
+    await newSessionGate
+    expect(newSessionCalls).toBe(1)
+    ac1.abort(new Error('caller 1 aborted'))
+    await expect(p1).rejects.toThrow(/取消/)
+    releaseNewSession()
+    const models = await p2
+    expect(newSessionCalls).toBe(1)
+    expect(models.some((m) => m.id === 'gemini-4-neon')).toBe(true)
+    expect(adapter.isLinkBusy(fakeLink as unknown as AgentLink)).toBe(false)
+
+    // 2. 在 getLink() 返回瞬间 signal 已中止：不得泄漏 #streamsByLink，链路必须保持非繁忙
+    blockNextGetLink = true
+    const ac2 = new AbortController()
+    const pAborted = adapter.discoverModels(ac2.signal)
+    await new Promise((r) => setTimeout(r, 10))
+    ac2.abort(new Error('abort right after getLink'))
+    releaseGetLink()
+    await expect(pAborted).rejects.toThrow(/取消/)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(adapter.isLinkBusy(fakeLink as unknown as AgentLink)).toBe(false)
+
+    // 3. prepareCall 冷探针后会通知 onLinkIdle，确保切账号期间退位的链路及时排空
+    const beforeIdle = idleNotified
+    const catalog2 = new CatalogStore({ cacheDir: dir })
+    const adapter2 = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog: catalog2,
+      canReadImages: () => true,
+      getLink: async () => fakeLink as unknown as AgentLink,
+      recycleLink: async () => {},
+      onLinkIdle: () => {
+        idleNotified += 1
+      },
+      readSettings: () => ({}),
+    })
+    await adapter2.prepareCall('antigravity-acp', 'gemini-4-neon')
+    expect(idleNotified).toBeGreaterThan(beforeIdle)
+    expect(getLinkCalls).toBeGreaterThanOrEqual(2)
+
+    await adapter.dispose()
+    await adapter2.dispose()
+  })
+
+  it('Issue #15: CatalogStore refuses passive ACP shrinkage downgrade, auto-heals pre-corrupted catalog.json via CLI, and prunes deprecated models on force refresh', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-issue15-cat-'))
+    dirs.push(cacheDir)
+    const warns: string[] = []
+    const fullOpts = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-neon',
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+          { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'high',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+          { value: 'xhigh', name: 'Extra High' },
+        ],
+      },
+    ] as unknown as SessionConfigOption[]
+
+    const shrunkenOpts = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-hydrogen',
+        options: [
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+          { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+      },
+    ] as unknown as SessionConfigOption[]
+
+    let cliRows = [
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+      { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', tiers: ['low', 'medium', 'high'] },
+      { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['low', 'medium', 'high', 'xhigh'] },
+      { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', tiers: ['low', 'high'] },
+    ]
+    let cliCalls = 0
+
+    const cat = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => {
+        cliCalls += 1
+        return cliRows
+      },
+      log: { warn: (m) => warns.push(m) },
+    })
+
+    // 1. 观测完整 4 家族并落盘
+    cat.observeConfigOptions(fullOpts, { authoritative: true })
+    cat.observeAvailableModels({
+      models: {
+        availableModels: [
+          { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon' },
+          { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen' },
+        ],
+      },
+    })
+    await cat.flush()
+
+    // 2. 模拟污染 ACP 进程返回残缺的 2 家族：必须保留 4 家族并打 warn，不得把残缺结果覆写进 catalog.json
+    cat.observeConfigOptions(shrunkenOpts, { authoritative: false })
+    cat.observeAvailableModels({
+      models: { availableModels: [{ modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen' }] },
+    })
+    await cat.flush()
+    expect(warns.some((w) => w.includes('观测到 ACP 模型目录收缩'))).toBe(true)
+    const diskAfterShrink = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
+      models: Array<{ id: string }>
+      acpFamilyTiers: Record<string, string[]>
+    }
+    expect(diskAfterShrink.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'claude-opus-5-5']),
+    )
+    expect(diskAfterShrink.acpFamilyTiers['gemini-4-neon']).toEqual(['xhigh'])
+
+    // 3. 模拟升级前磁盘已存在被污染的 catalog.json（models 只有 2 个但 modelThoughtLevels 残留 neon）：
+    // 重建 CatalogStore 调用 listAllModels 必须自动感知并拉一次 CLI 补齐全部 4 家族
+    const corruptedDir = mkdtempSync(join(tmpdir(), 'agy-issue15-corrupted-'))
+    dirs.push(corruptedDir)
+    writeFileSync(
+      join(corruptedDir, 'catalog.json'),
+      JSON.stringify({
+        format: 3,
+        models: [
+          { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+          { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+        modelThoughtLevels: {
+          'gemini-4-neon': {
+            configId: 'thought_level',
+            currentValue: 'high',
+            options: [{ value: 'high', name: 'High' }],
+          },
+        },
+      }),
+    )
+    cliCalls = 0
+    const healed = new CatalogStore({
+      cacheDir: corruptedDir,
+      loadCliModels: async () => {
+        cliCalls += 1
+        return cliRows
+      },
+    })
+    const healedList = await healed.listAllModels('antigravity-acp')
+    expect(cliCalls).toBe(1)
+    expect(healedList.map((m) => m.id)).toEqual(
+      expect.arrayContaining(['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'claude-opus-5-5']),
+    )
+
+    // 4. 用户显式强制刷新（force: true）且官方 CLI 确实下线了 gemini-4-carbon：权威收敛并落盘
+    cliRows = cliRows.filter((row) => row.id !== 'gemini-4-carbon')
+    await cat.refreshCliModels(true)
+    await cat.flush()
+    const diskAfterPrune = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
+      models: Array<{ id: string }>
+    }
+    expect(diskAfterPrune.models.map((m) => m.id)).not.toContain('gemini-4-carbon')
+    expect(diskAfterPrune.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(['gemini-4-neon', 'gemini-4-hydrogen', 'claude-opus-5-5']),
+    )
+  })
+
+  it('Issue #15: retires poisoned ACP link on missing model across resume/reuse/concurrent turns, guards against restart storms, and preserves sessions.json unless -32002', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-issue15-adapt-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, loadCliModels: async () => [] })
+    const warns: string[] = []
+
+    const makeOpts = (activeModel: string, includeNeon: boolean): SessionConfigOption[] =>
+      [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: activeModel,
+          options: includeNeon
+            ? [
+                { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+              ]
+            : [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thought Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'high',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+      ] as unknown as SessionConfigOption[]
+
+    type MockLink = {
+      readonly tag: string
+      closed: boolean
+      includeNeon: boolean
+      failResumeWithNotFound?: boolean
+      setConfigCalls: Array<{ sessionId: string; configId: string; value: string }>
+      resumeCalls: number
+      newCalls: number
+      setHandlers: (h: AgentLinkHandlers) => void
+      supportsSystemPromptAppend: () => boolean
+      supportsResumeSession: () => boolean
+      supportsForkSession: () => boolean
+      newSession: () => Promise<{ sessionId: string; configOptions: SessionConfigOption[] }>
+      resumeSession: (p: { sessionId: string }) => Promise<{ sessionId: string; configOptions: SessionConfigOption[] }>
+      setConfigOption: (p: {
+        sessionId: string
+        configId: string
+        value: string
+      }) => Promise<{ configOptions: SessionConfigOption[] }>
+      setMode: () => Promise<Record<string, never>>
+      closeSession: () => Promise<void>
+      cancel: () => Promise<void>
+      prompt: (p: { sessionId: string }) => Promise<{ stopReason: 'end_turn' }>
+    }
+
+    let activeHandlers: AgentLinkHandlers | undefined
+    let linkSeq = 0
+    const createMockLink = (includeNeon: boolean): MockLink => {
+      const tag = `link-${++linkSeq}`
+      let currentModel = includeNeon ? 'gemini-4-neon' : 'gemini-4-hydrogen'
+      const link: MockLink = {
+        tag,
+        closed: false,
+        includeNeon,
+        setConfigCalls: [],
+        resumeCalls: 0,
+        newCalls: 0,
+        setHandlers: (h) => {
+          activeHandlers = h
+        },
+        supportsSystemPromptAppend: () => true,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => true,
+        newSession: async () => {
+          link.newCalls += 1
+          return { sessionId: `acp-${tag}-${link.newCalls}`, configOptions: makeOpts(currentModel, link.includeNeon) }
+        },
+        resumeSession: async (p) => {
+          link.resumeCalls += 1
+          if (link.failResumeWithNotFound) {
+            throw new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'session not found', {
+              jsonRpc: { code: -32002, message: 'session not found' },
+            })
+          }
+          return { sessionId: p.sessionId, configOptions: makeOpts(currentModel, link.includeNeon) }
+        },
+        setConfigOption: async (p) => {
+          link.setConfigCalls.push(p)
+          if (
+            p.configId === 'model' &&
+            ((!link.includeNeon && p.value === 'gemini-4-neon') || p.value === 'gemini-4-ghost')
+          ) {
+            throw new AgentLinkError(
+              AGY_LINK_ERROR.AGENT_REFUSED,
+              `ACP 请求被拒绝 (session/set_config_option): Unknown model ID: ${p.value}`,
+              { jsonRpc: { code: -32602, message: `Unknown model ID: ${p.value}` } },
+            )
+          }
+          if (p.configId === 'model') currentModel = p.value
+          return { configOptions: makeOpts(currentModel, link.includeNeon) }
+        },
+        setMode: async () => ({}),
+        closeSession: async () => {},
+        cancel: async () => {},
+        prompt: async (p) => {
+          activeHandlers?.onSessionUpdate?.({
+            sessionId: p.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `reply:${tag}:${currentModel}` },
+            },
+          } as never)
+          return { stopReason: 'end_turn' }
+        },
+      }
+      return link
+    }
+
+    // 依次提供：健康链路 1（建会话）→ 污染链路 2（缺 neon，模拟重启后坏进程）→ 健康链路 3（退位自愈后）→ 缺 ghost 链路 4/5
+    const queue: MockLink[] = [
+      createMockLink(true), // link-1: healthy
+      createMockLink(false), // link-2: poisoned (missing neon)
+      createMockLink(true), // link-3: healthy replacement after retire
+      createMockLink(true), // link-4: replacement when testing genuinely missing model
+      createMockLink(true), // link-5: should NOT be reached due to cooldown
+    ]
+    let currentLink = queue.shift()!
+    const retiredLinks: string[] = []
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      modelRecoveryCooldownMs: 60_000,
+      log: { info: () => undefined, warn: (m) => warns.push(m) },
+      getLink: async (h) => {
+        activeHandlers = h
+        return currentLink as unknown as AgentLink
+      },
+      recycleLink: async () => undefined,
+      retireLink: async (link) => {
+        const mock = link as unknown as MockLink
+        if (currentLink !== mock) return false
+        retiredLinks.push(mock.tag)
+        currentLink = queue.shift()!
+        return true
+      },
+      resolveAccount: () => ({ id: 'primary', revision: 1 }),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let finishReason: { kind: string; failure?: { code?: string; message?: string } } | undefined
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishReason = chunk.reason
+      }
+      return { blocks, finishReason }
+    }
+
+    const sid = 'dsh-issue15-1' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } })
+    const r1 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1],
+    })
+    expect(r1.finishReason?.kind).toBe('stop')
+    expect(r1.blocks[0]).toEqual({ type: 'text', text: 'reply:link-1:gemini-4-neon' })
+    await catalog.flush()
+
+    // 1. 模拟进程重启后落到污染链路 link-2（缺 neon）：
+    //    session/resume 必须前置发现缺失、零污染 CatalogStore、不发无效 set_config_option、退位 link-2 并在 link-3 一次恢复成功！
+    const link1 = currentLink
+    link1.closed = true
+    const link2 = queue.shift()!
+    currentLink = link2
+    const a1 = createAssistantMessage({
+      content: r1.blocks,
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } })
+    const r2 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2],
+    })
+    expect(r2.finishReason?.kind).toBe('stop')
+    expect(r2.blocks[0]).toEqual({ type: 'text', text: 'reply:link-3:gemini-4-neon' })
+    expect(retiredLinks).toEqual(['link-2'])
+    expect(link2.setConfigCalls).toHaveLength(0) // 前置拦截，未发无效 set_config_option
+    expect((await catalog.listAllModels('antigravity-acp')).map((m) => m.id)).toContain('gemini-4-neon')
+
+    // 2. 真下线/不存在的模型（gemini-4-ghost）：仅允许退位重建 1 次，冷却期内二次请求不再重启进程；
+    //    且 session/resume 失败（非 -32002）绝不得删除 sessions.json 中的会话映射！
+    const link3 = currentLink
+    link3.closed = true
+    const a2 = createAssistantMessage({
+      content: r2.blocks,
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'turn 3 ghost' }], source: { kind: 'user' } })
+    await expect(
+      run({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-ghost',
+        reasoningEffort: ReasoningEffortId('high'),
+        sessionId: sid,
+        messages: [u1, a1, u2, a2, u3],
+      }),
+    ).rejects.toThrow(/Unknown model ID: gemini-4-ghost/)
+    expect(retiredLinks).toEqual(['link-2', 'link-3'])
+    // 磁盘映射必须仍健在！
+    expect((await store.get(`${String(sid)}::chat`))?.sessionId).toBe('acp-link-1-1')
+
+    // 冷却期内再次请求同一个不存在的模型：不得再次退位 link-4（防风暴），且仍保留映射
+    await expect(
+      run({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-ghost',
+        reasoningEffort: ReasoningEffortId('high'),
+        sessionId: sid,
+        messages: [u1, a1, u2, a2, u3],
+      }),
+    ).rejects.toThrow(/Unknown model ID: gemini-4-ghost/)
+    expect(retiredLinks).toEqual(['link-2', 'link-3'])
+    expect(currentLink.tag).toBe('link-4')
+    expect((await store.get(`${String(sid)}::chat`))?.sessionId).toBe('acp-link-1-1')
+
+    // 3. 切回正常的 gemini-4-neon 立刻能从保留下来的 sessions.json 映射接续！
+    const u3Ok = createUserMessage({ content: [{ type: 'text', text: 'turn 3 ok' }], source: { kind: 'user' } })
+    const r3 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: sid,
+      messages: [u1, a1, u2, a2, u3Ok],
+    })
+    expect(r3.finishReason?.kind).toBe('stop')
+    expect(r3.blocks[0]).toEqual({ type: 'text', text: 'reply:link-4:gemini-4-neon' })
+
+    // 4. 只有远端明确返回 -32002（会话确实不存在）时，才将 sessions.json 映射标记为 resetPending（不再 resume，但跨重启可 reset-fresh 自愈，Issue #23）
+    currentLink.closed = true
+    currentLink.failResumeWithNotFound = true
+    const a3 = createAssistantMessage({
+      content: r3.blocks,
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const u4 = createUserMessage({ content: [{ type: 'text', text: 'turn 4 gone' }], source: { kind: 'user' } })
+    await expect(
+      run({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('high'),
+        sessionId: sid,
+        messages: [u1, a1, u2, a2, u3Ok, a3, u4],
+      }),
+    ).rejects.toThrow(/-32002/)
+    expect(await store.get(`${String(sid)}::chat`)).toMatchObject({ sessionId: 'acp-link-1-1', resetPending: true })
+
+    // 5. 并发两个对话撞上同一污染链路 link-5（缺 neon），以及活会话 reuse 切模型撞 Unknown model ID：
+    //    两者必须共享同一次退位并汇聚到新健康链路，且不中断会话延续
+    const poisonedConcurrent = createMockLink(false)
+    const healthyReplacement = createMockLink(true)
+    currentLink = poisonedConcurrent
+    queue.length = 0
+    queue.push(healthyReplacement)
+    const adapter2 = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      modelRecoveryCooldownMs: 60_000,
+      log: { info: () => undefined, warn: (m) => warns.push(m) },
+      getLink: async (h) => {
+        activeHandlers = h
+        return currentLink as unknown as AgentLink
+      },
+      recycleLink: async () => undefined,
+      retireLink: async (link) => {
+        const mock = link as unknown as MockLink
+        if (currentLink !== mock) return false
+        retiredLinks.push(mock.tag)
+        currentLink = queue.shift()!
+        return true
+      },
+      resolveAccount: () => ({ id: 'primary', revision: 2 }),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+    const run2 = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let finishReason: { kind: string } | undefined
+      for await (const chunk of adapter2.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') finishReason = chunk.reason
+      }
+      return { blocks, finishReason }
+    }
+    const [c1, c2] = await Promise.all([
+      run2({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('high'),
+        sessionId: 'dsh-conc-a' as GenerateOptions['sessionId'],
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'a' }], source: { kind: 'user' } })],
+      }),
+      run2({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('high'),
+        sessionId: 'dsh-conc-b' as GenerateOptions['sessionId'],
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'b' }], source: { kind: 'user' } })],
+      }),
+    ])
+    expect(c1.finishReason?.kind).toBe('stop')
+    expect(c2.finishReason?.kind).toBe('stop')
+    expect(c1.blocks[0]).toEqual({ type: 'text', text: `reply:${healthyReplacement.tag}:gemini-4-neon` })
+    expect(c2.blocks[0]).toEqual({ type: 'text', text: `reply:${healthyReplacement.tag}:gemini-4-neon` })
+    // 并发双请求对同一污染链路只退位 1 次
+    expect(retiredLinks.filter((t) => t === poisonedConcurrent.tag)).toHaveLength(1)
+
+    // 6. 内存活会话 reuse 原位切到 neon 时旧链路缺 neon：优雅退位并通过 session/resume 在新健康链路接续
+    const poisonedReuse = createMockLink(false)
+    const healthyReuse = createMockLink(true)
+    currentLink = poisonedReuse
+    queue.length = 0
+    queue.push(healthyReuse)
+    const uReuse1 = createUserMessage({ content: [{ type: 'text', text: 'hydrogen turn' }], source: { kind: 'user' } })
+    const rReuse1 = await run2({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-hydrogen',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'dsh-reuse-heal' as GenerateOptions['sessionId'],
+      messages: [uReuse1],
+    })
+    expect(rReuse1.blocks[0]).toEqual({ type: 'text', text: `reply:${poisonedReuse.tag}:gemini-4-hydrogen` })
+    const aReuse1 = createAssistantMessage({
+      content: rReuse1.blocks,
+      source: { provider: 'antigravity-acp', model: 'gemini-4-hydrogen' },
+    })
+    const uReuse2 = createUserMessage({ content: [{ type: 'text', text: 'switch to neon' }], source: { kind: 'user' } })
+    const rReuse2 = await run2({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      sessionId: 'dsh-reuse-heal' as GenerateOptions['sessionId'],
+      messages: [uReuse1, aReuse1, uReuse2],
+    })
+    expect(rReuse2.finishReason?.kind).toBe('stop')
+    expect(rReuse2.blocks[0]).toEqual({ type: 'text', text: `reply:${healthyReuse.tag}:gemini-4-neon` })
+    expect(healthyReuse.resumeCalls).toBe(1)
+    expect(retiredLinks).toContain(poisonedReuse.tag)
+
+    await adapter2.dispose()
+
+    await adapter.dispose()
+    await store.close()
+  })
+
+  it('Issue #15 tail-end guards: cold-start empty cache unions CLI models once and discoverModels retires poisoned link on shrinkage', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-issue15-tail-'))
+    dirs.push(cacheDir)
+
+    // 1. 全新环境无 catalog.json，首次被动 ACP 观测仅返回残缺 2 个家族时，
+    //    listAllModels 自动单飞补拉一次 CLI 模型清单补全并集，避免首启即锁定残缺目录。
+    let cliLoads = 0
+    const coldCatalog = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => {
+        cliLoads += 1
+        return [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
+          { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['high', 'xhigh'] },
+          { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', tiers: ['low', 'high'] },
+        ]
+      },
+    })
+    coldCatalog.observeConfigOptions(
+      [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gemini-4-hydrogen',
+          options: [
+            { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+            { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+          ],
+        },
+      ],
+      { authoritative: false },
+    )
+    const unioned = await coldCatalog.listAllModels('antigravity-acp')
+    expect(unioned.map((m) => m.id)).toEqual(['gemini-4-hydrogen', 'claude-opus-5-5', 'gemini-4-neon'])
+    expect(cliLoads).toBe(1)
+
+    // 2. discoverModels 探针观测到常驻进程目录收缩时，主动调用 retireLink 优雅退位污染进程
+    let retiredCount = 0
+    const shrinkCatalog = new CatalogStore({ cacheDir: mkdtempSync(join(tmpdir(), 'agy-disc-shrink-')) })
+    shrinkCatalog.observeConfigOptions(
+      [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gemini-4-neon',
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+          ],
+        },
+      ],
+      { authoritative: true },
+    )
+    const poisonedLink = {
+      closed: false,
+      initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+      newSession: async () => ({
+        sessionId: 'probe-shrink',
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'gemini-4-hydrogen',
+            options: [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+          },
+        ],
+      }),
+      closeSession: async () => undefined,
+      close: async () => undefined,
+    } as unknown as AgentLink
+    const probeAdapter = new AntigravityAcpAdapter({
+      catalog: shrinkCatalog,
+      getLink: async () => poisonedLink,
+      recycleLink: async () => undefined,
+      retireLink: async (link) => {
+        if (link === poisonedLink) retiredCount += 1
+      },
+      readSettings: () => ({ idleRecycleMs: 0 }),
+    })
+    const visible = await probeAdapter.discoverModels()
+    expect(visible.map((m) => m.id)).toContain('gemini-4-neon')
+    expect(retiredCount).toBe(1)
+    await probeAdapter.dispose()
+  })
+
+  it('Batch 2 P2 #13 & #14: CatalogStore prunes thoughtLevels on force refresh, does not downgrade force=true into force=false, and clearCliModels triggers re-union with disk cache', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-b2-catalog-'))
+    dirs.push(cacheDir)
+    const calls: boolean[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r
+    })
+    const cliRows = [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'high'] }]
+    const catalog = new CatalogStore({
+      cacheDir,
+      loadCliModels: async (force) => {
+        calls.push(force === true)
+        if (calls.length === 1) await firstGate
+        return cliRows
+      },
+    })
+    // 预置两个模型（其中 retired-model 曾记录 thoughtLevel 和 contextWindow）
+    catalog.observeConfigOptions(
+      [
+        {
+          id: 'model',
+          category: 'model',
+          name: 'Model',
+          type: 'select',
+          currentValue: 'retired-model',
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'retired-model', name: 'Retired Model' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          category: 'thought_level',
+          name: 'Thought',
+          type: 'select',
+          currentValue: 'high',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+      ] as never,
+      { authoritative: true, modelId: 'retired-model' },
+    )
+    catalog.noteContextWindow('retired-model', 200_000)
+    await catalog.flush()
+
+    // P2 #14: 并发 force=false 在途时调用 refreshCliModels(true) 不得降级并入 force=false
+    const nonForced = catalog.refreshCliModels(false)
+    const forced = catalog.refreshCliModels(true)
+    releaseFirst()
+    await Promise.all([nonForced, forced])
+    expect(calls).toEqual([false, true])
+    await catalog.flush()
+
+    // P2 #13: 重载 catalog.json 时 retired-model 的 thoughtLevel 已被同步清除，不会误判 shrinkDetected
+    const reloaded = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'high'] },
+        { id: 'new-account-model', name: 'New Account Model', tiers: ['high'] },
+      ],
+    })
+    const initial = await reloaded.listAllModels('antigravity-acp')
+    expect(reloaded.shrinkDetected).toBe(false)
+    expect(initial.map((m) => m.id)).toEqual(['gemini-4-neon'])
+
+    // P2 #14: clearCliModels() 后即使有磁盘缓存，下次 listAllModels() 仍主动拉取新账号 CLI 模型并集
+    reloaded.clearCliModels()
+    const afterClear = await reloaded.listAllModels('antigravity-acp')
+    expect(afterClear.map((m) => m.id)).toEqual(['gemini-4-neon', 'new-account-model'])
+  })
+})

@@ -5,17 +5,23 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AccountsManager } from '../src/accounts/manager.js'
+import { apply } from '../src/index.js'
 import { AntigravityRemoteService, registerAntigravityRemote, withStorageDirLock } from '../src/remote/service.js'
 import { createEphemeralConversationCleaner, createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'
 import { resolveHttpsProxy } from '../src/runtime/proxy.js'
 import { CatalogStore } from '../src/session/catalog-store.js'
-import { ROUTE_FINGERPRINT_VERSION, outputHash, prefixHash, routeBaseFingerprint, routeFingerprint } from '../src/session/session-reuse.js'
+import {
+  outputHash,
+  prefixHash,
+  ROUTE_FINGERPRINT_VERSION,
+  routeBaseFingerprint,
+  routeFingerprint,
+} from '../src/session/session-reuse.js'
 import { createFileSessionStore, readSessionMap } from '../src/session/session-store.js'
-import { apply } from '../src/index.js'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Config } from '../src/settings.js'
 import { ANTIGRAVITY_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from '../src/shared/rpc-contract.js'
 import {
@@ -43,11 +49,17 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       llm: { registerAdapter },
       logger: { info: vi.fn(), warn: vi.fn() },
       emit,
-      get: (name: string) => name === 'typert'
-        ? { register: (c: unknown) => { registeredContributions.push(c); return () => {} } }
-        : name === 'settings'
-          ? { configure: vi.fn(() => () => {}) }
-          : undefined,
+      get: (name: string) =>
+        name === 'typert'
+          ? {
+              register: (c: unknown) => {
+                registeredContributions.push(c)
+                return () => {}
+              },
+            }
+          : name === 'settings'
+            ? { configure: vi.fn(() => () => {}) }
+            : undefined,
       on: (event: string, fn: (...args: unknown[]) => void) => {
         const list = listeners.get(event) ?? []
         list.push(fn)
@@ -102,17 +114,21 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const ctx = {
       subprocess: { spawn: vi.fn() },
       logger: { info, warn },
-      get: (name: string) => name === 'typert'
-        ? {
-            register: (_c: unknown) => {
-              attempt += 1
-              // 前两次模拟「旧实例仍持有注册」
-              if (attempt <= 2) throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
-              activeDisposers += 1
-              return () => { activeDisposers -= 1 }
-            },
-          }
-        : undefined,
+      get: (name: string) =>
+        name === 'typert'
+          ? {
+              register: (_c: unknown) => {
+                attempt += 1
+                // 前两次模拟「旧实例仍持有注册」
+                if (attempt <= 2)
+                  throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
+                activeDisposers += 1
+                return () => {
+                  activeDisposers -= 1
+                }
+              },
+            }
+          : undefined,
       inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
       effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
         const res = cb()
@@ -143,14 +159,15 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const ctx = {
       subprocess: { spawn: vi.fn() },
       logger: { info, warn },
-      get: (name: string) => name === 'typert'
-        ? {
-            register: () => {
-              attempts += 1
-              throw new Error('typert: invocation "antigravity/broken" strict codec has no create() factory')
-            },
-          }
-        : undefined,
+      get: (name: string) =>
+        name === 'typert'
+          ? {
+              register: () => {
+                attempts += 1
+                throw new Error('typert: invocation "antigravity/broken" strict codec has no create() factory')
+              },
+            }
+          : undefined,
       inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
       effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
         cb()
@@ -169,22 +186,25 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const warn = vi.fn()
     const info = vi.fn()
     const uncaught: unknown[] = []
-    const onUncaught = (err: unknown) => { uncaught.push(err) }
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err)
+    }
 
     const ctx = {
       subprocess: { spawn: vi.fn() },
       logger: { info, warn },
-      get: (name: string) => name === 'typert'
-        ? {
-            register: () => {
-              attempts += 1
-              if (attempts === 1) {
-                throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
-              }
-              throw new Error('typert: host fiber inactive')
-            },
-          }
-        : undefined,
+      get: (name: string) =>
+        name === 'typert'
+          ? {
+              register: () => {
+                attempts += 1
+                if (attempts === 1) {
+                  throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
+                }
+                throw new Error('typert: host fiber inactive')
+              },
+            }
+          : undefined,
       inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
       effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
         const res = cb()
@@ -241,11 +261,12 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         llm: { registerAdapter: vi.fn(() => vi.fn()) },
         logger: { info: vi.fn(), warn: vi.fn() },
         emit: vi.fn(),
-        get: (name: string) => name === 'typert'
-          ? { register: () => () => {} }
-          : name === 'settings'
-            ? { configure: vi.fn(() => () => {}) }
-            : undefined,
+        get: (name: string) =>
+          name === 'typert'
+            ? { register: () => () => {} }
+            : name === 'settings'
+              ? { configure: vi.fn(() => () => {}) }
+              : undefined,
         on: (event: string, fn: (...args: unknown[]) => void) => {
           const list = listeners.get(event) ?? []
           list.push(fn)
@@ -292,21 +313,33 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     let installRuns = 0
     let releaseInstall!: () => void
     let installEntered!: () => void
-    const installEnteredPromise = new Promise<void>((r) => { installEntered = r })
-    const installGate = new Promise<void>((r) => { releaseInstall = r })
+    const installEnteredPromise = new Promise<void>((r) => {
+      installEntered = r
+    })
+    const installGate = new Promise<void>((r) => {
+      releaseInstall = r
+    })
 
     const cliEvents: string[] = []
     let statsRuns = 0
     let activeStorageOps = 0
     let maxStorageConcurrency = 0
     let releaseStats!: () => void
-    const statsGate = new Promise<void>((r) => { releaseStats = r })
+    const statsGate = new Promise<void>((r) => {
+      releaseStats = r
+    })
     let statsEntered!: () => void
-    const statsEnteredPromise = new Promise<void>((r) => { statsEntered = r })
+    const statsEnteredPromise = new Promise<void>((r) => {
+      statsEntered = r
+    })
     let releaseCompact!: () => void
-    const compactGate = new Promise<void>((r) => { releaseCompact = r })
+    const compactGate = new Promise<void>((r) => {
+      releaseCompact = r
+    })
     let compactEntered!: () => void
-    const compactEnteredPromise = new Promise<void>((r) => { compactEntered = r })
+    const compactEnteredPromise = new Promise<void>((r) => {
+      compactEntered = r
+    })
 
     const svc = new AntigravityRemoteService(new Context(), {
       accounts,
@@ -409,22 +442,23 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const accId = accounts.active().id
     expect(accId).toBe('acc_rev_1')
 
-    const usageJson = (plan: string, pct: number) => JSON.stringify({
-      status: 'SUCCESS',
-      command: {
-        name: 'usage',
-        data: {
-          plan_name: plan,
-          groups: [
-            {
-              display_name: 'Gemini',
-              models: ['gemini-4-neon'],
-              buckets: [{ display_name: '5h', window: '5h', remaining_fraction: pct / 100 }],
-            },
-          ],
+    const usageJson = (plan: string, pct: number) =>
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            plan_name: plan,
+            groups: [
+              {
+                display_name: 'Gemini',
+                models: ['gemini-4-neon'],
+                buckets: [{ display_name: '5h', window: '5h', remaining_fraction: pct / 100 }],
+              },
+            ],
+          },
         },
-      },
-    })
+      })
 
     let usageCalls = 0
     let releaseFirst!: () => void
@@ -443,7 +477,9 @@ describe('AntigravityRemoteService & plugin composition root', () => {
           const snapshotPct = currentPct
           if (usageCalls === pauseOnCall) {
             firstEntered()
-            await new Promise<void>((r) => { releaseFirst = r })
+            await new Promise<void>((r) => {
+              releaseFirst = r
+            })
           }
           return { exitCode: 0, stdout: usageJson(snapshotPlan, snapshotPct), stderr: '' }
         },
@@ -453,7 +489,9 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     })
 
     // 1. 无 requestedId：在途期间活跃账号原地重登（revision 递增），必须重查并返回新账号额度
-    let entered = new Promise<void>((r) => { firstEntered = r })
+    let entered = new Promise<void>((r) => {
+      firstEntered = r
+    })
     const activeRead = svc.readQuota()
     await entered
     currentPlan = 'Plan New'
@@ -467,7 +505,9 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
     // 2. 带 requestedId：在途期间该账号原地重登，必须校验 revision 并重查返回新额度
     pauseOnCall = 3
-    entered = new Promise<void>((r) => { firstEntered = r })
+    entered = new Promise<void>((r) => {
+      firstEntered = r
+    })
     const targetedRead = svc.readQuota({ accountId: accId, force: true })
     await entered
     currentPlan = 'Plan Relogin 2'
@@ -481,7 +521,9 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
     // 3. 带 requestedId：在途期间账号被删除，必须抛出账号不存在错误
     pauseOnCall = 5
-    entered = new Promise<void>((r) => { firstEntered = r })
+    entered = new Promise<void>((r) => {
+      firstEntered = r
+    })
     const deletedRead = svc.readQuota({ accountId: accId, force: true })
     await entered
     await accounts.remove(accId)
@@ -522,8 +564,12 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     dirs.push(baseDir)
 
     const driver = {
-      async startInteractiveLogin() { throw new Error('not used') },
-      async probeAccountStatus() { return { signedIn: true, email: 'stor@example.com' } },
+      async startInteractiveLogin() {
+        throw new Error('not used')
+      },
+      async probeAccountStatus() {
+        return { signedIn: true, email: 'stor@example.com' }
+      },
     }
     let seqId = 0
     const accounts = new AccountsManager({
@@ -542,9 +588,13 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const maxPerDir = new Map<string, number>()
     const statsHomes: Array<string | undefined> = []
     let cleanEntered!: () => void
-    const cleanEnteredPromise = new Promise<void>((r) => { cleanEntered = r })
+    const cleanEnteredPromise = new Promise<void>((r) => {
+      cleanEntered = r
+    })
     let releaseClean!: () => void
-    const cleanGate = new Promise<void>((r) => { releaseClean = r })
+    const cleanGate = new Promise<void>((r) => {
+      releaseClean = r
+    })
 
     const rawRun = async ({ argv, homeDir }: { argv: readonly string[]; homeDir?: string }) => {
       const key = homeDir ?? '__system__'
@@ -607,6 +657,34 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     expect(statsHomes).toContain(dirB)
 
     cleaner.dispose()
+    await accounts.dispose()
+  })
+
+  it('streams live AntigravityEvent notifications via watchEvents and stops cleanly on abort', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-ev-'))
+    dirs.push(baseDir)
+    const accounts = new AccountsManager({ baseDir })
+    const svc = new AntigravityRemoteService(new Context(), {
+      accounts,
+      listModels: async () => ({ status: 'ok', models: [] }),
+      installCli: async () => ({ installed: true, message: 'ok' }),
+    })
+
+    const ac = new AbortController()
+    const received: Array<{ kind: string; accountId?: string }> = []
+    const reader = (async () => {
+      for await (const ev of svc.watchEvents(ac.signal)) {
+        received.push({ kind: ev.kind, accountId: ev.accountId })
+        if (received.length >= 2) ac.abort()
+      }
+    })()
+
+    await new Promise((r) => setTimeout(r, 15))
+    svc.emitEvent({ kind: 'auth-changed', accountId: 'acc-1', timestamp: Date.now() })
+    await svc.installCli()
+    await reader
+    expect(received.some((e) => e.kind === 'auth-changed' && e.accountId === 'acc-1')).toBe(true)
+    expect(received.some((e) => e.kind === 'accounts-changed')).toBe(true)
     await accounts.dispose()
   })
 

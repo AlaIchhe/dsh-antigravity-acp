@@ -10,7 +10,7 @@ export interface AccountRecord {
   id: string
   alias: string
   email?: string
-  dir?: string
+  dir: string
   createdAt: number
 }
 

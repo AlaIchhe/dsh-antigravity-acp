@@ -13,6 +13,7 @@ import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 
 type GenerateOptions = LlmGenerateOptions<string>
+
 import type { AgentLink } from '../protocol/agent-link.js'
 import { findModelSelector } from './model-router.js'
 import {
@@ -30,15 +31,16 @@ import {
   outputMatches,
   prefixHash,
   prefixMatches,
-  resolveAlignedPrefixOffset,
   ROUTE_FINGERPRINT_VERSION,
+  resolveAlignedPrefixOffset,
   routeBaseFingerprint,
   routeFingerprint,
   routeSystemFingerprint,
   systemMessagesDigest,
   toolsDigest,
 } from './session-reuse.js'
-import type { SessionMapEntry, SessionStore } from './session-store.js'
+import type { SessionMapEntry, SessionStatus, SessionStore } from './session-store.js'
+import { sessionStatusOf } from './session-store.js'
 import { lastAssistantFromOtherProvider } from './transcript.js'
 
 export interface LiveSession {
@@ -95,7 +97,13 @@ function warmContextTokensFromRecord(
 export type SessionDecision =
   | { kind: 'reuse'; live: LiveSession; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { kind: 'resume'; entry: SessionMapEntry; needsConfigUpdate: boolean; deltaStartIndex?: number }
-  | { kind: 'fork'; parentKey: string; parentEntry: EvaluatedRecord; needsConfigUpdate: boolean; deltaStartIndex?: number }
+  | {
+      kind: 'fork'
+      parentKey: string
+      parentEntry: EvaluatedRecord
+      needsConfigUpdate: boolean
+      deltaStartIndex?: number
+    }
   | { kind: 'reset-fresh'; reason: string }
   | { kind: 'unrecoverable'; reason: string }
 
@@ -154,10 +162,15 @@ export function evaluateRecordContinuity(
 ):
   | { ok: true; needsConfigUpdate: boolean; deltaStartIndex?: number }
   | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
-  if (record.resetPending === true) {
-    return { ok: false, kind: 'reset-fresh', reason: '会话已标记待重建（上一轮重建未完成或远端会话已失效），按新会话继续（历史保留）' }
+  const status: SessionStatus = sessionStatusOf(record)
+  if (status === 'reset-pending') {
+    return {
+      ok: false,
+      kind: 'reset-fresh',
+      reason: '会话已标记待重建（上一轮重建未完成或远端会话已失效），按新会话继续（历史保留）',
+    }
   }
-  if (record.inFlight === true) {
+  if (status === 'in-flight') {
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
   }
   if (record.cwd !== cwd) {
@@ -198,8 +211,9 @@ export function evaluateRecordContinuity(
       return { ok: false, kind: 'reset-fresh', reason: '会话已触发上下文压缩，按新会话开始' }
     }
     if (options.messages.length <= record.sentCount) {
-      const exactSamePrefix = options.messages.length === record.sentCount
-        && prefixMatches(options.messages, record.sentCount, record.sentHash)
+      const exactSamePrefix =
+        options.messages.length === record.sentCount &&
+        prefixMatches(options.messages, record.sentCount, record.sentHash)
       if (!exactSamePrefix && hasMatchingTailOutputWithNewInput(options.messages, record.outputHash)) {
         return { ok: false, kind: 'reset-fresh', reason: '历史注入消息已缩减或改写，按新会话继续（历史保留）' }
       }
@@ -219,16 +233,20 @@ export function evaluateRecordContinuity(
   }
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
     if (looksLikeInterruptedTurn(fresh, record.outputHash)) {
-      return { ok: false, kind: 'reset-fresh', reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始` }
+      return {
+        ok: false,
+        kind: 'reset-fresh',
+        reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始`,
+      }
     }
     return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
   }
-  if (incrementalMessages(options.messages, deltaStartIndex, { skipToolResults: record.cancelled === true }).length === 0) {
+  if (
+    incrementalMessages(options.messages, deltaStartIndex, { skipToolResults: record.cancelled === true }).length === 0
+  ) {
     return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
   }
-  return adjustedByPrefixAlignment
-    ? { ok: true, needsConfigUpdate, deltaStartIndex }
-    : { ok: true, needsConfigUpdate }
+  return adjustedByPrefixAlignment ? { ok: true, needsConfigUpdate, deltaStartIndex } : { ok: true, needsConfigUpdate }
 }
 
 export interface CompactionForkSource {
@@ -275,9 +293,7 @@ export function evaluateCompactionForkSource(
   options: GenerateOptions,
   cwd: string,
   currentAccountId?: string,
-):
-  | { ok: true; source: CompactionForkSource }
-  | { ok: false; reason: string } {
+): { ok: true; source: CompactionForkSource } | { ok: false; reason: string } {
   if (record.resetPending === true) {
     return { ok: false, reason: '源会话已标记待重建，跳过压缩分叉' }
   }
@@ -309,7 +325,7 @@ export function evaluateCompactionForkSource(
     return { ok: false, reason: '压缩消息不足，直接走冷重放' }
   }
   const trailing = options.messages[options.messages.length - 1]
-  if (!trailing || trailing.role !== 'user') {
+  if (trailing?.role !== 'user') {
     return { ok: false, reason: '压缩请求末尾缺少用户指令消息' }
   }
   const shadowedPrefix = options.messages.slice(0, -1)
@@ -324,8 +340,9 @@ export function evaluateCompactionForkSource(
   if (aligned !== undefined) {
     const extra = shadowedPrefix.slice(aligned.offset)
     if (extra.length > 0) {
-      const onlyMatchingReply = extra.every((m) => m.role === 'assistant')
-        && (record.outputHash === undefined || outputMatches(extra, record.outputHash))
+      const onlyMatchingReply =
+        extra.every((m) => m.role === 'assistant') &&
+        (record.outputHash === undefined || outputMatches(extra, record.outputHash))
       if (!onlyMatchingReply) {
         if (hasMatchingLateToolResults(extra, record.outputHash)) {
           extraUndeliveredMessages = extra.filter((m) => m.role !== 'assistant')
@@ -419,10 +436,7 @@ export class SessionCoordinator {
     resumeEnabled: boolean
     currentAccountId?: string
     currentAccountRevision?: number
-  }): Promise<
-    | { ok: true; source: CompactionForkSource }
-    | { ok: false; reason: string }
-  > {
+  }): Promise<{ ok: true; source: CompactionForkSource } | { ok: false; reason: string }> {
     const { sourceKey, options, resumeEnabled, currentAccountId, currentAccountRevision } = input
     if (this.#compactionPendingReset.has(sourceKey)) {
       return { ok: false, reason: '源会话已压缩待下一轮重建，跳过再次分叉' }
@@ -430,11 +444,11 @@ export class SessionCoordinator {
     const live = this.#live.get(sourceKey)
     if (live) {
       if (
-        currentAccountId !== undefined
-        && live.accountId === currentAccountId
-        && currentAccountRevision !== undefined
-        && live.accountRevision !== undefined
-        && live.accountRevision !== currentAccountRevision
+        currentAccountId !== undefined &&
+        live.accountId === currentAccountId &&
+        currentAccountRevision !== undefined &&
+        live.accountRevision !== undefined &&
+        live.accountRevision !== currentAccountRevision
       ) {
         return { ok: false, reason: '当前账号已重新登录' }
       }
@@ -533,11 +547,11 @@ export class SessionCoordinator {
     if (live) {
       // 当前账号重新登录（同 accountId 但 revision 递增）：清掉旧句柄并新建会话以启用新凭据。
       if (
-        currentAccountId !== undefined
-        && live.accountId === currentAccountId
-        && currentAccountRevision !== undefined
-        && live.accountRevision !== undefined
-        && live.accountRevision !== currentAccountRevision
+        currentAccountId !== undefined &&
+        live.accountId === currentAccountId &&
+        currentAccountRevision !== undefined &&
+        live.accountRevision !== undefined &&
+        live.accountRevision !== currentAccountRevision
       ) {
         this.markResetPending(key, { live })
         await this.#store?.flush()
@@ -566,22 +580,19 @@ export class SessionCoordinator {
         const currentTools = toolsDigest(options.tools)
         if (live.toolsDigest !== undefined && live.toolsDigest !== currentTools) {
           log?.info(
-            `antigravity-acp: 工具目录已变化（${live.toolsDigest.slice(0, 8)} → ${currentTools.slice(0, 8)}），`
-            + '本轮仍复用原 ACP 会话；新工具从下一个新会话开始可用',
+            `antigravity-acp: 工具目录已变化（${live.toolsDigest.slice(0, 8)} → ${currentTools.slice(0, 8)}），` +
+              '本轮仍复用原 ACP 会话；新工具从下一个新会话开始可用',
           )
         }
         const currentSystem = systemMessagesDigest(options.messages)
         if (live.systemDigest !== undefined && live.systemDigest !== currentSystem) {
           live.systemDigest = currentSystem
-          log?.info(
-            'antigravity-acp: 系统提示消息已刷新，本轮仍复用原 ACP 会话；'
-            + '新系统提示从下一个新会话开始生效',
-          )
+          log?.info('antigravity-acp: 系统提示消息已刷新，本轮仍复用原 ACP 会话；' + '新系统提示从下一个新会话开始生效')
         }
         if (check.deltaStartIndex !== undefined) {
           log?.info(
-            `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${live.sentCount} → ${check.deltaStartIndex}），`
-            + '已按主干原位对齐复用原 ACP 会话（免冷重放）',
+            `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${live.sentCount} → ${check.deltaStartIndex}），` +
+              '已按主干原位对齐复用原 ACP 会话（免冷重放）',
           )
         }
         return {
@@ -612,12 +623,12 @@ export class SessionCoordinator {
       if (isParentBusy?.(parentKey)) return undefined
       const parentLive = this.#live.get(parentKey)
       if (
-        parentLive
-        && currentAccountId !== undefined
-        && parentLive.accountId === currentAccountId
-        && currentAccountRevision !== undefined
-        && parentLive.accountRevision !== undefined
-        && parentLive.accountRevision !== currentAccountRevision
+        parentLive &&
+        currentAccountId !== undefined &&
+        parentLive.accountId === currentAccountId &&
+        currentAccountRevision !== undefined &&
+        parentLive.accountRevision !== undefined &&
+        parentLive.accountRevision !== currentAccountRevision
       ) {
         return undefined
       }
@@ -667,8 +678,8 @@ export class SessionCoordinator {
     }
     if (check.deltaStartIndex !== undefined) {
       log?.info(
-        `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${entry.sentCount} → ${check.deltaStartIndex}），`
-        + '将按主干原位对齐 session/resume（免冷重放）',
+        `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${entry.sentCount} → ${check.deltaStartIndex}），` +
+          '将按主干原位对齐 session/resume（免冷重放）',
       )
     }
     return {
@@ -752,7 +763,9 @@ export class SessionCoordinator {
       ...(input.entry.coreSentCount === undefined ? {} : { coreSentCount: input.entry.coreSentCount }),
       ...(input.entry.coreSentHash === undefined ? {} : { coreSentHash: input.entry.coreSentHash }),
       ...(input.entry.coreSkeletonHash === undefined ? {} : { coreSkeletonHash: input.entry.coreSkeletonHash }),
-      ...(input.entry.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...input.entry.sentDeveloperDigests] }),
+      ...(input.entry.sentDeveloperDigests === undefined
+        ? {}
+        : { sentDeveloperDigests: [...input.entry.sentDeveloperDigests] }),
       outputHash: input.entry.outputHash,
       route: resolvedRoute,
       // 旧映射没有 routeBase/routeSystem 时由调用方按当前请求补齐；两处都没有则留空，
@@ -802,8 +815,12 @@ export class SessionCoordinator {
       sentHash: input.parentEntry.sentHash,
       ...(input.parentEntry.coreSentCount === undefined ? {} : { coreSentCount: input.parentEntry.coreSentCount }),
       ...(input.parentEntry.coreSentHash === undefined ? {} : { coreSentHash: input.parentEntry.coreSentHash }),
-      ...(input.parentEntry.coreSkeletonHash === undefined ? {} : { coreSkeletonHash: input.parentEntry.coreSkeletonHash }),
-      ...(input.parentEntry.sentDeveloperDigests === undefined ? {} : { sentDeveloperDigests: [...input.parentEntry.sentDeveloperDigests] }),
+      ...(input.parentEntry.coreSkeletonHash === undefined
+        ? {}
+        : { coreSkeletonHash: input.parentEntry.coreSkeletonHash }),
+      ...(input.parentEntry.sentDeveloperDigests === undefined
+        ? {}
+        : { sentDeveloperDigests: [...input.parentEntry.sentDeveloperDigests] }),
       ...(input.parentEntry.sentMessages === undefined ? {} : { sentMessages: [...input.parentEntry.sentMessages] }),
       ...(input.parentEntry.outputHash === undefined ? {} : { outputHash: input.parentEntry.outputHash }),
       route: input.route,
@@ -827,11 +844,7 @@ export class SessionCoordinator {
   }
 
   /** 原位 `session/set_config_option` 切换模型或思考档位成功后，同步内存句柄的路由指纹与配置快照。 */
-  updateLiveRoute(
-    live: LiveSession,
-    options: GenerateOptions,
-    configOptions?: readonly SessionConfigOption[],
-  ): void {
+  updateLiveRoute(live: LiveSession, options: GenerateOptions, configOptions?: readonly SessionConfigOption[]): void {
     live.route = routeFingerprint(options)
     live.routeBase = routeBaseFingerprint(options)
     live.routeSystem = routeSystemFingerprint(options)

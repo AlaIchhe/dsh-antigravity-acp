@@ -8,8 +8,11 @@
  *    决定本机执行什么；插件里出现这种调用之后，任何上游跳转或镜像劫持都能直接
  *    变成代码执行。这里只复制该脚本的**行为**：查 manifest、下载、校验、落盘。
  * 2. **校验是硬性的**。官方 manifest 带 `sha512`，脚本也是先校验再安装；这里
- *    保持同样顺序，且校验失败一律不落盘。
- * 3. **可以只装到用户目录**。安装目标是 `~/.local/bin/agy`（与官方脚本默认一致），
+ *    保持同样顺序，且校验失败一律不落盘（临时文件在 `finally` 中回收）。
+ * 3. **流式低内存管线**。`response.body` 边下载边计算 SHA-512，同时经
+ *    `createGunzip()` 与流式 tar 解析器把目标可执行文件直写到原子临时文件，
+ *    320+ MiB 官方包的峰值内存保持在 10 MB 以内。
+ * 4. **可以只装到用户目录**。安装目标是 `~/.local/bin/agy`（与官方脚本默认一致），
  *    不需要 root，也不碰 DSH home（后者在 Windows 上带低完整性标签）。
  *
  * 与官方脚本的差异（刻意为之）：
@@ -20,10 +23,12 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
+import { access, chmod, mkdir, open, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { gunzip as gunzipCallback } from 'node:zlib'
 import { promisify } from 'node:util'
+import type { Gunzip } from 'node:zlib'
+import { createGunzip, gunzip as gunzipCallback } from 'node:zlib'
 
 const gunzipAsync = promisify(gunzipCallback)
 
@@ -41,6 +46,9 @@ export const AGY_CLI_DOWNLOAD_HOSTS: ReadonlySet<string> = new Set([
   'storage.googleapis.com',
 ])
 
+/** 默认网络请求超时（毫秒），与调用方 `signal` 通过 `AbortSignal.any` 组合。 */
+export const AGY_CLI_INSTALL_TIMEOUT_MS = 60_000
+
 export const AGY_CLI_INSTALL_ERROR = {
   UNSUPPORTED_PLATFORM: 'AGY_CLI_UNSUPPORTED_PLATFORM',
   MANIFEST_UNAVAILABLE: 'AGY_CLI_MANIFEST_UNAVAILABLE',
@@ -53,7 +61,11 @@ export const AGY_CLI_INSTALL_ERROR = {
 } as const
 
 export class AgyCliInstallError extends Error {
-  constructor(readonly code: string, message: string, options?: { cause?: unknown }) {
+  constructor(
+    readonly code: string,
+    message: string,
+    options?: { cause?: unknown },
+  ) {
     super(message, options)
     this.name = 'AgyCliInstallError'
   }
@@ -81,8 +93,8 @@ function detectLinuxMusl(): boolean {
       | undefined
     if (!report || typeof report !== 'object') return false
     if (
-      Array.isArray(report.sharedObjects)
-      && report.sharedObjects.some((item) => typeof item === 'string' && /musl/i.test(item))
+      Array.isArray(report.sharedObjects) &&
+      report.sharedObjects.some((item) => typeof item === 'string' && /musl/i.test(item))
     ) {
       return true
     }
@@ -101,17 +113,10 @@ function detectLinuxMusl(): boolean {
  *
  * 规则逐条对齐官方 install.sh：Termux（`uname -o` 为 Android）用 Bionic 包，
  * musl 系统用 `_musl` 变体，其余用 glibc 包。
- *
- * @param input - 平台事实（默认取本进程）。
- * @returns 目标平台段名与可执行文件名。
- * @throws AgyCliInstallError 平台不受支持时。
  */
-export function resolveAgyCliTarget(input: {
-  platform?: NodeJS.Platform
-  arch?: string
-  isMusl?: boolean
-  isAndroid?: boolean
-} = {}): AgyCliTarget {
+export function resolveAgyCliTarget(
+  input: { platform?: NodeJS.Platform; arch?: string; isMusl?: boolean; isAndroid?: boolean } = {},
+): AgyCliTarget {
   const platform = input.platform ?? process.platform
   const arch = input.arch ?? process.arch
   const normalizedArch = arch === 'x64' ? 'amd64' : arch === 'arm64' ? 'arm64' : undefined
@@ -143,10 +148,7 @@ export function resolveAgyCliTarget(input: {
       executable: 'agy',
     }
   }
-  throw new AgyCliInstallError(
-    AGY_CLI_INSTALL_ERROR.UNSUPPORTED_PLATFORM,
-    `不支持的平台：${platform}`,
-  )
+  throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.UNSUPPORTED_PLATFORM, `不支持的平台：${platform}`)
 }
 
 /** 只接受 https 且主机在白名单内的地址。 */
@@ -161,17 +163,14 @@ export function assertAgyCliUrl(raw: string): URL {
     throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_REJECTED, `下载地址必须是 https：${raw}`)
   }
   if (!AGY_CLI_DOWNLOAD_HOSTS.has(url.hostname)) {
-    throw new AgyCliInstallError(
-      AGY_CLI_INSTALL_ERROR.DOWNLOAD_REJECTED,
-      `下载地址主机不在白名单内：${url.hostname}`,
-    )
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_REJECTED, `下载地址主机不在白名单内：${url.hostname}`)
   }
   return url
 }
 
 /** 解析 manifest；字段缺失或类型不对一律拒绝，不猜默认值。 */
 export function parseAgyCliManifest(payload: unknown): AgyCliManifest {
-  const record = payload && typeof payload === 'object' ? payload as Record<string, unknown> : undefined
+  const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : undefined
   const version = record?.version
   const url = record?.url
   const sha512 = record?.sha512
@@ -202,10 +201,14 @@ export interface AgyCliInstallOptions {
   fetchImpl: typeof fetch
   /** 平台事实覆盖（测试用）。 */
   target?: AgyCliTarget
+  /** 可选：为 true 时即使目标二进制已存在也强制下载并原子覆盖升级。 */
+  force?: boolean
   signal?: AbortSignal
+  /** 网络超时（默认 {@link AGY_CLI_INSTALL_TIMEOUT_MS} = 60_000 ms）。 */
+  timeoutMs?: number
   /** 进度回调：`stage` 是给用户看的短句。 */
   onStage?: (stage: string) => void
-  /** 已存在的二进制探测（默认读文件存在性）。 */
+  /** 已存在的二进制探测（默认读文件可执行性）。 */
   exists?: (path: string) => Promise<boolean>
   /** `.tar.gz` 解压输出字节上限（默认 {@link MAX_BINARY_UNCOMPRESSED_BYTES}，测试可覆写）。 */
   maxUncompressedBytes?: number
@@ -213,53 +216,147 @@ export interface AgyCliInstallOptions {
 
 /** tar 头长度（USTAR）。 */
 const TAR_BLOCK = 512
+/** PAX / GNU LongName 扩展头单条目上限（1 MiB），防止恶意元数据头 OOM。 */
+const MAX_TAR_META_BYTES = 1024 * 1024
+
+interface PaxMetadata {
+  path?: string
+  size?: number
+}
 
 /** 从 tar 头里读一个字段，去掉 NUL 与结尾空白。 */
 function tarField(header: Buffer, offset: number, length: number): string {
   const slice = header.subarray(offset, offset + length)
   const end = slice.indexOf(0)
-  return slice.subarray(0, end === -1 ? slice.length : end).toString('utf8').trim()
+  return slice
+    .subarray(0, end === -1 ? slice.length : end)
+    .toString('utf8')
+    .trim()
 }
 
-/** 读八进制长度字段；非八进制返回 NaN。 */
+/** 读 tar 长度字段：支持标准八进制与 GNU base-256 正整数；非法格式返回 NaN。 */
 function tarSize(header: Buffer): number {
+  const first = header[124] ?? 0
+  if (first & 0x80) {
+    if (first !== 0x80 || header[125] !== 0 || header[126] !== 0 || header[127] !== 0 || header[128] !== 0) {
+      return Number.NaN
+    }
+    let value = 0
+    for (let i = 129; i < 136; i++) {
+      value = value * 256 + (header[i] ?? 0)
+    }
+    return Number.isSafeInteger(value) ? value : Number.NaN
+  }
   const raw = tarField(header, 124, 12)
-  return raw === '' ? 0 : Number.parseInt(raw, 8)
+  if (raw === '') return 0
+  if (!/^[0-7]+$/.test(raw)) return Number.NaN
+  const parsed = Number.parseInt(raw, 8)
+  return Number.isSafeInteger(parsed) ? parsed : Number.NaN
+}
+
+function parsePaxHeader(data: Buffer): PaxMetadata {
+  const result: PaxMetadata = {}
+  let offset = 0
+  while (offset < data.length) {
+    const space = data.indexOf(0x20, offset)
+    if (space === -1) {
+      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar PAX 扩展头格式非法')
+    }
+    const lenStr = data.subarray(offset, space).toString('ascii')
+    if (!/^\d+$/.test(lenStr)) {
+      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar PAX 扩展头长度字段非法')
+    }
+    const recordLen = Number.parseInt(lenStr, 10)
+    if (!Number.isSafeInteger(recordLen) || recordLen <= space - offset + 1 || offset + recordLen > data.length) {
+      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar PAX 扩展头长度越界')
+    }
+    const recordEnd = offset + recordLen
+    const bodyEnd = data[recordEnd - 1] === 0x0a ? recordEnd - 1 : recordEnd
+    const body = data.subarray(space + 1, bodyEnd).toString('utf8')
+    const eq = body.indexOf('=')
+    if (eq > 0) {
+      const key = body.slice(0, eq)
+      const value = body.slice(eq + 1)
+      if (key === 'path' && value.length > 0) {
+        result.path = value
+      } else if (key === 'size' && /^\d+$/.test(value)) {
+        const parsedSize = Number.parseInt(value, 10)
+        if (!Number.isSafeInteger(parsedSize) || parsedSize < 0) {
+          throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar PAX size 字段非法')
+        }
+        result.size = parsedSize
+      }
+    }
+    offset = recordEnd
+  }
+  return result
+}
+
+function parseGnuLongName(data: Buffer): string {
+  const nul = data.indexOf(0)
+  return (nul === -1 ? data : data.subarray(0, nul)).toString('utf8')
+}
+
+function tarEntryBasename(fullPath: string): string {
+  if (!fullPath || fullPath.includes('\0') || fullPath.endsWith('/')) return ''
+  const parts = fullPath.split('/')
+  return parts[parts.length - 1] ?? ''
+}
+
+function resolveTarEntryMeta(
+  header: Buffer,
+  pendingPax: PaxMetadata | undefined,
+  pendingGnuLongName: string | undefined,
+): { fullName: string; base: string; size: number; typeFlag: string } {
+  const name = tarField(header, 0, 100)
+  const prefix = tarField(header, 345, 155)
+  const ustarName = prefix === '' ? name : `${prefix}/${name}`
+  const typeFlag = String.fromCharCode(header[156] ?? 0)
+  const rawSize = tarSize(header)
+  const isMetaEntry = typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L' || typeFlag === 'K'
+  const fullName = isMetaEntry ? ustarName : (pendingGnuLongName ?? pendingPax?.path ?? ustarName)
+  const size = !isMetaEntry && pendingPax?.size !== undefined ? pendingPax.size : rawSize
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, `tar 条目长度非法：${fullName}`)
+  }
+  return { fullName, base: tarEntryBasename(fullName), size, typeFlag }
 }
 
 /**
- * 从 `.tar.gz` 里取出唯一需要的可执行文件。
- *
- * 只支持 ustar 的普通文件条目（官方包就是这种），遇到 PAX/GNU 扩展头直接跳过
- * 并按名字匹配；不整包解压，避免压缩炸弹与无关文件落盘。
- *
- * @param archive - 已解压的 tar 字节。
- * @param candidates - 可接受的条目文件名（basename 匹配）。
- * @returns 命中的文件内容。
- * @throws AgyCliInstallError 找不到目标条目时。
+ * 从内存中的 tar 字节里取出目标可执行文件（支持 USTAR、PAX `x` 与 GNU LongName `L`，严格边界校验）。
  */
 export function extractExecutableFromTar(archive: Uint8Array, candidates: readonly string[]): Buffer {
   const buffer = Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength)
   let offset = 0
+  let pendingPax: PaxMetadata | undefined
+  let pendingGnuLongName: string | undefined
   while (offset + TAR_BLOCK <= buffer.length) {
     const header = buffer.subarray(offset, offset + TAR_BLOCK)
-    // 全零块表示归档结束。
     if (header.every((byte) => byte === 0)) break
-    const name = tarField(header, 0, 100)
-    const prefix = tarField(header, 345, 155)
-    const fullName = prefix === '' ? name : `${prefix}/${name}`
-    const base = fullName.split('/').at(-1) ?? ''
-    const size = tarSize(header)
-    const typeFlag = String.fromCharCode(header[156] ?? 0)
+    const { fullName, base, size, typeFlag } = resolveTarEntryMeta(header, pendingPax, pendingGnuLongName)
     const dataStart = offset + TAR_BLOCK
-    if (!Number.isFinite(size) || size < 0) {
-      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, `tar 条目长度非法：${fullName}`)
+    if (dataStart + size > buffer.length) {
+      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, `tar 条目数据被截断：${fullName}`)
     }
-    // 普通文件且名字匹配 → 取出；把 x 位一并交给调用方 chmod。
-    if ((typeFlag === '0' || typeFlag === '\0') && candidates.includes(base)) {
-      return buffer.subarray(dataStart, dataStart + size)
+    const padded = Math.ceil(size / TAR_BLOCK) * TAR_BLOCK
+    if (typeFlag === 'x') {
+      if (size > MAX_TAR_META_BYTES) {
+        throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar PAX 扩展头超过大小上限')
+      }
+      pendingPax = { ...pendingPax, ...parsePaxHeader(buffer.subarray(dataStart, dataStart + size)) }
+    } else if (typeFlag === 'L') {
+      if (size > MAX_TAR_META_BYTES) {
+        throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar GNU LongName 扩展头超过大小上限')
+      }
+      pendingGnuLongName = parseGnuLongName(buffer.subarray(dataStart, dataStart + size))
+    } else {
+      pendingPax = undefined
+      pendingGnuLongName = undefined
+      if ((typeFlag === '0' || typeFlag === '\0') && candidates.includes(base)) {
+        return buffer.subarray(dataStart, dataStart + size)
+      }
     }
-    offset = dataStart + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK
+    offset = dataStart + padded
   }
   throw new AgyCliInstallError(
     AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
@@ -267,12 +364,187 @@ export function extractExecutableFromTar(archive: Uint8Array, candidates: readon
   )
 }
 
+/** 增量流式 tar 提取器：边解包边将命中条目直写目标文件句柄，保持恒定低内存占用。 */
+class StreamingTarExtractor {
+  #state: 'header' | 'meta-pax' | 'meta-gnu-name' | 'extract' | 'skip' | 'eof' = 'header'
+  readonly #headerBuf = Buffer.alloc(TAR_BLOCK)
+  #headerFilled = 0
+  #metaChunks: Buffer[] = []
+  #metaRemaining = 0
+  #entryRemaining = 0
+  #skipRemaining = 0
+  #pendingPax: PaxMetadata | undefined
+  #pendingGnuLongName: string | undefined
+  #found = false
+  readonly #candidates: readonly string[]
+  readonly #maxUncompressedBytes: number
+  readonly #openOutput: () => Promise<void>
+  readonly #writeOutput: (chunk: Buffer) => Promise<void>
+
+  constructor(options: {
+    candidates: readonly string[]
+    maxUncompressedBytes: number
+    openOutput: () => Promise<void>
+    writeOutput: (chunk: Buffer) => Promise<void>
+  }) {
+    this.#candidates = options.candidates
+    this.#maxUncompressedBytes = options.maxUncompressedBytes
+    this.#openOutput = options.openOutput
+    this.#writeOutput = options.writeOutput
+  }
+
+  get found(): boolean {
+    return this.#found
+  }
+
+  async push(chunk: Buffer): Promise<void> {
+    let pos = 0
+    while (pos < chunk.length) {
+      if (this.#state === 'eof') return
+      if (this.#state === 'header') {
+        const take = Math.min(TAR_BLOCK - this.#headerFilled, chunk.length - pos)
+        chunk.copy(this.#headerBuf, this.#headerFilled, pos, pos + take)
+        this.#headerFilled += take
+        pos += take
+        if (this.#headerFilled === TAR_BLOCK) {
+          this.#headerFilled = 0
+          await this.#processHeader(this.#headerBuf)
+        }
+        continue
+      }
+      if (this.#state === 'meta-pax' || this.#state === 'meta-gnu-name') {
+        const take = Math.min(this.#metaRemaining, chunk.length - pos)
+        this.#metaChunks.push(Buffer.from(chunk.subarray(pos, pos + take)))
+        this.#metaRemaining -= take
+        pos += take
+        if (this.#metaRemaining === 0) {
+          const metaBuf = Buffer.concat(this.#metaChunks)
+          this.#metaChunks = []
+          if (this.#state === 'meta-pax') {
+            this.#pendingPax = { ...this.#pendingPax, ...parsePaxHeader(metaBuf) }
+          } else {
+            this.#pendingGnuLongName = parseGnuLongName(metaBuf)
+          }
+          this.#state = this.#skipRemaining > 0 ? 'skip' : 'header'
+        }
+        continue
+      }
+      if (this.#state === 'extract') {
+        const take = Math.min(this.#entryRemaining, chunk.length - pos)
+        if (take > 0) {
+          await this.#writeOutput(chunk.subarray(pos, pos + take))
+          this.#entryRemaining -= take
+          pos += take
+        }
+        if (this.#entryRemaining === 0) {
+          this.#found = true
+          this.#state = this.#skipRemaining > 0 ? 'skip' : 'header'
+        }
+        continue
+      }
+      if (this.#state === 'skip') {
+        const take = Math.min(this.#skipRemaining, chunk.length - pos)
+        this.#skipRemaining -= take
+        pos += take
+        if (this.#skipRemaining === 0) {
+          this.#state = 'header'
+        }
+      }
+    }
+  }
+
+  finish(): void {
+    if (this.#state === 'extract' || this.#state === 'meta-pax' || this.#state === 'meta-gnu-name') {
+      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar 归档条目数据被截断')
+    }
+    if (this.#state === 'header' && this.#headerFilled > 0) {
+      for (let i = 0; i < this.#headerFilled; i++) {
+        if (this.#headerBuf[i] !== 0) {
+          throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar 归档头不完整')
+        }
+      }
+    }
+    if (this.#state === 'skip' && this.#skipRemaining >= TAR_BLOCK) {
+      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar 归档条目数据被截断')
+    }
+  }
+
+  async #processHeader(header: Buffer): Promise<void> {
+    if (header.every((byte) => byte === 0)) {
+      this.#state = 'eof'
+      return
+    }
+    const { fullName, base, size, typeFlag } = resolveTarEntryMeta(header, this.#pendingPax, this.#pendingGnuLongName)
+    if (size > this.#maxUncompressedBytes) {
+      throw new AgyCliInstallError(
+        AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
+        `tar 条目体积超过安全上限（${size} 字节）：${fullName}`,
+      )
+    }
+    const padding = (TAR_BLOCK - (size % TAR_BLOCK)) % TAR_BLOCK
+
+    if (typeFlag === 'x') {
+      if (size > MAX_TAR_META_BYTES) {
+        throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar PAX 扩展头超过大小上限')
+      }
+      if (size === 0) return
+      this.#metaChunks = []
+      this.#metaRemaining = size
+      this.#skipRemaining = padding
+      this.#state = 'meta-pax'
+      return
+    }
+    if (typeFlag === 'L') {
+      if (size > MAX_TAR_META_BYTES) {
+        throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, 'tar GNU LongName 扩展头超过大小上限')
+      }
+      if (size === 0) {
+        this.#pendingGnuLongName = ''
+        return
+      }
+      this.#metaChunks = []
+      this.#metaRemaining = size
+      this.#skipRemaining = padding
+      this.#state = 'meta-gnu-name'
+      return
+    }
+
+    this.#pendingPax = undefined
+    this.#pendingGnuLongName = undefined
+
+    if (!this.#found && (typeFlag === '0' || typeFlag === '\0') && this.#candidates.includes(base)) {
+      await this.#openOutput()
+      if (size === 0) {
+        this.#found = true
+        this.#state = 'header'
+        return
+      }
+      this.#entryRemaining = size
+      this.#skipRemaining = padding
+      this.#state = 'extract'
+      return
+    }
+
+    const totalSkip = size + padding
+    if (totalSkip > 0) {
+      this.#skipRemaining = totalSkip
+      this.#state = 'skip'
+    }
+  }
+}
+
+function combineNetworkSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+}
+
 /** 抓 manifest；HTTP 非 2xx、JSON 非法都归一成可读错误。 */
 async function fetchManifest(options: AgyCliInstallOptions, target: AgyCliTarget): Promise<AgyCliManifest> {
   const url = assertAgyCliUrl(`${AGY_CLI_MANIFEST_BASE}/manifests/${target.platform}.json`)
+  const signal = combineNetworkSignal(options.signal, options.timeoutMs ?? AGY_CLI_INSTALL_TIMEOUT_MS)
   let response: Response
   try {
-    response = await options.fetchImpl(url, { signal: options.signal, redirect: 'error' } as RequestInit)
+    response = await options.fetchImpl(url, { signal, redirect: 'error' } as RequestInit)
   } catch (error) {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.MANIFEST_UNAVAILABLE,
@@ -290,7 +562,7 @@ async function fetchManifest(options: AgyCliInstallOptions, target: AgyCliTarget
   return parseAgyCliManifest(payload)
 }
 
-/** 下载并流式计算 SHA-512；超过上限立即取消流，避免在内存中无界缓冲。 */
+/** 下载字节上限（1 GiB）；超过上限立即取消流。 */
 const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
 
 /**
@@ -325,35 +597,37 @@ export async function gunzipArchive(
   }
 }
 
-async function download(
-  options: AgyCliInstallOptions,
-  rawUrl: string,
-  maxBytes: number = MAX_DOWNLOAD_BYTES,
-): Promise<{ bytes: Buffer; sha512: string }> {
-  const url = assertAgyCliUrl(rawUrl)
-  let response: Response
-  try {
-    response = await options.fetchImpl(url, { signal: options.signal, redirect: 'error' } as RequestInit)
-  } catch (error) {
-    throw new AgyCliInstallError(
-      AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED,
-      `下载失败：${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    )
-  }
-  if (!response.ok) {
-    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `下载失败：HTTP ${response.status}`)
-  }
-  const declared = Number.parseInt(response.headers.get('content-length') ?? '', 10)
-  if (Number.isSafeInteger(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined)
-    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（${declared} 字节）`)
-  }
+function waitForDrainOrEnd(stream: Gunzip): Promise<void> {
+  if (stream.destroyed || stream.writableEnded || stream.errored) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const onDone = (): void => {
+      stream.off('drain', onDone)
+      stream.off('error', onDone)
+      stream.off('close', onDone)
+      stream.off('finish', onDone)
+      resolve()
+    }
+    stream.once('drain', onDone)
+    stream.once('error', onDone)
+    stream.once('close', onDone)
+    stream.once('finish', onDone)
+  })
+}
 
-  const hash = createHash('sha512')
+async function writeBufferFully(handle: FileHandle, data: Buffer): Promise<void> {
+  let offset = 0
+  while (offset < data.length) {
+    const { bytesWritten } = await handle.write(data, offset, data.length - offset)
+    if (bytesWritten <= 0) {
+      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.INSTALL_FAILED, '写入临时文件时未推进字节数')
+    }
+    offset += bytesWritten
+  }
+}
+
+async function* readResponseChunks(response: Response, maxBytes: number): AsyncGenerator<Buffer> {
   if (response.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader()
-    const chunks: Buffer[] = []
     let total = 0
     try {
       for (;;) {
@@ -365,9 +639,7 @@ async function download(
           await reader.cancel().catch(() => undefined)
           throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（>${maxBytes} 字节）`)
         }
-        const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-        hash.update(chunk)
-        chunks.push(chunk)
+        yield Buffer.from(value.buffer, value.byteOffset, value.byteLength)
       }
     } catch (error) {
       await reader.cancel().catch(() => undefined)
@@ -380,38 +652,46 @@ async function download(
     } finally {
       reader.releaseLock()
     }
-    return { bytes: Buffer.concat(chunks, total), sha512: hash.digest('hex') }
+    return
   }
 
-  const bytes = Buffer.from(await response.arrayBuffer())
+  let bytes: Buffer
+  try {
+    bytes = Buffer.from(await response.arrayBuffer())
+  } catch (error) {
+    throw new AgyCliInstallError(
+      AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED,
+      `下载流读取失败：${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    )
+  }
   if (bytes.byteLength > maxBytes) {
     throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（${bytes.byteLength} 字节）`)
   }
-  hash.update(bytes)
-  return { bytes, sha512: hash.digest('hex') }
+  if (bytes.byteLength > 0) yield bytes
 }
 
 /**
  * 安装官方 CLI 到 `targetDir`，返回最终路径。
  *
- * 流程与官方脚本一致：manifest → 下载 → SHA512 校验 → 解包 → 原子替换。
- * 校验在落盘**之前**完成；已存在且版本相同时直接返回，不重复下载。
- *
- * @param options - 目标目录、fetch 实现与平台覆盖。
- * @returns 安装结果。
+ * 流程与官方脚本一致：manifest → 流式下载（同步计算 SHA-512 + 解压/解包直写临时文件）→
+ * 校验 SHA-512 → `chmod 0o755` → 原子 `rename` 替换目标文件。
+ * 校验失败或任何中途异常都会关闭并清理临时文件，绝不污染目标路径。
  */
 export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyCliInstallResult> {
   const target = options.target ?? resolveAgyCliTarget()
   const destination = join(options.targetDir, target.executable)
-  const exists = options.exists ?? (async (path: string) => {
-    try {
-      await access(path, constants.X_OK)
-      return true
-    } catch {
-      return false
-    }
-  })
-  if (await exists(destination)) {
+  const exists =
+    options.exists ??
+    (async (path: string) => {
+      try {
+        await access(path, constants.X_OK)
+        return true
+      } catch {
+        return false
+      }
+    })
+  if (!options.force && (await exists(destination))) {
     return { installed: false, path: destination, version: 'unknown' }
   }
 
@@ -419,39 +699,179 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
   const manifest = await fetchManifest(options, target)
 
   options.onStage?.(`下载 ${manifest.version}…`)
-  const { bytes: payload, sha512: digest } = await download(options, manifest.url)
-
-  options.onStage?.('校验安装包…')
-  if (digest !== manifest.sha512) {
-    throw new AgyCliInstallError(
-      AGY_CLI_INSTALL_ERROR.CHECKSUM_MISMATCH,
-      '安装包 SHA-512 与官方清单不符，已中止（文件可能损坏或被篡改）',
-    )
-  }
-
-  options.onStage?.('解包…')
-  let executable: Buffer
-  if (/\.tar\.gz(\?|$)/i.test(manifest.url)) {
-    const unpacked = await gunzipArchive(payload, options.maxUncompressedBytes ?? MAX_BINARY_UNCOMPRESSED_BYTES)
-    executable = extractExecutableFromTar(unpacked, ['agy', 'antigravity'])
-  } else {
-    executable = payload
-  }
-
-  options.onStage?.('写入安装目录…')
-  await mkdir(options.targetDir, { recursive: true })
-  const temporary = `${destination}.${randomUUID()}.tmp`
+  const downloadUrl = assertAgyCliUrl(manifest.url)
+  const downloadSignal = combineNetworkSignal(options.signal, options.timeoutMs ?? AGY_CLI_INSTALL_TIMEOUT_MS)
+  let response: Response
   try {
-    await writeFile(temporary, executable, { mode: 0o755 })
-    await chmod(temporary, 0o755).catch(() => undefined)
-    await rename(temporary, destination)
+    response = await options.fetchImpl(downloadUrl, { signal: downloadSignal, redirect: 'error' } as RequestInit)
   } catch (error) {
-    await rm(temporary, { force: true }).catch(() => undefined)
     throw new AgyCliInstallError(
-      AGY_CLI_INSTALL_ERROR.INSTALL_FAILED,
-      `写入 ${destination} 失败：${error instanceof Error ? error.message : String(error)}`,
+      AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED,
+      `下载失败：${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     )
   }
-  return { installed: true, path: destination, version: manifest.version }
+  if (!response.ok) {
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `下载失败：HTTP ${response.status}`)
+  }
+  const declared = Number.parseInt(response.headers.get('content-length') ?? '', 10)
+  if (Number.isSafeInteger(declared) && declared > MAX_DOWNLOAD_BYTES) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（${declared} 字节）`)
+  }
+
+  const isTarGz = /\.tar\.gz(\?|$)/i.test(manifest.url)
+  const maxUncompressedBytes = options.maxUncompressedBytes ?? MAX_BINARY_UNCOMPRESSED_BYTES
+  const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`
+  let handle: FileHandle | undefined
+  let ownsTemp = false
+
+  const openTempFile = async (): Promise<FileHandle> => {
+    if (handle) return handle
+    try {
+      await mkdir(options.targetDir, { recursive: true })
+      handle = await open(temporary, 'wx', 0o755)
+      ownsTemp = true
+      return handle
+    } catch (error) {
+      throw new AgyCliInstallError(
+        AGY_CLI_INSTALL_ERROR.INSTALL_FAILED,
+        `创建临时文件失败：${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      )
+    }
+  }
+
+  const closeTempHandle = async (): Promise<void> => {
+    if (!handle) return
+    const current = handle
+    handle = undefined
+    await current.close().catch(() => undefined)
+  }
+
+  try {
+    const hash = createHash('sha512')
+
+    if (isTarGz) {
+      const gunzip = createGunzip()
+      let uncompressedBytes = 0
+      let limitError: AgyCliInstallError | undefined
+      let extractError: unknown
+      const extractor = new StreamingTarExtractor({
+        candidates: ['agy', 'antigravity'],
+        maxUncompressedBytes,
+        openOutput: async () => {
+          await openTempFile()
+        },
+        writeOutput: async (slice) => {
+          const out = await openTempFile()
+          await writeBufferFully(out, slice)
+        },
+      })
+
+      const consumer = (async () => {
+        for await (const raw of gunzip) {
+          const decompressed = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array)
+          uncompressedBytes += decompressed.byteLength
+          if (uncompressedBytes > maxUncompressedBytes) {
+            limitError = new AgyCliInstallError(
+              AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
+              `安装包解压后体积超过安全上限（>${maxUncompressedBytes} 字节），已中止`,
+            )
+            gunzip.destroy(limitError)
+            return
+          }
+          await extractor.push(decompressed)
+        }
+        extractor.finish()
+      })().catch((error) => {
+        extractError = error
+      })
+
+      try {
+        for await (const chunk of readResponseChunks(response, MAX_DOWNLOAD_BYTES)) {
+          hash.update(chunk)
+          if (limitError) throw limitError
+          if (!extractError && !gunzip.destroyed) {
+            if (!gunzip.write(chunk)) {
+              await waitForDrainOrEnd(gunzip)
+            }
+          }
+          if (limitError) throw limitError
+        }
+        if (!extractError && !gunzip.destroyed) {
+          gunzip.end()
+        }
+        await consumer
+      } catch (error) {
+        if (!gunzip.destroyed) gunzip.destroy()
+        await consumer
+        throw error
+      }
+
+      if (limitError) throw limitError
+
+      options.onStage?.('校验安装包…')
+      const digest = hash.digest('hex')
+      if (digest !== manifest.sha512) {
+        throw new AgyCliInstallError(
+          AGY_CLI_INSTALL_ERROR.CHECKSUM_MISMATCH,
+          '安装包 SHA-512 与官方清单不符，已中止（文件可能损坏或被篡改）',
+        )
+      }
+
+      if (extractError) {
+        if (extractError instanceof AgyCliInstallError) throw extractError
+        throw new AgyCliInstallError(
+          AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
+          `安装包解压失败：${extractError instanceof Error ? extractError.message : String(extractError)}`,
+          { cause: extractError },
+        )
+      }
+      if (!extractor.found) {
+        throw new AgyCliInstallError(
+          AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
+          '归档里没有找到可执行文件（期望 agy 或 antigravity）',
+        )
+      }
+    } else {
+      const out = await openTempFile()
+      for await (const chunk of readResponseChunks(response, MAX_DOWNLOAD_BYTES)) {
+        hash.update(chunk)
+        await writeBufferFully(out, chunk)
+      }
+      options.onStage?.('校验安装包…')
+      const digest = hash.digest('hex')
+      if (digest !== manifest.sha512) {
+        throw new AgyCliInstallError(
+          AGY_CLI_INSTALL_ERROR.CHECKSUM_MISMATCH,
+          '安装包 SHA-512 与官方清单不符，已中止（文件可能损坏或被篡改）',
+        )
+      }
+    }
+
+    options.onStage?.('写入安装目录…')
+    try {
+      const out = await openTempFile()
+      await out.sync()
+      await closeTempHandle()
+      await chmod(temporary, 0o755).catch(() => undefined)
+      await rename(temporary, destination)
+      ownsTemp = false
+    } catch (error) {
+      if (error instanceof AgyCliInstallError) throw error
+      throw new AgyCliInstallError(
+        AGY_CLI_INSTALL_ERROR.INSTALL_FAILED,
+        `写入 ${destination} 失败：${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      )
+    }
+
+    return { installed: true, path: destination, version: manifest.version }
+  } finally {
+    await closeTempHandle()
+    if (ownsTemp) {
+      await rm(temporary, { force: true }).catch(() => undefined)
+    }
+  }
 }

@@ -1,8 +1,10 @@
 /**
- * Web Client 国际化支持：接入宿主 `ctx.get('locale')` 服务并内置完整中英文词典。
- * 宿主未提供 locale 服务（如独立单元测试）时默认回退中文词典。
+ * Web Client 国际化支持：直接以 `locale/zh.json` 与 `locale/en.json` 为唯一词典来源，
+ * 接入宿主 `ctx.get('locale')` 服务；宿主未提供 locale 服务时默认回退中文。
  */
 import React from 'react'
+import enLocale from '../../locale/en.json' with { type: 'json' }
+import zhLocale from '../../locale/zh.json' with { type: 'json' }
 
 export const CLIENT_LOCALE_NS = 'dsh-bundle-antigravity-acp'
 
@@ -13,233 +15,8 @@ export interface ClientLocaleServiceLike {
   bind(ns: string): (key: string, params?: Record<string, string | number>) => string
 }
 
-export const CLIENT_LOCALE_ZH: Record<string, string> = {
-  'settings.tablist': 'Antigravity 设置分页',
-  'settings.tab.account': '账号',
-  'settings.tab.models': '模型',
-  'settings.tab.advanced': '连接与高级',
-  'settings.noDescribe': '宿主未提供 settings.describe，无法编辑插件设置',
-  'settings.saving': '保存中…',
-  'settings.saved': '已保存；进行中的会话不受影响。',
-  'settings.saveAdvanced': '保存高级配置',
-  'settings.discard': '放弃修改',
-  'settings.readonly': '当前配置只读或未找到插件配置条目，无法在线保存。',
-
-  'accounts.newAliasPlaceholder': '新账号备注名（可选）',
-  'accounts.addLogin': '新增账号登录',
-  'accounts.importRt': '导入 RT',
-  'accounts.importRtTitle': '通过 Refresh Token 导入账号',
-  'accounts.importRtHint': '仅限迁移本人已登录的 Antigravity 账号，禁止跨人共享或池化。粘贴纯 refresh_token 或包含 refresh_token 的 JSON，将交由官方 agy CLI 刷新校验并获取邮箱。',
-  'accounts.importRtPlaceholder': '粘贴 refresh_token 或完整 JSON…',
-  'accounts.importRtSubmit': '确认导入',
-  'accounts.importRtCancel': '取消',
-  'accounts.installCli': '安装官方 CLI',
-  'accounts.installingCli': '安装中…',
-  'accounts.installingCliNotice': '正在下载并校验官方 agy CLI…',
-  'accounts.retry': '重试',
-  'accounts.authInProgress': '进行中的授权流程',
-  'accounts.waitingAuth': '等待完成 Google 授权…',
-  'accounts.cancelLogin': '取消登录',
-  'accounts.copyAuthUrl': '复制授权链接',
-  'accounts.copied': '已复制',
-  'accounts.copyFailed': '复制失败，请手动选中',
-  'accounts.openAuthPage': '打开 Google 授权页面',
-  'accounts.callbackPlaceholder': '粘贴浏览器跳转后的回调地址（https://antigravity.google/oauth-callback?...）或授权码',
-  'accounts.submitCallback': '提交回调',
-  'accounts.activeTag': '当前使用',
-  'accounts.readyTag': '已登录',
-  'accounts.notReadyTag': '未登录',
-  'accounts.useAccount': '使用此账号',
-  'accounts.relogin': '重新登录',
-  'accounts.delete': '删除',
-  'accounts.confirmDelete': '确认删除',
-  'accounts.loginSuccess': '登录成功',
-  'accounts.loginFailed': '登录失败',
-  'accounts.planPrefix': '套餐：',
-  'accounts.planQuota': '套餐额度',
-  'accounts.refreshQuota': '刷新额度',
-  'accounts.refreshing': '刷新中…',
-  'accounts.notReadyQuotaHint': '未登录，完成登录后将自动读取额度',
-
-  'models.hint': '点击开关即时生效，立即同步至 DSH 模型选择器（无需手动保存）',
-  'models.refresh': '刷新模型目录',
-  'models.refreshing': '刷新目录中…',
-  'models.selectAll': '全部显示',
-  'models.selectNone': '全部隐藏',
-  'models.empty': '模型目录为空；请点击「刷新模型目录」或先发起一次对话。',
-  'models.otherFamily': '其它',
-  'models.notInCatalog': '不在当前目录',
-  'models.allHiddenWarn': '全部隐藏后，Antigravity 将从模型选择器中消失。',
-
-  'advanced.hint': '以下配置支持热更新，保存后立即生效（无需重启 DSH）。',
-  'advanced.proxyUrl.label': '出网代理地址',
-  'advanced.proxyUrl.placeholder': 'http://127.0.0.1:7890（留空继承宿主代理）',
-  'advanced.proxyUrl.desc': '支持 HTTP/HTTPS/SOCKS5；始终自动绕过 localhost / 127.0.0.1 / ::1。',
-  'advanced.agyCliPath.label': '官方 agy CLI 路径',
-  'advanced.agyCliPath.placeholder': '留空依次查 AGY_CLI_BIN、PATH 和默认安装目录',
-  'advanced.resumeSessions.label': '跨进程恢复会话（resumeSessions）',
-  'advanced.resumeSessions.desc': '重启或空闲回收后通过 session/resume 接回原 ACP 会话。',
-  'advanced.showComposerQuota.label': '在输入框旁显示额度药丸（showComposerQuota）',
-  'advanced.showComposerQuota.desc': '关闭后隐藏对话输入框右侧的额度药丸并停止其定时轮询，不影响设置页与外部插件读取额度。',
-  'advanced.idleRecycleMs.label': '空闲回收时长（毫秒）',
-  'advanced.idleRecycleMs.desc': '默认 900000（15 分钟），范围 0–3600000；0 表示不自动回收。',
-  'advanced.cancelGraceMs.label': '取消宽限等待（毫秒）',
-  'advanced.cancelGraceMs.desc': '默认 30000，范围 0–60000；0 表示取消后立即回收。',
-  'advanced.invalidRange': '请输入合法范围内的整数值。',
-  'advanced.storage.title': 'CLI 会话磁盘存储',
-  'advanced.storage.desc': '查看当前账号在 agy conversations 中的磁盘占用；一次性辅助请求已自动清理，可按需压缩闲置会话或清理 30 天前旧会话。',
-  'advanced.storage.loading': '正在读取会话存储统计…',
-  'advanced.storage.summary': '已保存 {count} 个会话，占用 {size}',
-  'advanced.storage.summaryWithBackups': '已保存 {count} 个会话，占用 {size}（含压缩备份 {backups}）',
-  'advanced.storage.refresh': '刷新统计',
-  'advanced.storage.compact': '压缩冗余会话',
-  'advanced.storage.compacting': '压缩中…',
-  'advanced.storage.cleanOld': '清理 30 天前旧会话',
-  'advanced.storage.confirmCleanOld': '确认清理（保留最近 50 条）',
-  'advanced.storage.cleaning': '清理中…',
-
-  'quota.window5h': '5 小时',
-  'quota.windowWeekly': '每周',
-  'quota.windowDefault': '额度',
-  'quota.resetSoon': '即将重置',
-  'quota.resetMin': '{m} 分钟后重置',
-  'quota.resetHourMin': '{h} 小时 {m} 分后重置',
-  'quota.resetHour': '{h} 小时后重置',
-  'quota.resetDayHour': '{d} 天 {h} 小时后重置',
-  'quota.loading': '正在读取…',
-  'quota.loadingQuota': '正在读取额度…',
-  'quota.queryFailed': '查询失败',
-  'quota.notProvided': '未提供',
-  'quota.noData': '未提供额度数据',
-  'quota.disabled': '已停用',
-  'quota.disabledWindow': '此窗口不可用',
-  'quota.unknown': '未知',
-  'quota.readFailed': '读取失败',
-  'quota.reading': '读取中',
-  'quota.otherGroup': '其他额度',
-  'quota.popoverTitle': 'Antigravity 额度详情',
-  'quota.refresh': '刷新',
-  'quota.close': '关闭',
-  'quota.remainingSuffix': '剩余额度',
-  'quota.remainingCount': '剩余 {n}',
-  'quota.noBuckets': '暂无窗口数据',
-  'quota.fallbackHint': '共享额度组',
-  'quota.openVerification': '前往 Google 完成账号验证',
-}
-
-export const CLIENT_LOCALE_EN: Record<string, string> = {
-  'settings.tablist': 'Antigravity settings tabs',
-  'settings.tab.account': 'Accounts',
-  'settings.tab.models': 'Models',
-  'settings.tab.advanced': 'Connection & advanced',
-  'settings.noDescribe': 'Host did not expose settings.describe; unable to edit plugin settings.',
-  'settings.saving': 'Saving…',
-  'settings.saved': 'Saved; active conversations are not affected.',
-  'settings.saveAdvanced': 'Save advanced settings',
-  'settings.discard': 'Discard changes',
-  'settings.readonly': 'Settings are read-only or the plugin config entry was not found.',
-
-  'accounts.newAliasPlaceholder': 'Account label (optional)',
-  'accounts.addLogin': 'Add account',
-  'accounts.importRt': 'Import RT',
-  'accounts.importRtTitle': 'Import account via Refresh Token',
-  'accounts.importRtHint': 'For migrating your own Antigravity account only — do not share or pool credentials across users. Paste a raw refresh_token or JSON containing refresh_token; official agy CLI will refresh and verify it.',
-  'accounts.importRtPlaceholder': 'Paste refresh_token or JSON…',
-  'accounts.importRtSubmit': 'Import',
-  'accounts.importRtCancel': 'Cancel',
-  'accounts.installCli': 'Install agy CLI',
-  'accounts.installingCli': 'Installing…',
-  'accounts.installingCliNotice': 'Downloading and verifying official agy CLI…',
-  'accounts.retry': 'Retry',
-  'accounts.authInProgress': 'Active sign-in flow',
-  'accounts.waitingAuth': 'Waiting for Google authorization…',
-  'accounts.cancelLogin': 'Cancel sign-in',
-  'accounts.copyAuthUrl': 'Copy auth URL',
-  'accounts.copied': 'Copied',
-  'accounts.copyFailed': 'Copy failed; select manually',
-  'accounts.openAuthPage': 'Open Google authorization page',
-  'accounts.callbackPlaceholder': 'Paste the callback URL (https://antigravity.google/oauth-callback?...) or authorization code',
-  'accounts.submitCallback': 'Submit callback',
-  'accounts.activeTag': 'Active',
-  'accounts.readyTag': 'Signed in',
-  'accounts.notReadyTag': 'Not signed in',
-  'accounts.useAccount': 'Use account',
-  'accounts.relogin': 'Sign in again',
-  'accounts.delete': 'Delete',
-  'accounts.confirmDelete': 'Confirm delete',
-  'accounts.loginSuccess': 'Sign-in complete',
-  'accounts.loginFailed': 'Sign-in failed',
-  'accounts.planPrefix': 'Plan: ',
-  'accounts.planQuota': 'Plan quota',
-  'accounts.refreshQuota': 'Refresh quota',
-  'accounts.refreshing': 'Refreshing…',
-  'accounts.notReadyQuotaHint': 'Not signed in yet; quota will load after sign-in.',
-
-  'models.hint': 'Toggle models to update the DSH model selector immediately (no save needed)',
-  'models.refresh': 'Refresh catalog',
-  'models.refreshing': 'Refreshing…',
-  'models.selectAll': 'Show all',
-  'models.selectNone': 'Hide all',
-  'models.empty': 'Model catalog is empty; click "Refresh catalog" or start a conversation first.',
-  'models.otherFamily': 'Other',
-  'models.notInCatalog': 'Not in current catalog',
-  'models.allHiddenWarn': 'Hiding all models removes Antigravity from the model selector.',
-
-  'advanced.hint': 'These settings hot-reload immediately on save without restarting DSH.',
-  'advanced.proxyUrl.label': 'Outbound proxy URL',
-  'advanced.proxyUrl.placeholder': 'http://127.0.0.1:7890 (empty inherits host proxy)',
-  'advanced.proxyUrl.desc': 'Supports HTTP/HTTPS/SOCKS5; localhost / 127.0.0.1 / ::1 are always bypassed.',
-  'advanced.agyCliPath.label': 'Official agy CLI path',
-  'advanced.agyCliPath.placeholder': 'Empty checks AGY_CLI_BIN, PATH, and default install directories',
-  'advanced.resumeSessions.label': 'Resume sessions across restarts (resumeSessions)',
-  'advanced.resumeSessions.desc': 'Reconnects prior ACP sessions via session/resume after restart or idle recycle.',
-  'advanced.showComposerQuota.label': 'Show composer quota pill (showComposerQuota)',
-  'advanced.showComposerQuota.desc': 'Hide the quota pill next to the chat composer and stop its background polling. Does not affect the settings page or external quota plugins.',
-  'advanced.idleRecycleMs.label': 'Idle recycle timeout (ms)',
-  'advanced.idleRecycleMs.desc': 'Default 900000 (15 min), range 0–3600000; 0 disables auto-recycle.',
-  'advanced.cancelGraceMs.label': 'Cancel grace period (ms)',
-  'advanced.cancelGraceMs.desc': 'Default 30000, range 0–60000; 0 recycles immediately on cancel.',
-  'advanced.invalidRange': 'Enter an integer within the allowed range.',
-  'advanced.storage.title': 'CLI conversation storage',
-  'advanced.storage.desc': 'Inspect disk usage under agy conversations for the active account. One-shot auxiliary sessions are cleaned automatically; compact idle history or prune sessions older than 30 days on demand.',
-  'advanced.storage.loading': 'Loading conversation storage stats…',
-  'advanced.storage.summary': '{count} saved conversations ({size})',
-  'advanced.storage.summaryWithBackups': '{count} saved conversations ({size}, backups {backups})',
-  'advanced.storage.refresh': 'Refresh stats',
-  'advanced.storage.compact': 'Compact idle sessions',
-  'advanced.storage.compacting': 'Compacting…',
-  'advanced.storage.cleanOld': 'Clean >30d sessions',
-  'advanced.storage.confirmCleanOld': 'Confirm clean (keep latest 50)',
-  'advanced.storage.cleaning': 'Cleaning…',
-
-  'quota.window5h': '5h',
-  'quota.windowWeekly': 'Weekly',
-  'quota.windowDefault': 'Quota',
-  'quota.resetSoon': 'Resets soon',
-  'quota.resetMin': 'Resets in {m}m',
-  'quota.resetHourMin': 'Resets in {h}h {m}m',
-  'quota.resetHour': 'Resets in {h}h',
-  'quota.resetDayHour': 'Resets in {d}d {h}h',
-  'quota.loading': 'Loading…',
-  'quota.loadingQuota': 'Loading quota…',
-  'quota.queryFailed': 'Query failed',
-  'quota.notProvided': 'Unavailable',
-  'quota.noData': 'No quota data provided',
-  'quota.disabled': 'Disabled',
-  'quota.disabledWindow': 'Window unavailable',
-  'quota.unknown': 'Unknown',
-  'quota.readFailed': 'Failed',
-  'quota.reading': 'Loading',
-  'quota.otherGroup': 'Other quota',
-  'quota.popoverTitle': 'Antigravity quota',
-  'quota.refresh': 'Refresh',
-  'quota.close': 'Close',
-  'quota.remainingSuffix': ' remaining',
-  'quota.remainingCount': '{n} remaining',
-  'quota.noBuckets': 'No quota windows',
-  'quota.fallbackHint': 'Shared quota group',
-  'quota.openVerification': 'Verify account with Google',
-}
+export const CLIENT_LOCALE_ZH: Record<string, string> = zhLocale.ui
+export const CLIENT_LOCALE_EN: Record<string, string> = enLocale.ui
 
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string
 
@@ -258,7 +35,10 @@ export function createStaticTranslator(lang: 'zh' | 'en' = 'zh'): TranslateFn {
 export function registerClientLocales(locale: ClientLocaleServiceLike | undefined): () => void {
   if (!locale) return () => undefined
   const disposers: Array<() => void> = []
-  for (const [lang, dict] of [['zh', CLIENT_LOCALE_ZH], ['en', CLIENT_LOCALE_EN]] as const) {
+  for (const [lang, dict] of [
+    ['zh', CLIENT_LOCALE_ZH],
+    ['en', CLIENT_LOCALE_EN],
+  ] as const) {
     try {
       disposers.push(locale.register(CLIENT_LOCALE_NS, lang, dict))
     } catch {
@@ -270,9 +50,8 @@ export function registerClientLocales(locale: ClientLocaleServiceLike | undefine
   }
 }
 
-function resolveLangFromService(locale: ClientLocaleServiceLike | undefined): 'zh' | 'en' {
-  const active = locale?.getSnapshot().active
-  if (!active) return 'zh'
+function resolveLangFromSnapshot(snapshotKey: string): 'zh' | 'en' {
+  const active = snapshotKey.split(':')[0] ?? 'zh'
   return active.toLowerCase().startsWith('en') ? 'en' : 'zh'
 }
 
@@ -287,10 +66,10 @@ export function useClientTranslator(locale?: ClientLocaleServiceLike): Translate
     return `${snap.active}:${snap.revision}`
   }, [locale])
 
-  React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const snapshotKey = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   return React.useMemo(() => {
-    const lang = resolveLangFromService(locale)
+    const lang = resolveLangFromSnapshot(snapshotKey)
     const fallback = createStaticTranslator(lang)
     const bound = locale?.bind(CLIENT_LOCALE_NS)
     return (key, params) => {
@@ -300,5 +79,5 @@ export function useClientTranslator(locale?: ClientLocaleServiceLike): Translate
       }
       return fallback(key, params)
     }
-  }, [locale, getSnapshot()])
+  }, [locale, snapshotKey])
 }

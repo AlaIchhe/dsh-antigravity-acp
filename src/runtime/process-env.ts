@@ -1,35 +1,52 @@
 /**
  * 统一的子进程最小环境变量构造（供 ACP server 与只读 agy CLI 共用）。
  *
- * 合并原 isolated-home.ts、agent-link.ts(officialAgentEnv) 与 agy-cli.ts(cliEnv)：
- * - DSH subprocess 会 scrub 父环境，这里只白名单转发系统必需键，不透传 DSH_* 内部键；
+ * - DSH subprocess 会合并 caller 传入的 env 到 scrubbed parent base 上，
+ *   因此这里只白名单转发系统必需键，不透传 DSH_* 内部键；
  * - 隔离账号覆盖 HOME / ANTIGRAVITY_GEMINI_DIR / ANTIGRAVITY_APP_DATA_DIR / USERPROFILE 等变量（不碰 DBUS_SESSION_BUS_ADDRESS）；
- * - 出网代理最后合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
+ * - 系统账号（未传 homeDir）显式下发 `undefined` 墓碑，防止宿主 shell 中残留的
+ *   `ANTIGRAVITY_GEMINI_DIR` / `ANTIGRAVITY_APP_DATA_DIR` / `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` / `SSH_CONNECTION` 泄漏进子进程；
+ * - 出网代理合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
  */
-import { join } from 'node:path'
-import { buildOtelSubprocessEnv } from '../bridge/otel-receiver.js'
-import type { OtelBridgeConfig } from '../bridge/otel-receiver.js'
-import { ambientProxyEnv, buildProxyEnv } from './proxy.js'
+import { appDataDirOf, geminiDirOf } from './agy-paths.js'
 import type { ProxySettings } from './proxy.js'
+import { ambientProxyEnv, buildProxyEnv } from './proxy.js'
 
 const FORWARD_SYSTEM_KEYS = [
-  'SystemRoot', 'SystemDrive', 'windir',
-  'ComSpec', 'PATHEXT', 'PATH',
-  'USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH',
-  'USERNAME', 'USER', 'USERDOMAIN',
-  'LOCALAPPDATA', 'APPDATA',
-  'TEMP', 'TMP', 'TMPDIR',
+  'SystemRoot',
+  'SystemDrive',
+  'windir',
+  'ComSpec',
+  'PATHEXT',
+  'PATH',
+  'USERPROFILE',
+  'HOME',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'USERNAME',
+  'USER',
+  'USERDOMAIN',
+  'LOCALAPPDATA',
+  'APPDATA',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
 ] as const
 
-export function isolatedHomeEnv(
-  homeDir: string,
-  platform: NodeJS.Platform = process.platform,
-): Record<string, string> {
-  const geminiDir = join(homeDir, '.gemini')
+const DEFAULT_OTEL_AUTH_HEADER = 'x-agy-otel-token'
+
+/** 结构兼容 `OtelBridgeConfig`，避免 `runtime -> bridge` 反向依赖。 */
+export interface SubprocessOtelEnvConfig {
+  readonly endpoint: string
+  readonly token: string
+  readonly authHeader?: string
+}
+
+export function isolatedHomeEnv(homeDir: string, platform: NodeJS.Platform = process.platform): Record<string, string> {
   const env: Record<string, string> = {
     HOME: homeDir,
-    ANTIGRAVITY_GEMINI_DIR: geminiDir,
-    ANTIGRAVITY_APP_DATA_DIR: join(geminiDir, 'antigravity-cli'),
+    ANTIGRAVITY_GEMINI_DIR: geminiDirOf(homeDir),
+    ANTIGRAVITY_APP_DATA_DIR: appDataDirOf(homeDir),
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
   }
   if (platform === 'win32') {
@@ -46,7 +63,7 @@ export function isolatedHomeEnv(
 export interface SubprocessEnvOptions {
   /** 可选：追加到 PATH 前部的二进制目录（ACP server sibling 依赖）。 */
   binaryDir?: string
-  /** 可选：覆盖 TEMP/TMP/TMPDIR（PyInstaller 冻结二进制需要独立可写目录）。 */
+  /** 可选：覆盖 TEMP/TMP/TMPDIR（为受管官方 `agy` 子进程提供独立可写临时目录）。 */
   tmpDir?: string
   /** 可选：隔离账号 HOME（同时开启 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）。 */
   homeDir?: string
@@ -56,16 +73,18 @@ export interface SubprocessEnvOptions {
   disableAutoUpdate?: boolean
   /** 可选：显式代理配置；未传时继承 parent 中的代理环境。 */
   proxy?: ProxySettings | undefined
-  /** 可选：本地 loopback OTel `/v1/traces` 接收配置（仅 ACP server 进程启用）。 */
-  otel?: OtelBridgeConfig | undefined
+  /** 可选：本地 loopback OTel `/v1/traces` 接收配置（结构兼容，仅 ACP server 进程启用）。 */
+  otel?: SubprocessOtelEnvConfig | undefined
+  /** 可选：调用方显式附加或覆写的环境变量（支持 `undefined` 墓碑）。 */
+  extraEnv?: Readonly<Record<string, string | undefined>>
   parent?: Readonly<Record<string, string | undefined>>
   platform?: NodeJS.Platform
 }
 
-export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): Record<string, string> {
+export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): NodeJS.ProcessEnv {
   const parent = options.parent ?? process.env
   const platform = options.platform ?? process.platform
-  const env: Record<string, string> = {}
+  const env: NodeJS.ProcessEnv = {}
 
   if (platform === 'win32') {
     // Windows 环境变量名大小写无关（例如默认键名为 Path）；统一查找并规范化到标准键名，避免对象里出现重复大小写键。
@@ -105,6 +124,12 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): Record<s
 
   if (options.homeDir) {
     Object.assign(env, isolatedHomeEnv(options.homeDir, platform))
+  } else {
+    // 系统账号显式下发 undefined 墓碑，防止父进程 shell 中的隔离/SSH 环境变量泄漏进受管子进程。
+    env.ANTIGRAVITY_GEMINI_DIR = undefined
+    env.ANTIGRAVITY_APP_DATA_DIR = undefined
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = undefined
+    env.SSH_CONNECTION = undefined
   }
 
   if (options.forceFileTokenStorage) {
@@ -119,13 +144,27 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): Record<s
   env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP = 'true'
 
   if (options.otel) {
-    Object.assign(env, buildOtelSubprocessEnv(options.otel))
+    const authHeader = options.otel.authHeader ?? DEFAULT_OTEL_AUTH_HEADER
+    env.ANTIGRAVITY_OTEL_ENABLED = 'true'
+    env.ANTIGRAVITY_OTEL_TRACES_EXPORTER = 'otlp'
+    env.ANTIGRAVITY_OTEL_LOGS_EXPORTER = 'none'
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL = 'http/json'
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT = options.otel.endpoint
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_INSECURE = 'true'
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_COMPRESSION = 'none'
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS = `${authHeader}=${options.otel.token}`
   }
 
   const proxyEnv = (options.proxy ? buildProxyEnv(options.proxy) : undefined) ?? ambientProxyEnv(parent)
   if (proxyEnv) {
     for (const [key, value] of Object.entries(proxyEnv)) {
       if (typeof value === 'string' && value !== '') env[key] = value
+    }
+  }
+
+  if (options.extraEnv) {
+    for (const [key, value] of Object.entries(options.extraEnv)) {
+      env[key] = value
     }
   }
 

@@ -17,7 +17,10 @@ export interface TranscriptEntry {
   isError?: boolean
 }
 
-export function parsePromptTranscript(blocks: readonly ContentBlock[]): { system?: string; entries: TranscriptEntry[] } {
+export function parsePromptTranscript(blocks: readonly ContentBlock[]): {
+  system?: string
+  entries: TranscriptEntry[]
+} {
   const texts = blocks
     .filter((block): block is TextContent & { type: 'text' } => block.type === 'text')
     .map((block) => block.text)
@@ -50,11 +53,17 @@ export function parsePromptTranscript(blocks: readonly ContentBlock[]): { system
             entries.push({ role, content })
           } else if (role === 'tool' && content !== null && typeof content === 'object') {
             const payload = content as Record<string, unknown>
-            if (Array.isArray(payload.content) && typeof payload.toolCallId === 'string' && typeof payload.isError === 'boolean') {
+            if (
+              Array.isArray(payload.content) &&
+              typeof payload.toolCallId === 'string' &&
+              typeof payload.isError === 'boolean'
+            ) {
               entries.push({ role, content: payload.content, toolCallId: payload.toolCallId, isError: payload.isError })
             }
           }
-        } catch { /* 非本模块信封跳过 */ }
+        } catch {
+          /* 非本模块信封跳过 */
+        }
       }
       cursor = bodyEnd + MESSAGE_CLOSE.length
     }

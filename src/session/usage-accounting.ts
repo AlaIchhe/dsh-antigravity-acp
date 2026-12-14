@@ -16,6 +16,7 @@
 import type { Usage as AcpUsage } from '@agentclientprotocol/sdk'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { OtelUsageSample } from '../bridge/otel-receiver.js'
+import { isRecord } from '../core/guards.js'
 
 const FINAL_STEP_PRESSURE_GUARD_RATIO = 1.15
 const FINAL_STEP_PRESSURE_FLOOR_RATIO = 0.5
@@ -53,7 +54,7 @@ function asNonNegativeInt(value: unknown): number | undefined {
 }
 
 export function normalizeAcpUsage(raw: AcpUsage | null | undefined): NormalizedAcpUsage | undefined {
-  if (!raw || typeof raw !== 'object') return undefined
+  if (!isRecord(raw)) return undefined
   const inputTokens = asNonNegativeInt(raw.inputTokens)
   const outputTokens = asNonNegativeInt(raw.outputTokens)
   if (inputTokens === undefined || outputTokens === undefined) return undefined
@@ -73,12 +74,7 @@ export function normalizeAcpUsage(raw: AcpUsage | null | undefined): NormalizedA
   }
 }
 
-function scalePromptBuckets(
-  input: number,
-  cacheRead: number,
-  cacheWrite: number,
-  target: number,
-): PromptBuckets {
+function scalePromptBuckets(input: number, cacheRead: number, cacheWrite: number, target: number): PromptBuckets {
   const safeTarget = Math.max(0, Math.trunc(target))
   const sum = input + cacheRead + cacheWrite
   if (safeTarget === 0 || sum <= 0) {
@@ -106,9 +102,10 @@ function buildUsage(parts: {
   const outputTokens = Math.max(0, Math.trunc(parts.outputTokens))
   const cacheReadTokens = Math.max(0, Math.trunc(parts.cacheReadTokens))
   const cacheWriteTokens = Math.max(0, Math.trunc(parts.cacheWriteTokens))
-  const reasoningTokens = parts.reasoningTokens === undefined
-    ? undefined
-    : Math.min(Math.max(0, Math.trunc(parts.reasoningTokens)), outputTokens)
+  const reasoningTokens =
+    parts.reasoningTokens === undefined
+      ? undefined
+      : Math.min(Math.max(0, Math.trunc(parts.reasoningTokens)), outputTokens)
   const totalTokens = inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens
   return {
     inputTokens,
@@ -227,6 +224,7 @@ export class TurnUsageAccounting {
   #executionId: string | undefined
   readonly #seenResponseIds = new Set<string>()
   readonly #otelByIndex = new Map<number, OtelUsageSample>()
+  #otelBaseOffset: number | undefined
   readonly #otelFallbackSeq: OtelUsageSample[] = []
   readonly #turnStartedAtMs: number
   readonly #isPriorExecution: ((executionId: string) => boolean) | undefined
@@ -260,17 +258,14 @@ export class TurnUsageAccounting {
       if (sample.executionId && sample.executionId !== this.#executionId) return false
     } else if (sample.executionId) {
       if (this.#isPriorExecution?.(sample.executionId)) return false
-      if (
-        sample.startTimeMs !== undefined
-        && sample.startTimeMs < this.#turnStartedAtMs - TURN_START_CLOCK_SKEW_MS
-      ) {
+      if (sample.startTimeMs !== undefined && sample.startTimeMs < this.#turnStartedAtMs - TURN_START_CLOCK_SKEW_MS) {
         return false
       }
       this.#executionId = sample.executionId
       this.#onExecutionBound?.(sample.executionId)
     } else if (
-      sample.startTimeMs !== undefined
-      && sample.startTimeMs < this.#turnStartedAtMs - TURN_START_CLOCK_SKEW_MS
+      sample.startTimeMs !== undefined &&
+      sample.startTimeMs < this.#turnStartedAtMs - TURN_START_CLOCK_SKEW_MS
     ) {
       return false
     }
@@ -278,13 +273,25 @@ export class TurnUsageAccounting {
     if (sample.generatorIndex !== undefined) {
       if (this.#otelByIndex.has(sample.generatorIndex)) return false
       this.#otelByIndex.set(sample.generatorIndex, sample)
+      // 若复用会话或内部前置步导致本回合 OTel `generator.index` 从非零起始（如 2, 3, 4），
+      // 在收到超出当前最大可能步序号的首批样本时自动标定偏移量；若后续到达更小序号则单调下调，
+      // 从而既兼容乱序到达（如 0-based 下 step 1 先于 step 0 到达），又不错位漏配非零偏移步。
+      const maxExpectedStepIdx = this.#hasFreshObservation ? this.#emittedSteps : Math.max(0, this.#emittedSteps - 1)
+      if (this.#otelBaseOffset === undefined) {
+        this.#otelBaseOffset =
+          sample.generatorIndex > maxExpectedStepIdx ? sample.generatorIndex - maxExpectedStepIdx : 0
+      } else if (sample.generatorIndex < this.#otelBaseOffset) {
+        this.#otelBaseOffset = sample.generatorIndex
+      }
     } else {
       this.#otelFallbackSeq.push(sample)
     }
     if (sample.responseId) this.#seenResponseIds.add(sample.responseId)
 
     const prompt = sample.inputTokens + sample.cacheReadTokens + sample.cacheWriteTokens
-    if (prompt > 0 && (sample.generatorIndex === undefined || sample.generatorIndex >= this.#emittedSteps - 1)) {
+    const normalizedIdx =
+      sample.generatorIndex !== undefined ? sample.generatorIndex - (this.#otelBaseOffset ?? 0) : undefined
+    if (prompt > 0 && (normalizedIdx === undefined || normalizedIdx >= this.#emittedSteps - 1)) {
       this.#onContextObserved?.(prompt)
     }
     return true
@@ -301,13 +308,14 @@ export class TurnUsageAccounting {
 
     if (otelNow) {
       const otelPrompt = otelNow.inputTokens + otelNow.cacheReadTokens + otelNow.cacheWriteTokens
-      rawEstimate = otelPrompt > 0
-        ? scalePromptBuckets(otelNow.inputTokens, otelNow.cacheReadTokens, otelNow.cacheWriteTokens, used)
-        : { inputTokens: used, cacheReadTokens: 0, cacheWriteTokens: 0 }
+      rawEstimate =
+        otelPrompt > 0
+          ? scalePromptBuckets(otelNow.inputTokens, otelNow.cacheReadTokens, otelNow.cacheWriteTokens, used)
+          : { inputTokens: used, cacheReadTokens: 0, cacheWriteTokens: 0 }
     } else {
       const prevOtel = stepIdx > 0 ? this.#getOtelStep(stepIdx - 1) : undefined
       const prevPrefix = prevOtel
-        ? (prevOtel.inputTokens + prevOtel.cacheReadTokens + prevOtel.cacheWriteTokens)
+        ? prevOtel.inputTokens + prevOtel.cacheReadTokens + prevOtel.cacheWriteTokens
         : this.#prevContextTokens
       rawEstimate = prefixDeltaEstimate(used, prevPrefix)
     }
@@ -343,18 +351,14 @@ export class TurnUsageAccounting {
     const remIn = Math.max(0, targetIn - this.#emittedInput)
     const remCR = Math.max(0, targetCR - this.#emittedCacheRead)
     const remCW = Math.max(0, targetCW - this.#emittedCacheWrite)
-    const buckets = (remIn + remCR + remCW) > 0
-      ? scalePromptBuckets(remIn, remCR, remCW, used)
-      : rawEstimate
+    const buckets = remIn + remCR + remCW > 0 ? scalePromptBuckets(remIn, remCR, remCW, used) : rawEstimate
 
     this.#rawStepEstimates.push(rawEstimate)
     this.#emittedSteps += 1
     this.#emittedInput += buckets.inputTokens
     this.#emittedCacheRead += buckets.cacheReadTokens
     this.#emittedCacheWrite += buckets.cacheWriteTokens
-    this.#prevContextTokens = otelNow
-      ? (otelNow.inputTokens + otelNow.cacheReadTokens + otelNow.cacheWriteTokens)
-      : used
+    this.#prevContextTokens = otelNow ? otelNow.inputTokens + otelNow.cacheReadTokens + otelNow.cacheWriteTokens : used
     if (this.#prevContextTokens > 0) this.#onContextObserved?.(this.#prevContextTokens)
 
     return buildUsage({
@@ -373,7 +377,7 @@ export class TurnUsageAccounting {
       if (used === undefined || used <= 0) return undefined
       const prevOtel = this.#emittedSteps > 0 ? this.#getOtelStep(this.#emittedSteps - 1) : undefined
       const prevPrefix = prevOtel
-        ? (prevOtel.inputTokens + prevOtel.cacheReadTokens + prevOtel.cacheWriteTokens)
+        ? prevOtel.inputTokens + prevOtel.cacheReadTokens + prevOtel.cacheWriteTokens
         : this.#prevContextTokens
       const buckets = prefixDeltaEstimate(used, prevPrefix)
       this.#prevContextTokens = used
@@ -416,10 +420,10 @@ export class TurnUsageAccounting {
 
     const finalOtel = this.#getOtelStep(this.#emittedSteps)
     const nextContext = finalOtel
-      ? (finalOtel.inputTokens + finalOtel.cacheReadTokens + finalOtel.cacheWriteTokens)
-      : (observedUsed !== undefined && observedUsed > 0
+      ? finalOtel.inputTokens + finalOtel.cacheReadTokens + finalOtel.cacheWriteTokens
+      : observedUsed !== undefined && observedUsed > 0
         ? observedUsed
-        : (buckets.inputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens))
+        : buckets.inputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens
     if (nextContext > 0) {
       this.#prevContextTokens = nextContext
       this.#onContextObserved?.(nextContext)
@@ -435,6 +439,7 @@ export class TurnUsageAccounting {
   }
 
   #getOtelStep(index: number): OtelUsageSample | undefined {
-    return this.#otelByIndex.get(index) ?? this.#otelFallbackSeq[index]
+    const offset = this.#otelBaseOffset ?? 0
+    return this.#otelByIndex.get(index + offset) ?? this.#otelFallbackSeq[index]
   }
 }

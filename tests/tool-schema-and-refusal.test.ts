@@ -5,19 +5,8 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
-import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/session/tool-schema.js'
-import {
-  BRIDGE_ROUTER_TOOL_NAME,
-  MCP_TOOL_MAX_SHORT_NAME_LEN,
-  MIN_TEXT_BYTES,
-  agyTokens,
-  buildRouterToolSchema,
-  cutUtf8Text,
-  planExposedTools,
-  requiresRouterForNameSafety,
-} from '../src/session/tool-args.js'
+import { describe, expect, it } from 'vitest'
 import {
   classifyAgyAccountRefusal,
   cleanAgyConversationIds,
@@ -28,8 +17,25 @@ import {
 } from '../src/runtime/agy-cli.js'
 import { extractAntigravityTierName } from '../src/session/adapter.js'
 import { extractAutoReviewMeta, matchOffloadedMediaRead, stripFileScheme } from '../src/session/permission.js'
-import { OFFLOADED_MEDIA_HINT_TEXT, buildToolResultContent } from '../src/session/transcript.js'
-import { AGY_TURN_ERROR, PromptTurn, classifyUpstreamErrorNotice, describeUpstreamErrorNotice, isModelNotFoundErrorText } from '../src/session/turn-runner.js'
+import {
+  agyTokens,
+  BRIDGE_ROUTER_TOOL_NAME,
+  buildRouterToolSchema,
+  cutUtf8Text,
+  MCP_TOOL_MAX_SHORT_NAME_LEN,
+  MIN_TEXT_BYTES,
+  planExposedTools,
+  requiresRouterForNameSafety,
+} from '../src/session/tool-args.js'
+import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/session/tool-schema.js'
+import { buildToolResultContent, OFFLOADED_MEDIA_HINT_TEXT } from '../src/session/transcript.js'
+import {
+  AGY_TURN_ERROR,
+  classifyUpstreamErrorNotice,
+  describeUpstreamErrorNotice,
+  isModelNotFoundErrorText,
+  PromptTurn,
+} from '../src/session/turn-runner.js'
 
 describe('tool-schema compatibility sanitizer', () => {
   it('rewrites JS Unicode escapes and named groups to RE2, and drops non-RE2 lookarounds/backrefs', () => {
@@ -78,13 +84,7 @@ describe('tool-schema compatibility sanitizer', () => {
     // 缺 items 的数组应自动补齐兼容 items
     expect(props.examples?.type).toBe('array')
     expect(props.examples?.items).toEqual({
-      anyOf: [
-        { type: 'string' },
-        { type: 'number' },
-        { type: 'boolean' },
-        { type: 'object' },
-        { type: 'null' },
-      ],
+      anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'object' }, { type: 'null' }],
     })
   })
 
@@ -128,7 +128,11 @@ describe('tool-schema compatibility sanitizer', () => {
           },
           action: {
             oneOf: [
-              { type: 'object', properties: { op: { const: 'open' }, url: { type: 'string' } }, required: ['op', 'url'] },
+              {
+                type: 'object',
+                properties: { op: { const: 'open' }, url: { type: 'string' } },
+                required: ['op', 'url'],
+              },
               { type: 'object', properties: { op: { const: 'close' } }, required: ['op'] },
             ],
           },
@@ -226,9 +230,9 @@ describe('tool-schema compatibility sanitizer', () => {
 
     // 6. \p{...} / \P{...} 白名单放行 General Category 与常见 Script，拒绝 RE2 不支持的衍生属性
     expect(sanitizeRe2Pattern('^\\p{L}\\p{Lu}\\p{Nd}\\P{Cc}$')).toBe('^\\p{L}\\p{Lu}\\p{Nd}\\P{Cc}$')
-    expect(sanitizeRe2Pattern('^\\p{Han}\\p{Latin}\\p{Hiragana}\\p{Katakana}\\p{Hangul}\\p{Common}\\p{Inherited}$')).toBe(
-      '^\\p{Han}\\p{Latin}\\p{Hiragana}\\p{Katakana}\\p{Hangul}\\p{Common}\\p{Inherited}$',
-    )
+    expect(
+      sanitizeRe2Pattern('^\\p{Han}\\p{Latin}\\p{Hiragana}\\p{Katakana}\\p{Hangul}\\p{Common}\\p{Inherited}$'),
+    ).toBe('^\\p{Han}\\p{Latin}\\p{Hiragana}\\p{Katakana}\\p{Hangul}\\p{Common}\\p{Inherited}$')
     expect(sanitizeRe2Pattern('\\p{Alphabetic}')).toBeUndefined()
     expect(sanitizeRe2Pattern('\\p{White_Space}')).toBeUndefined()
     expect(sanitizeRe2Pattern('\\p{ID_Start}')).toBeUndefined()
@@ -236,6 +240,15 @@ describe('tool-schema compatibility sanitizer', () => {
     expect(sanitizeRe2Pattern('\\p{ASCII}')).toBeUndefined()
     expect(sanitizeRe2Pattern('\\p{Assigned}')).toBeUndefined()
     expect(sanitizeRe2Pattern('\\p{Script=Han}')).toBeUndefined()
+    expect(sanitizeRe2Pattern('\\p{Bogus}')).toBeUndefined()
+
+    // 7. u-flag 校验修复：合法 Unicode 码点区间与代理对区间被正确转写，倒序区间被拒绝
+    expect(sanitizeRe2Pattern('^[\\u{1F600}-\\u{1F64F}]+$')).toBe('^[\\x{1F600}-\\x{1F64F}]+$')
+    expect(sanitizeRe2Pattern('^[\\uD83D\\uDE00-\\uD83D\\uDE4F]+$')).toBe('^[\\x{1F600}-\\x{1F64F}]+$')
+    expect(sanitizeRe2Pattern('^[\\u{1F64F}-\\u{1F600}]+$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^[\\u{1F600}-~]+$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^\\u{110000}$')).toBeUndefined()
+    expect(sanitizeRe2Pattern('^[\\P{Nd}\\p{L}]+$')).toBe('^[\\P{Nd}\\p{L}]+$')
   })
 
   it('preserves all valid keywords in allOf without overwriting outer fields and recursively merges colliding properties', () => {
@@ -408,12 +421,15 @@ describe('water-filling budget planner & contract protection', () => {
 })
 
 describe('agy verification URL unescaping & refusal classification', () => {
-  const validUrl = 'https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&flowName=GlifWebSignIn'
+  const validUrl =
+    'https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&flowName=GlifWebSignIn'
 
   it('unescapes \\u0026 and &amp; before whitelist validation and rejects non-whitelisted URLs', () => {
     const jsonEscaped = `VALIDATION_REQUIRED: please verify your account: https://accounts.google.com/v3/signin/continue?hl=en\\u0026continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini\\u0026flow=1`
     const extracted = extractVerificationUrl(jsonEscaped)
-    expect(extracted).toContain('continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini')
+    expect(extracted).toContain(
+      'continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini',
+    )
     expect(extracted).toContain('hl=en&continue=')
 
     const htmlEscaped = `Please verify your account in your browser to continue: https://accounts.google.com/v3/signin/continue?hl=en&amp;continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini`
@@ -424,13 +440,17 @@ describe('agy verification URL unescaping & refusal classification', () => {
   })
 
   it('classifies verification-required (with/without link), license 403 #3501, and disabled accounts', async () => {
-    expect(classifyAgyAccountRefusal(`Please verify your account in your browser to continue:\n${validUrl}`)).toMatchObject({
+    expect(
+      classifyAgyAccountRefusal(`Please verify your account in your browser to continue:\n${validUrl}`),
+    ).toMatchObject({
       kind: 'verification-required',
       code: 'verification-required',
       verificationUrl: validUrl,
     })
 
-    expect(classifyAgyAccountRefusal('Verification required. Please complete verification in your browser to continue.')).toMatchObject({
+    expect(
+      classifyAgyAccountRefusal('Verification required. Please complete verification in your browser to continue.'),
+    ).toMatchObject({
       kind: 'verification-required',
       code: 'verification-required',
     })
@@ -440,21 +460,31 @@ describe('agy verification URL unescaping & refusal classification', () => {
       code: 'verification-required',
     })
 
-    expect(classifyAgyAccountRefusal('Eligibility check failed: PERMISSION_DENIED (code 403): You do not have a valid license of this product (#3501).')).toMatchObject({
+    expect(
+      classifyAgyAccountRefusal(
+        'Eligibility check failed: PERMISSION_DENIED (code 403): You do not have a valid license of this product (#3501).',
+      ),
+    ).toMatchObject({
       kind: 'license-refused',
       code: 'request-failed',
     })
 
-    expect(classifyAgyAccountRefusal('Your account has been disabled for a violation of Terms of Service.')).toMatchObject({
+    expect(
+      classifyAgyAccountRefusal('Your account has been disabled for a violation of Terms of Service.'),
+    ).toMatchObject({
       kind: 'account-disabled',
       code: 'request-failed',
     })
 
-    const usageRes = await fetchAgyUsage(async () => ({
-      exitCode: 1,
-      stdout: '',
-      stderr: 'Eligibility check failed: PERMISSION_DENIED (code 403): You do not have a valid license of this product (#3501).',
-    }), '/usr/bin/agy')
+    const usageRes = await fetchAgyUsage(
+      async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr:
+          'Eligibility check failed: PERMISSION_DENIED (code 403): You do not have a valid license of this product (#3501).',
+      }),
+      '/usr/bin/agy',
+    )
     expect(usageRes.status).toBe('error')
     expect(usageRes.error?.message).toContain('403 #3501')
   })
@@ -463,14 +493,19 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(describeUpstreamErrorNotice('⚠ Verification Required', false)).toContain('Verification Required')
     expect(describeUpstreamErrorNotice('⚠ Verification Required', true)).toBeUndefined()
 
-    const modelErr = '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found\n'
+    const modelErr =
+      '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M532: model not found\n'
     expect(describeUpstreamErrorNotice(modelErr, false)).toContain('MODEL_PLACEHOLDER_M532')
     expect(describeUpstreamErrorNotice(modelErr, false)).toContain('模型目录缓存')
     expect(describeUpstreamErrorNotice(modelErr, true)).toBeUndefined()
     expect(isModelNotFoundErrorText(modelErr)).toBe(true)
-    expect(isModelNotFoundErrorText('ACP 请求被拒绝 (session/set_config_option): Unknown model ID: gemini-4-neon')).toBe(true)
+    expect(
+      isModelNotFoundErrorText('ACP 请求被拒绝 (session/set_config_option): Unknown model ID: gemini-4-neon'),
+    ).toBe(true)
 
-    expect(describeUpstreamErrorNotice('⚠ agent executor error: context deadline exceeded', false)).toContain('context deadline exceeded')
+    expect(describeUpstreamErrorNotice('⚠ agent executor error: context deadline exceeded', false)).toContain(
+      'context deadline exceeded',
+    )
     // 含多行正常回复时不得误杀
     expect(describeUpstreamErrorNotice('⚠ agent executor error: foo\n这是正文解释', false)).toBeUndefined()
   })
@@ -491,7 +526,10 @@ describe('agy verification URL unescaping & refusal classification', () => {
       const escapedLink = join(stepsDir, 'media_1.png')
       symlinkSync(outsideSecret, escapedLink)
 
-      const mkReq = (pathValue: string, extra?: Partial<{ name: string; kind: string; locations: Array<{ path: string }> }>) => ({
+      const mkReq = (
+        pathValue: string,
+        extra?: Partial<{ name: string; kind: string; locations: Array<{ path: string }> }>,
+      ) => ({
         sessionId: sid,
         options: [
           { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
@@ -507,65 +545,87 @@ describe('agy verification URL unescaping & refusal classification', () => {
       })
 
       // 1. 未回传过图片时必须拒绝
-      expect(matchOffloadedMediaRead(mkReq(mediaFile), {
-        sessionId: sid,
-        hasDeliveredImage: false,
-        allowedBrainRoots: [brainRoot],
-      })).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(mediaFile), {
+          sessionId: sid,
+          hasDeliveredImage: false,
+          allowedBrainRoots: [brainRoot],
+        }),
+      ).toBeUndefined()
 
       // 2. 本回合已回传图片：允许读取当前账号当前会话的 media_0.png
-      expect(matchOffloadedMediaRead(mkReq(`file://${mediaFile}`), {
-        sessionId: sid,
-        hasDeliveredImage: true,
-        allowedBrainRoots: [brainRoot],
-      })).toBe(mediaFile)
+      expect(
+        matchOffloadedMediaRead(mkReq(`file://${mediaFile}`), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [brainRoot],
+        }),
+      ).toBe(mediaFile)
 
       // 3. Windows file:///C:/... URI 合法路径匹配
       const winBrain = 'C:\\Users\\demo\\.gemini\\antigravity-cli\\brain'
-      expect(matchOffloadedMediaRead(
-        mkReq(`file:///C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [winBrain] },
-      )).toBe(`C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`)
+      expect(
+        matchOffloadedMediaRead(
+          mkReq(`file:///C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`),
+          { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [winBrain] },
+        ),
+      ).toBe(`C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`)
 
       // 4. 跨会话 / 跨账号 / 路径穿越 / 软链逃逸 / 非只读工具 / 多路径夹带一律拒绝
-      expect(matchOffloadedMediaRead(
-        mkReq(join(brainRoot, 'other-sess', '.system_generated', 'steps', '2', 'media_0.png')),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
-      )).toBeUndefined()
-      expect(matchOffloadedMediaRead(
-        mkReq(mediaFile),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [join(root, 'other-account', 'brain')] },
-      )).toBeUndefined()
-      expect(matchOffloadedMediaRead(
-        mkReq(join(stepsDir, '..', '..', '..', '..', 'secret.png')),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
-      )).toBeUndefined()
-      expect(matchOffloadedMediaRead(
-        mkReq(escapedLink),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
-      )).toBeUndefined()
-      expect(matchOffloadedMediaRead(
-        mkReq(mediaFile, { name: 'write_file', kind: 'edit' }),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
-      )).toBeUndefined()
-      expect(matchOffloadedMediaRead(
-        mkReq(mediaFile, { locations: [{ path: outsideSecret }] }),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
-      )).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(
+          mkReq(join(brainRoot, 'other-sess', '.system_generated', 'steps', '2', 'media_0.png')),
+          { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
+        ),
+      ).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(mediaFile), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [join(root, 'other-account', 'brain')],
+        }),
+      ).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(join(stepsDir, '..', '..', '..', '..', 'secret.png')), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [brainRoot],
+        }),
+      ).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(escapedLink), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [brainRoot],
+        }),
+      ).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(mediaFile, { name: 'write_file', kind: 'edit' }), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [brainRoot],
+        }),
+      ).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(mediaFile, { locations: [{ path: outsideSecret }] }), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [brainRoot],
+        }),
+      ).toBeUndefined()
 
       // 4b. allowedBrainRoots 为空数组、省略或仅含空白时必须 fail-closed 严格拒绝
-      expect(matchOffloadedMediaRead(
-        mkReq(mediaFile),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [] },
-      )).toBeUndefined()
-      expect(matchOffloadedMediaRead(
-        mkReq(mediaFile),
-        { sessionId: sid, hasDeliveredImage: true },
-      )).toBeUndefined()
-      expect(matchOffloadedMediaRead(
-        mkReq(mediaFile),
-        { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: ['', '   '] },
-      )).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(mediaFile), { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [] }),
+      ).toBeUndefined()
+      expect(matchOffloadedMediaRead(mkReq(mediaFile), { sessionId: sid, hasDeliveredImage: true })).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(mediaFile), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: ['', '   '],
+        }),
+      ).toBeUndefined()
 
       // 5. PromptTurn 端到端门控：回图前拒绝，回图后放行 offload media、仍拒绝普通工作区文件
       const pending = new Set<string>(['call-img'])
@@ -574,7 +634,9 @@ describe('agy verification URL unescaping & refusal classification', () => {
         link: { prompt: () => new Promise(() => undefined), cancel: async () => undefined } as never,
         bridge: {
           hasPending: (id: string) => pending.has(id),
-          deliverResults: async () => { pending.clear() },
+          deliverResults: async () => {
+            pending.clear()
+          },
           exposedToolSchemas: () => [],
           exposedToolNames: () => [],
         } as never,
@@ -590,12 +652,14 @@ describe('agy verification URL unescaping & refusal classification', () => {
         outcome: { outcome: 'selected', optionId: 'deny' },
       })
 
-      await turn.deliverToolResults([{
-        callId: 'call-img',
-        text: 'image returned',
-        content: [{ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }],
-        isError: false,
-      }])
+      await turn.deliverToolResults([
+        {
+          callId: 'call-img',
+          text: 'image returned',
+          content: [{ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' }],
+          isError: false,
+        },
+      ])
 
       expect(turn.handleRequestPermission(mkReq(mediaFile))).toEqual({
         outcome: { outcome: 'selected', optionId: 'allow' },
@@ -608,14 +672,17 @@ describe('agy verification URL unescaping & refusal classification', () => {
 
       // 6. buildToolResultContent 含图时自动附带 OFFLOADED_MEDIA_HINT_TEXT 引导
       const pngBytes = new Uint8Array([137, 80, 78, 71])
-      const ref = { attachmentId: 'att-1', mediaType: 'image/png' as const, bytes: pngBytes.byteLength, width: 1, height: 1 }
-      const withImg = await buildToolResultContent(
-        [{ type: 'image', attachment: ref } as never],
-        {
-          supported: true,
-          readImage: async () => ({ ref, data: pngBytes }) as never,
-        },
-      )
+      const ref = {
+        attachmentId: 'att-1',
+        mediaType: 'image/png' as const,
+        bytes: pngBytes.byteLength,
+        width: 1,
+        height: 1,
+      }
+      const withImg = await buildToolResultContent([{ type: 'image', attachment: ref } as never], {
+        supported: true,
+        readImage: async () => ({ ref, data: pngBytes }) as never,
+      })
       expect(withImg).toEqual([
         { type: 'image', data: Buffer.from(pngBytes).toString('base64'), mimeType: 'image/png' },
         { type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT },
@@ -788,24 +855,35 @@ describe('agy verification URL unescaping & refusal classification', () => {
       },
     })
 
-    expect(() => matchOffloadedMediaRead(mkReq('file:///%E0%A4%A'), {
-      sessionId: sid,
-      hasDeliveredImage: true,
-      allowedBrainRoots: [brainRoot],
-    })).not.toThrow()
-    expect(matchOffloadedMediaRead(mkReq('file:///%E0%A4%A'), {
-      sessionId: sid,
-      hasDeliveredImage: true,
-      allowedBrainRoots: [brainRoot],
-    })).toBeUndefined()
-    expect(matchOffloadedMediaRead(
-      mkReq(`file://evil.com/tmp/fake-brain/${sid}/.system_generated/steps/0/media_0.png`),
-      { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [brainRoot] },
-    )).toBeUndefined()
+    expect(() =>
+      matchOffloadedMediaRead(mkReq('file:///%E0%A4%A'), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      }),
+    ).not.toThrow()
+    expect(
+      matchOffloadedMediaRead(mkReq('file:///%E0%A4%A'), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      }),
+    ).toBeUndefined()
+    expect(
+      matchOffloadedMediaRead(mkReq(`file://evil.com/tmp/fake-brain/${sid}/.system_generated/steps/0/media_0.png`), {
+        sessionId: sid,
+        hasDeliveredImage: true,
+        allowedBrainRoots: [brainRoot],
+      }),
+    ).toBeUndefined()
 
     // 1.5.29 路径加固：拒绝双斜杠 Windows 盘符 URI、Windows 设备前缀、NTFS ADS 与尾部点/空格
     const winBrain = 'C:\\Users\\demo\\.gemini\\antigravity-cli\\brain'
-    expect(stripFileScheme(`file://C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/0/media_0.png`)).toBeUndefined()
+    expect(
+      stripFileScheme(
+        `file://C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/0/media_0.png`,
+      ),
+    ).toBeUndefined()
     for (const badPath of [
       `file://C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/0/media_0.png`,
       `\\\\?\\C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0\\media_0.png`,
@@ -815,11 +893,13 @@ describe('agy verification URL unescaping & refusal classification', () => {
       `C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0\\media_0.png.`,
       `C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\${sid}\\.system_generated\\steps\\0 \\media_0.png`,
     ]) {
-      expect(matchOffloadedMediaRead(mkReq(badPath), {
-        sessionId: sid,
-        hasDeliveredImage: true,
-        allowedBrainRoots: [winBrain],
-      })).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(badPath), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [winBrain],
+        }),
+      ).toBeUndefined()
     }
 
     // 1.5.29 symlink fail-closed：拒绝悬空软链、软链循环（ELOOP）以及软链祖先目录逃逸
@@ -834,31 +914,37 @@ describe('agy verification URL unescaping & refusal classification', () => {
       // 悬空软链
       const dangling = join(steps0, 'media_1.png')
       symlinkSync(join(outsideDir, 'nonexistent.png'), dangling)
-      expect(matchOffloadedMediaRead(mkReq(dangling), {
-        sessionId: sid,
-        hasDeliveredImage: true,
-        allowedBrainRoots: [realBrain],
-      })).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(dangling), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [realBrain],
+        }),
+      ).toBeUndefined()
 
       // 符号链接循环（ELOOP）
       const loopA = join(steps0, 'media_2.png')
       const loopB = join(steps0, 'media_3.png')
       symlinkSync(loopB, loopA)
       symlinkSync(loopA, loopB)
-      expect(matchOffloadedMediaRead(mkReq(loopA), {
-        sessionId: sid,
-        hasDeliveredImage: true,
-        allowedBrainRoots: [realBrain],
-      })).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(loopA), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [realBrain],
+        }),
+      ).toBeUndefined()
 
       // 软链祖先目录逃逸（steps/9 -> outsideDir，即使 media_0.png 尚未存在也必须按祖先 realpath 识别逃逸）
       const escapedStepDir = join(realBrain, sid, '.system_generated', 'steps', '9')
       symlinkSync(outsideDir, escapedStepDir)
-      expect(matchOffloadedMediaRead(mkReq(join(escapedStepDir, 'media_0.png')), {
-        sessionId: sid,
-        hasDeliveredImage: true,
-        allowedBrainRoots: [realBrain],
-      })).toBeUndefined()
+      expect(
+        matchOffloadedMediaRead(mkReq(join(escapedStepDir, 'media_0.png')), {
+          sessionId: sid,
+          hasDeliveredImage: true,
+          allowedBrainRoots: [realBrain],
+        }),
+      ).toBeUndefined()
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true })
     }
@@ -874,19 +960,31 @@ describe('agy verification URL unescaping & refusal classification', () => {
 
     // 拒绝非法/选项注入 ID，仅执行白名单 ID
     const cleanCalls: string[][] = []
-    expect(await cleanAgyConversationIds(async ({ argv }) => {
-      cleanCalls.push([...argv])
-      return { exitCode: 0, stdout: '', stderr: '' }
-    }, '/usr/local/bin/agy', ['--all', 'bad id', 'da8701b1-d2ab-44e4-b26b-847f6d31a411'])).toBe(true)
-    expect(cleanCalls).toEqual([['/usr/local/bin/agy', 'conversations', 'clean', '--yes', 'da8701b1-d2ab-44e4-b26b-847f6d31a411']])
+    expect(
+      await cleanAgyConversationIds(
+        async ({ argv }) => {
+          cleanCalls.push([...argv])
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+        '/usr/local/bin/agy',
+        ['--all', 'bad id', 'da8701b1-d2ab-44e4-b26b-847f6d31a411'],
+      ),
+    ).toBe(true)
+    expect(cleanCalls).toEqual([
+      ['/usr/local/bin/agy', 'conversations', 'clean', '--yes', 'da8701b1-d2ab-44e4-b26b-847f6d31a411'],
+    ])
 
     // maintainAgyConversations compact 会压缩并清理预压缩备份后刷新统计
     const maintCalls: string[][] = []
-    const maint = await maintainAgyConversations(async ({ argv }) => {
-      maintCalls.push([...argv])
-      if (argv[2] === 'list') return { exitCode: 0, stdout: 'Saved conversations: 10 (total 20.0 MB)\n', stderr: '' }
-      return { exitCode: 0, stdout: 'Compacted 3 conversation(s)\n', stderr: '' }
-    }, '/usr/local/bin/agy', 'compact')
+    const maint = await maintainAgyConversations(
+      async ({ argv }) => {
+        maintCalls.push([...argv])
+        if (argv[2] === 'list') return { exitCode: 0, stdout: 'Saved conversations: 10 (total 20.0 MB)\n', stderr: '' }
+        return { exitCode: 0, stdout: 'Compacted 3 conversation(s)\n', stderr: '' }
+      },
+      '/usr/local/bin/agy',
+      'compact',
+    )
     expect(maint.summary).toEqual({ count: 10, totalSize: '20.0 MB' })
     expect(maintCalls).toEqual([
       ['/usr/local/bin/agy', 'conversations', 'compact', '--yes'],
@@ -896,20 +994,30 @@ describe('agy verification URL unescaping & refusal classification', () => {
   })
 
   it('extracts autoReview & tier metadata and recognizes Vertex 404 & HTTP 403 account/billing notices', () => {
-    expect(extractAutoReviewMeta({
-      antigravity: { autoReview: { decision: 'auto_approved', trigger: 'workspace_read', escalated: false } },
-    })).toEqual({ decision: 'auto_approved', trigger: 'workspace_read', escalated: false })
-    expect(extractAntigravityTierName({
-      antigravity: { tier: { name: 'Google AI Pro', id: 'g1-pro-tier' } },
-    })).toBe('Google AI Pro')
+    expect(
+      extractAutoReviewMeta({
+        antigravity: { autoReview: { decision: 'auto_approved', trigger: 'workspace_read', escalated: false } },
+      }),
+    ).toEqual({ decision: 'auto_approved', trigger: 'workspace_read', escalated: false })
+    expect(
+      extractAntigravityTierName({
+        antigravity: { tier: { name: 'Google AI Pro', id: 'g1-pro-tier' } },
+      }),
+    ).toBe('Google AI Pro')
     expect(extractAntigravityTierName({ antigravity: { tier: { name: '   ' } } })).toBeUndefined()
     expect(extractAntigravityTierName(undefined)).toBeUndefined()
 
     expect(
-      describeUpstreamErrorNotice('The requested model was not found, or your project does not have access to it.', false),
+      describeUpstreamErrorNotice(
+        'The requested model was not found, or your project does not have access to it.',
+        false,
+      ),
     ).toContain('模型不可用')
     expect(
-      describeUpstreamErrorNotice('⚠ Your account has been suspended due to billing action. Appeal at https://example.com', false),
+      describeUpstreamErrorNotice(
+        '⚠ Your account has been suspended due to billing action. Appeal at https://example.com',
+        false,
+      ),
     ).toContain('HTTP 403')
   })
 

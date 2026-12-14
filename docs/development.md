@@ -22,35 +22,38 @@ dsh plugin --profile web add "file:$PWD"
 |---|---|
 | [`src/index.ts`](../src/index.ts) | 纯装配根（Composition Root）：Cordis 注入、事件接线与卸载闭环 |
 | [`src/settings.ts`](../src/settings.ts) | 唯一配置 Schema（`Config`）与 `liveHostConfig` |
-| [`src/shared/`](../src/shared/) | Host + Client 共享契约（`rpc-contract.ts`、`model-groups.ts`，零 Node 依赖） |
-| [`src/storage/`](../src/storage/) | 统一原子文件写入原语（`atomic-json.ts`） |
-| [`src/accounts/`](../src/accounts/) | 账号目录隔离、官方 CLI 登录与登录态探测、本人账号迁移和账号状态管理 |
-| [`src/protocol/`](../src/protocol/) | ACP v1 stdio JSON-RPC 链路（`agent-link.ts`） |
-| [`src/bridge/`](../src/bridge/) | 私有 loopback 多作用域并发 MCP 桥（`mcp-bridge.ts`） |
-| [`src/session/`](../src/session/) | 核心领域：`adapter`、`session-lifecycle`、`turn-registry`、`catalog-store`、`model-router`、`session-coordinator`、`session-reuse`、`session-store`、`transcript`、`turn-runner`、`usage-accounting`、`permission`、`tool-args`、`tool-schema` |
-| [`src/runtime/`](../src/runtime/) | `acp-runtime`（方案 A 共享进程管理）、`custom-agent`、`binary`、`process-env`、`proxy`、`agy-cli`、`agy-cli-install`、`integrity`、`redact`、`abort` |
-| [`src/remote/`](../src/remote/) | `remote.antigravity` 宿主 Typert 服务 |
-| [`src/client/`](../src/client/) | TypeScript + JSX Web Client（`scripts/build-client.mjs` 经 rolldown 打包至 `dist/client.js`） |
+| [`src/core/`](../src/core/) | 底层通用原语：统一错误码（`errors.ts`）、运行时类型守卫（`guards.ts`）、取消原语（`abort.ts`） |
+| [`src/shared/`](../src/shared/) | Host + Client 共享契约（零 Node 依赖）：单一声明式 Typert RPC 与事件流契约（`rpc-contract.ts`）、模型分组与家族折叠（`model-groups.ts`、`model-families.ts`）、纯守卫与重试/单飞（`guards.ts`、`retry.ts`） |
+| [`src/storage/`](../src/storage/) | 统一原子文件写入原语（`atomic-fs.ts`、`atomic-json.ts`）与目录互斥锁（`dir-lock.ts`） |
+| [`src/accounts/`](../src/accounts/) | 账号目录隔离（`isolation.ts`）、`agy >= 1.5.28` 登录与登录态探测（`agy-auth-driver.ts`）、事务化 RT 导入与解析（`auth-tx.ts`、`rt-parser.ts`）和账号状态管理（`manager.ts`、`store.ts`） |
+| [`src/protocol/`](../src/protocol/) | ACP v1 stdio JSON-RPC 链路（`agent-link.ts`）、缓冲流（`agent-stream.ts`）与扩展类型（`acp-types.ts`，对齐 `@agentclientprotocol/sdk@1.4.0`） |
+| [`src/bridge/`](../src/bridge/) | 私有 loopback 多作用域并发 MCP 桥（`mcp-bridge.ts`、`mcp-scope.ts`、`mcp-types.ts`）、异步流式 OTel 接收器（`otel-receiver.ts`）及纯工具 Schema/RE2 清理与动态路由规划（`tool-schema.ts`、`re2-sanitizer.ts`、`tool-router-plan.ts`、`tool-args.ts`） |
+| [`src/session/`](../src/session/) | 核心领域：`adapter`（薄外观）、`round-orchestrator`（单回合与工具续轮编排）、`session-lifecycle`、`session-coordinator`、`session-reuse`、`session-store`、`turn-registry`、`turn-runner`、`upstream-errors`、`catalog-store`、`model-router`、`usage-accounting`、`transcript`、`prompt-blocks`、`message-source`、`permission`、`media-path-guard` |
+| [`src/runtime/`](../src/runtime/) | `acp-runtime`（方案 A 共享进程与事务化冷启）、`custom-agent`、`isolated-cli-settings`、`binary`、`process-env`、`proxy`、`cli-runner`、`account-refusal`、`agy-usage`、`agy-conversations`、`agy-cli`（汇总出口）、`agy-cli-install`、`agy-paths`、`integrity`、`redact`、`abort` |
+| [`src/remote/`](../src/remote/) | `remote.antigravity` 宿主 Typert 服务与 `watchEvents` 事件流广播 |
+| [`src/client/`](../src/client/) | TypeScript + JSX Web Client（适配 `dsh-provider-ui@^1.0.1`、`hooks.ts` 实时订阅与 `settings/*` 分页，`scripts/build-client.mjs` 经 rolldown 打包至 `dist/client.js`） |
 
 ## 构建与验证
 
 在已执行 `npm ci` 的仓库根目录运行：
 
 ```sh
+npm run lint        # Biome 全仓静态检查（src/、tests/、scripts/、vitest.config.ts）
 npm run typecheck   # tsc --noEmit && tsc -p tsconfig.client.json --noEmit
-npm run build       # tsc -p tsconfig.build.json && node scripts/build-client.mjs
-npm run test:fast   # 排除真机套件，适合日常开发
+npm run build       # clean + tsc -p tsconfig.build.json && node scripts/build-client.mjs
+npm run test:unit   # 离线单元测试与 happy-dom 前端测试（AGY_REAL_ACP=0，别名 test:fast）
+npm run check       # 依次执行 lint + typecheck + build + test:unit（与 PR CI 一致）
 ```
 
-`npm test` 会发现包括真机测试在内的全部套件。非 CI 环境下，若检测到 `agy` 和已登录账号，**默认可能发起真实请求、消耗额度**。`npm run check` 依次执行类型检查、构建和 `npm test`，也遵循这一规则。只做本地验证时可显式关闭真机测试：
+仓库已配置 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，每个 PR 和 `main` 推送都会自动运行 `npm run check`。
 
-```sh
-AGY_REAL_ACP=0 npm run check
-```
+`npm test` 会发现包括真机测试在内的全部套件。非 CI 环境下，若检测到 `agy` 和已登录账号，**默认可能发起真实请求、消耗额度**；日常离线验证请使用 `npm run test:unit` 或 `npm run check`。
 
 确认可使用测试账号和额度后，显式运行真机集成回归：
 
 ```sh
+npm run test:real
+# 或按需指定真机套件：
 AGY_REAL_ACP=1 npx vitest run tests/integration-real-agent.test.ts tests/real-usage-accounting.test.ts
 ```
 

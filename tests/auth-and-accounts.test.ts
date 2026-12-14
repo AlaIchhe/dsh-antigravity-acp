@@ -8,13 +8,22 @@
  *   系统账号 `--log-file` 状态与邮箱探测、真实 `agy --output-format json --print /usage` 与未登录快速中止。
  */
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createAgyAuthDriver } from '../src/accounts/agy-auth-driver.js'
 import type { AgyAuthDriver, AgyInteractiveLoginSession } from '../src/accounts/agy-auth-driver.js'
+import { createAgyAuthDriver } from '../src/accounts/agy-auth-driver.js'
 import {
   CLI_TOKEN_SUBPATH,
   clearIsolationUnverified,
@@ -30,6 +39,8 @@ import {
   writeRefreshTokenSeed,
 } from '../src/accounts/isolation.js'
 import { AccountsManager, extractRefreshTokenInput } from '../src/accounts/manager.js'
+import { ACCOUNTS_DIR_ENV, resolveAccountsDir } from '../src/accounts/paths.js'
+import { isContainedDir, loadAccountsFile } from '../src/accounts/store.js'
 import { createSubprocessCliRun, extractVerificationUrl, fetchAgyUsage } from '../src/runtime/agy-cli.js'
 import { resolveHttpsProxy } from '../src/runtime/proxy.js'
 import {
@@ -99,12 +110,21 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
   })
 
   it('extractVerificationUrl strictly whitelists Google sign-in continuation URLs and fetchAgyUsage surfaces verification-required', async () => {
-    const validUrl = 'https://accounts.google.com/v3/signin/continue?dsh=S123&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini'
+    const validUrl =
+      'https://accounts.google.com/v3/signin/continue?dsh=S123&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini'
     expect(extractVerificationUrl(`VALIDATION_REQUIRED: Please verify your account at ${validUrl}.`)).toBe(validUrl)
 
     // 拒绝非 accounts.google.com、错误 continue 目标或不含验证提示的链接
-    expect(extractVerificationUrl(`Please verify your account at https://evil.example.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini`)).toBeUndefined()
-    expect(extractVerificationUrl(`Please verify your account at https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fevil.example.com`)).toBeUndefined()
+    expect(
+      extractVerificationUrl(
+        `Please verify your account at https://evil.example.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini`,
+      ),
+    ).toBeUndefined()
+    expect(
+      extractVerificationUrl(
+        `Please verify your account at https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fevil.example.com`,
+      ),
+    ).toBeUndefined()
     expect(extractVerificationUrl(`Normal text mentioning ${validUrl}`)).toBeUndefined()
 
     const quota = await fetchAgyUsage(
@@ -140,7 +160,8 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
           rejectLogin = reject
         })
         const session: AgyInteractiveLoginSession = {
-          authUrl: 'https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback',
+          authUrl:
+            'https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback',
           submitCode(raw) {
             submittedCode = raw
             if (!simulateLeak) {
@@ -202,7 +223,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
 
     expect(extractRefreshTokenInput('1//0g-raw-token-12345')).toBe('1//0g-raw-token-12345')
     expect(extractRefreshTokenInput('refresh_token=1//0g-kv-token-12345')).toBe('1//0g-kv-token-12345')
-    expect(extractRefreshTokenInput(JSON.stringify({ token: { refresh_token: '1//0g-nested-12345' } }))).toBe('1//0g-nested-12345')
+    expect(extractRefreshTokenInput(JSON.stringify({ token: { refresh_token: '1//0g-nested-12345' } }))).toBe(
+      '1//0g-nested-12345',
+    )
     expect(() => extractRefreshTokenInput('   ')).toThrow()
     expect(() => extractRefreshTokenInput('{}')).toThrow()
 
@@ -253,11 +276,14 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     const accDir = join(baseDir, accId)
     ensureAccountSubdirs(accDir)
     writeFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), '{"token":{"refresh_token":"original-valid-rt"}}')
-    writeFileSync(join(baseDir, 'accounts.json'), JSON.stringify({
-      version: 1,
-      activeAccountId: accId,
-      accounts: [{ id: accId, alias: '主力号', email: 'orig@example.com', dir: accDir, createdAt: Date.now() }],
-    }))
+    writeFileSync(
+      join(baseDir, 'accounts.json'),
+      JSON.stringify({
+        version: 1,
+        activeAccountId: accId,
+        accounts: [{ id: accId, alias: '主力号', email: 'orig@example.com', dir: accDir, createdAt: Date.now() }],
+      }),
+    )
 
     let mode: 'cancel' | 'leak' | 'success' | 'early-crash' = 'cancel'
     let resolveLogin!: (v: { email?: string }) => void
@@ -309,7 +335,10 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
       baseDir,
       homeDir: sysHome,
       authDriver: driver,
-      openBrowser: async () => { await new Promise((r) => setTimeout(r, 40)); return false },
+      openBrowser: async () => {
+        await new Promise((r) => setTimeout(r, 40))
+        return false
+      },
     })
 
     // 1. 取消 relogin：原账号目录必须保持 ready=true 且凭据原封不动
@@ -332,7 +361,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     // 3. openBrowser 等待期间登录进程提前崩溃：零 unhandledRejection，状态正确转 failed，原账号完好
     mode = 'early-crash'
     let unhandled: unknown
-    const onUnhandled = (reason: unknown) => { unhandled = reason }
+    const onUnhandled = (reason: unknown) => {
+      unhandled = reason
+    }
     process.on('unhandledRejection', onUnhandled)
     try {
       await mgr.startLogin({ mode: 'relogin', id: accId })
@@ -367,11 +398,15 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     let openBrowserCalls = 0
     let releaseStart!: (session: AgyInteractiveLoginSession) => void
     let startEntered!: () => void
-    let startEnteredPromise = new Promise<void>((r) => { startEntered = r })
+    let startEnteredPromise = new Promise<void>((r) => {
+      startEntered = r
+    })
 
     const makeSession = (): AgyInteractiveLoginSession => {
       let rejectResult!: (err: Error) => void
-      const result = new Promise<{ email?: string }>((_resolve, reject) => { rejectResult = reject })
+      const result = new Promise<{ email?: string }>((_resolve, reject) => {
+        rejectResult = reject
+      })
       void result.catch(() => undefined)
       return {
         authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=race',
@@ -427,8 +462,12 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     expect(mgr.snapshot().auth.phase).toBe('cancelled')
 
     // 3. openBrowser 等待期间 cancelLogin()：不能把已取消状态覆盖回 waiting
-    startEnteredPromise = new Promise<void>((r) => { startEntered = r })
-    openBrowserGate = new Promise<boolean>((r) => { releaseBrowser = r })
+    startEnteredPromise = new Promise<void>((r) => {
+      startEntered = r
+    })
+    openBrowserGate = new Promise<boolean>((r) => {
+      releaseBrowser = r
+    })
     const secondStart = mgr.startLogin({ mode: 'add', alias: 'Second' })
     await startEnteredPromise
     releaseStart(makeSession())
@@ -442,7 +481,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
 
     // 4. 启动等待期间 dispose()：driver 返回后必须立即终止孤儿 session 且不打开浏览器
     openBrowserGate = undefined
-    startEnteredPromise = new Promise<void>((r) => { startEntered = r })
+    startEnteredPromise = new Promise<void>((r) => {
+      startEntered = r
+    })
     const thirdStart = mgr.startLogin({ mode: 'add', alias: 'Third' })
     await startEnteredPromise
     await mgr.dispose()
@@ -511,7 +552,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
 
     let seq = 0
     let probeSystemEntered!: () => void
-    const probeSystemEnteredPromise = new Promise<void>((r) => { probeSystemEntered = r })
+    const probeSystemEnteredPromise = new Promise<void>((r) => {
+      probeSystemEntered = r
+    })
     let releaseSystemProbe!: (res: { signedIn: boolean; email?: string }) => void
     let systemProbeCount = 0
 
@@ -543,7 +586,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
           systemProbeCount += 1
           if (systemProbeCount === 1) {
             probeSystemEntered()
-            return await new Promise((resolve) => { releaseSystemProbe = resolve })
+            return await new Promise((resolve) => {
+              releaseSystemProbe = resolve
+            })
           }
           return { signedIn: false }
         }
@@ -625,14 +670,22 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     })
 
     // 准备账号 1：在 probeAccountStatus 等待期间并发 remove(acc1)
-    const added1 = await mgr.importRefreshToken({ mode: 'add', alias: 'Acc1', refreshToken: '1//0g-rt-seed-acc1-12345' })
+    const added1 = await mgr.importRefreshToken({
+      mode: 'add',
+      alias: 'Acc1',
+      refreshToken: '1//0g-rt-seed-acc1-12345',
+    })
     const acc1Id = added1.snapshot.accounts.find((a) => !a.system)!.id
     const acc1Dir = mgr.resolve(acc1Id)!.dir!
     expect(existsSync(acc1Dir)).toBe(true)
 
     let releaseProbe!: () => void
-    probeGate = new Promise<void>((r) => { releaseProbe = r })
-    const probeEnteredPromise = new Promise<void>((r) => { probeEntered = r })
+    probeGate = new Promise<void>((r) => {
+      releaseProbe = r
+    })
+    const probeEnteredPromise = new Promise<void>((r) => {
+      probeEntered = r
+    })
 
     const relogin1 = mgr.importRefreshToken({ mode: 'relogin', id: acc1Id, refreshToken: '1//0g-rt-relogin-1-12345' })
     await probeEnteredPromise
@@ -644,13 +697,21 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
 
     // 准备账号 2：在 beforeReplaceOrRemoveAccountDir 退位等待期间并发 remove(acc2)
     probeGate = undefined
-    const added2 = await mgr.importRefreshToken({ mode: 'add', alias: 'Acc2', refreshToken: '1//0g-rt-seed-acc2-12345' })
+    const added2 = await mgr.importRefreshToken({
+      mode: 'add',
+      alias: 'Acc2',
+      refreshToken: '1//0g-rt-seed-acc2-12345',
+    })
     const acc2Id = added2.snapshot.accounts.find((a) => !a.system)!.id
     const acc2Dir = mgr.resolve(acc2Id)!.dir!
 
     let releaseHook!: () => void
-    hookGate = new Promise<void>((r) => { releaseHook = r })
-    const hookEnteredPromise = new Promise<void>((r) => { hookEntered = r })
+    hookGate = new Promise<void>((r) => {
+      releaseHook = r
+    })
+    const hookEnteredPromise = new Promise<void>((r) => {
+      hookEntered = r
+    })
 
     const relogin2 = mgr.importRefreshToken({ mode: 'relogin', id: acc2Id, refreshToken: '1//0g-rt-relogin-2-12345' })
     await hookEnteredPromise
@@ -663,7 +724,11 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
 
     // 准备账号 3：模拟 remove(acc3) 先删完目录，紧接着 replaceAccountDir 把 staging 移入 target.home 造成复活；
     // importRefreshToken 必须在 catch 中对已移入且已删除目标同步清理 target.home，零凭据残留。
-    const added3 = await mgr.importRefreshToken({ mode: 'add', alias: 'Acc3', refreshToken: '1//0g-rt-seed-acc3-12345' })
+    const added3 = await mgr.importRefreshToken({
+      mode: 'add',
+      alias: 'Acc3',
+      refreshToken: '1//0g-rt-seed-acc3-12345',
+    })
     const acc3Id = added3.snapshot.accounts.find((a) => !a.system)!.id
     const acc3Dir = mgr.resolve(acc3Id)!.dir!
     const mgrInternal = mgr as unknown as { replaceAccountDir: (s: string, t: string) => Promise<void> }
@@ -695,7 +760,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
       async startInteractiveLogin({ accountDir }) {
         const n = ++interactiveIdx
         let resolveLogin!: (v: { email?: string }) => void
-        const result = new Promise<{ email?: string }>((res) => { resolveLogin = res })
+        const result = new Promise<{ email?: string }>((res) => {
+          resolveLogin = res
+        })
         return {
           authUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=hook-${n}`,
           submitCode() {
@@ -732,20 +799,28 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
         if (pauseNextHook) {
           pauseNextHook = false
           hookCalled?.()
-          await new Promise<void>((r) => { releaseHook = r })
+          await new Promise<void>((r) => {
+            releaseHook = r
+          })
         }
       },
     })
 
     // 初始创建账号（add 不应触发退位钩子）
-    const added = await mgr.importRefreshToken({ mode: 'add', alias: 'Target', refreshToken: '1//0g-initial-token-12345' })
+    const added = await mgr.importRefreshToken({
+      mode: 'add',
+      alias: 'Target',
+      refreshToken: '1//0g-initial-token-12345',
+    })
     const accId = added.snapshot.accounts.find((a) => !a.system)!.id
     const accDir = mgr.resolve(accId)!.dir!
     expect(hookEvents).toHaveLength(0)
 
     // 1. 交互式 relogin：必须在替换目录前先触发并等待退位钩子
     pauseNextHook = true
-    let hookCalledPromise = new Promise<void>((r) => { hookCalled = r })
+    let hookCalledPromise = new Promise<void>((r) => {
+      hookCalled = r
+    })
     await mgr.startLogin({ mode: 'relogin', id: accId })
     mgr.submitCallback('4/0A-relogin-hook')
     await hookCalledPromise
@@ -761,8 +836,14 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
 
     // 2. RT 导入 relogin：必须在替换目录前先触发并等待退位钩子
     pauseNextHook = true
-    hookCalledPromise = new Promise<void>((r) => { hookCalled = r })
-    const rtRelogin = mgr.importRefreshToken({ mode: 'relogin', id: accId, refreshToken: '1//0g-rt-relogin-token-99999' })
+    hookCalledPromise = new Promise<void>((r) => {
+      hookCalled = r
+    })
+    const rtRelogin = mgr.importRefreshToken({
+      mode: 'relogin',
+      id: accId,
+      refreshToken: '1//0g-rt-relogin-token-99999',
+    })
     await hookCalledPromise
     expect(hookEvents).toHaveLength(2)
     expect(hookEvents[1]?.accountId).toBe(accId)
@@ -774,7 +855,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
 
     // 3. remove：必须先从配置移除并触发等待退位钩子，再删除目录
     pauseNextHook = true
-    hookCalledPromise = new Promise<void>((r) => { hookCalled = r })
+    hookCalledPromise = new Promise<void>((r) => {
+      hookCalled = r
+    })
     const removePromise = mgr.remove(accId)
     await hookCalledPromise
     expect(hookEvents).toHaveLength(3)
@@ -801,7 +884,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
         const stdout = new EventEmitter()
         const stderr = new EventEmitter()
         let resolveDone!: (v: { exitCode: number | null }) => void
-        const done = new Promise<{ exitCode: number | null }>((res) => { resolveDone = res })
+        const done = new Promise<{ exitCode: number | null }>((res) => {
+          resolveDone = res
+        })
         queueMicrotask(() => {
           // 构造使 "refresh_token=" 位于 -300 之前、但 token 后半段落在 -300 之内的输出
           const prefix = 'x'.repeat(80)
@@ -825,12 +910,12 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
       subprocess: earlyExitSubprocess,
       resolveCliPath: () => '/usr/local/bin/agy',
     })
-    await expect(
-      redactDriver.startInteractiveLogin({ accountDir: workDir, timeoutMs: 5_000 }),
-    ).rejects.toSatisfy((err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err)
-      return !msg.includes('Boundary9876543210') && !msg.includes('SuperSecretToken')
-    })
+    await expect(redactDriver.startInteractiveLogin({ accountDir: workDir, timeoutMs: 5_000 })).rejects.toSatisfy(
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        return !msg.includes('Boundary9876543210') && !msg.includes('SuperSecretToken')
+      },
+    )
 
     // 2. 预中止 signal：直接抛取消错误，绝不 spawn 子进程
     let spawnCount = 0
@@ -840,8 +925,12 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     const abortableSubprocess: SubprocessRuntime = {
       spawn: (opts: { signal?: AbortSignal }) => {
         spawnCount += 1
-        opts.signal?.addEventListener('abort', () => { spawnSignalAborted = true })
-        const done = new Promise<{ exitCode: number | null }>((res) => { releasePendingDone = res })
+        opts.signal?.addEventListener('abort', () => {
+          spawnSignalAborted = true
+        })
+        const done = new Promise<{ exitCode: number | null }>((res) => {
+          releasePendingDone = res
+        })
         return {
           stdin: { write: () => true },
           stdout: new EventEmitter(),
@@ -922,7 +1011,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     expect(mgr.snapshot().accounts[0]?.email).toBeUndefined()
 
     // 2. 占位启动期 cancelLogin 立即触发 signal.abort
-    let enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    let enteredPromise = new Promise<void>((r) => {
+      enteredStart = r
+    })
     const addPending = mgr.startLogin({ mode: 'add', alias: 'PendingCancel' })
     const addAssertion = expect(addPending).rejects.toThrow(/取消/)
     await enteredPromise
@@ -944,7 +1035,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     await peer.importRefreshToken({ mode: 'add', alias: 'DiskAcc', refreshToken: '1//0g-disk-rt-12345' })
     await peer.dispose()
 
-    enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    enteredPromise = new Promise<void>((r) => {
+      enteredStart = r
+    })
     const reloginPending = mgr.startLogin({ mode: 'relogin', id: 'acc_from_disk' })
     const reloginAssertion = expect(reloginPending).rejects.toThrow(/取消/)
     await enteredPromise
@@ -954,7 +1047,9 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     await reloginAssertion
 
     // 4. 占位启动期 dispose 立即触发 signal.abort
-    enteredPromise = new Promise<void>((r) => { enteredStart = r })
+    enteredPromise = new Promise<void>((r) => {
+      enteredStart = r
+    })
     const disposePending = mgr.startLogin({ mode: 'add', alias: 'PendingDispose' })
     const disposeAssertion = expect(disposePending).rejects.toThrow(/取消|卸载/)
     await enteredPromise
@@ -962,6 +1057,161 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     await mgr.dispose()
     expect(lastSignal?.aborted).toBe(true)
     await disposeAssertion
+  })
+
+  it('enforces symlink containment, schema version guard, relative env canonicalization, RT probe abort, and stale token invalidation', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-sec-base-'))
+    const outsideDir = mkdtempSync(join(tmpdir(), 'agy-sec-out-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-sec-sys-'))
+    dirs.push(baseDir, outsideDir, sysHome)
+
+    // 1. resolveAccountsDir canonicalizes relative env override
+    expect(resolveAccountsDir({ [ACCOUNTS_DIR_ENV]: './relative-accounts' }, sysHome)).toBe(
+      resolve('./relative-accounts'),
+    )
+
+    // 2. isContainedDir rejects symlink escaping baseDir (direct and nested)
+    const linkDir = join(baseDir, 'acc_escape')
+    symlinkSync(outsideDir, linkDir)
+    expect(isContainedDir(baseDir, linkDir)).toBe(false)
+    expect(isContainedDir(baseDir, join(linkDir, 'nested'))).toBe(false)
+    expect(isContainedDir(baseDir, join(baseDir, 'acc_ok'))).toBe(true)
+
+    // 3. loadAccountsFile rejects unsupported future schema version
+    const futureDir = mkdtempSync(join(tmpdir(), 'agy-future-'))
+    dirs.push(futureDir)
+    writeFileSync(join(futureDir, 'accounts.json'), JSON.stringify({ version: 99, accounts: [] }))
+    expect(() => loadAccountsFile(futureDir)).toThrow(/版本 99/)
+
+    // 4. probeAccountStatus abort signal is forwarded during importRefreshToken and cancelled by cancelLogin()
+    //    AND isSystemReady invalidates stale disk token when probe reports signedIn=false
+    ensureAccountSubdirs(sysHome)
+    writeFileSync(join(sysHome, ...CLI_TOKEN_SUBPATH), '{"stale":true}')
+
+    let probeSignal: AbortSignal | undefined
+    let enteredProbe!: () => void
+    const enteredProbePromise = new Promise<void>((r) => {
+      enteredProbe = r
+    })
+    let systemSignedIn = false
+
+    const driver: AgyAuthDriver = {
+      async startInteractiveLogin() {
+        throw new Error('unused')
+      },
+      async probeAccountStatus({ accountDir, signal }) {
+        if (!accountDir) {
+          return systemSignedIn ? { signedIn: true, email: 'live@example.com' } : { signedIn: false }
+        }
+        probeSignal = signal
+        enteredProbe()
+        return await new Promise((resolve) => {
+          signal?.addEventListener('abort', () => resolve({ signedIn: false, error: '登录态探测已取消' }), {
+            once: true,
+          })
+        })
+      },
+    }
+
+    const mgr = new AccountsManager({ baseDir, homeDir: sysHome, authDriver: driver, randomId: () => 'acc_rt_abort' })
+    // 探测前凭磁盘文件存在默认就绪；探测明确回报未登录后立即失效（即使磁盘仍有过期 token 文件）
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(true)
+    expect(await mgr.refreshSystemReady(true)).toBe(false)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(false)
+    systemSignedIn = true
+    expect(await mgr.refreshSystemReady(true)).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.email).toBe('live@example.com')
+
+    // RT 导入期间取消会触发 probeAccountStatus 的 signal.abort 并清理暂存目录
+    const impPromise = mgr.importRefreshToken({ mode: 'add', alias: 'AbortRT', refreshToken: '1//0g-abort-rt-token' })
+    const impReject = expect(impPromise).rejects.toThrow(/取消/)
+    await enteredProbePromise
+    expect(probeSignal?.aborted).toBe(false)
+    // 并发第二次登录被单一 ActiveAuthOp 拦截
+    await expect(mgr.startLogin({ mode: 'add', alias: 'Blocked' })).rejects.toThrow(/进行中/)
+    await mgr.cancelLogin()
+    expect(probeSignal?.aborted).toBe(true)
+    await impReject
+    expect(existsSync(join(baseDir, '.staging-rt-acc_rt_abort'))).toBe(false)
+    await mgr[Symbol.asyncDispose]()
+  })
+
+  it('AgyAuthDriver probeAccountStatus uses agy login --status (>= 1.5.28), surfaces upgrade hint on legacy CLI, and honors abort signal', async () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'agy-drv-status-'))
+    dirs.push(emptyDir)
+    let mode: 'signed-in' | 'signed-out' | 'legacy' | 'abort' = 'signed-in'
+    let terminateCount = 0
+    const fakeSubprocess = {
+      spawn(opts: { argv: string[]; signal?: AbortSignal }) {
+        expect(opts.argv.slice(1)).toEqual(['login', '--status'])
+        if (mode === 'abort') {
+          let finish!: (res: {
+            exitCode: number | null
+            signal: null
+            timedOut: boolean
+            aborted: boolean
+            durationMs: number
+          }) => void
+          const done = new Promise<{
+            exitCode: number | null
+            signal: null
+            timedOut: boolean
+            aborted: boolean
+            durationMs: number
+          }>((r) => {
+            finish = r
+          })
+          const terminate = () => {
+            terminateCount += 1
+            finish({ exitCode: null, signal: null, timedOut: false, aborted: true, durationMs: 1 })
+          }
+          opts.signal?.addEventListener('abort', terminate, { once: true })
+          return {
+            done,
+            terminate,
+            waitForExit: () => done.then(() => undefined),
+            collected: { stdout: { readFrom: () => ({ text: '' }) }, stderr: { readFrom: () => ({ text: '' }) } },
+          }
+        }
+        const out =
+          mode === 'signed-in' ? 'Signed in as neon@example.com\n' : mode === 'signed-out' ? 'Not signed in.\n' : ''
+        const err = mode === 'legacy' ? 'unknown subcommand "login"\n' : ''
+        const exitCode = mode === 'signed-in' ? 0 : mode === 'legacy' ? 2 : 1
+        return {
+          done: Promise.resolve({ exitCode, signal: null, timedOut: false, aborted: false, durationMs: 1 }),
+          terminate() {},
+          waitForExit: async () => undefined,
+          collected: {
+            stdout: { readFrom: () => ({ text: out }) },
+            stderr: { readFrom: () => ({ text: err }) },
+          },
+        }
+      },
+    } as unknown as SubprocessRuntime
+
+    const driver = createAgyAuthDriver({ subprocess: fakeSubprocess, resolveCliPath: () => '/usr/bin/agy' })
+    expect(await driver.probeAccountStatus({ accountDir: emptyDir })).toEqual({
+      signedIn: true,
+      email: 'neon@example.com',
+    })
+
+    mode = 'signed-out'
+    expect(await driver.probeAccountStatus({ accountDir: emptyDir })).toEqual({ signedIn: false })
+
+    mode = 'legacy'
+    const legacyRes = await driver.probeAccountStatus({ accountDir: emptyDir })
+    expect(legacyRes.signedIn).toBe(false)
+    expect(legacyRes.error).toMatch(/1\.5\.28/)
+
+    mode = 'abort'
+    const ac = new AbortController()
+    const pending = driver.probeAccountStatus({ accountDir: emptyDir, signal: ac.signal })
+    ac.abort()
+    const abortedRes = await pending
+    expect(abortedRes.signedIn).toBe(false)
+    expect(abortedRes.error).toMatch(/取消/)
+    expect(terminateCount).toBeGreaterThanOrEqual(1)
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(

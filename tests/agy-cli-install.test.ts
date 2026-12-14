@@ -1,48 +1,86 @@
 /**
  * 官方 CLI 一键安装测试：纯函数校验（平台、白名单、manifest、tar 提取）+ 实机访问官方 manifest 端点。
  */
-import { describe, expect, it, vi } from 'vitest'
+
 import { createHash } from 'node:crypto'
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
+import { describe, expect, it, vi } from 'vitest'
 import {
   AGY_CLI_INSTALL_ERROR,
   AGY_CLI_MANIFEST_BASE,
   AgyCliInstallError,
-  MAX_BINARY_UNCOMPRESSED_BYTES,
   assertAgyCliUrl,
   extractExecutableFromTar,
   gunzipArchive,
   installAgyCli,
+  MAX_BINARY_UNCOMPRESSED_BYTES,
   parseAgyCliManifest,
   resolveAgyCliTarget,
 } from '../src/runtime/agy-cli-install.js'
 import { createRealProxiedFetch, REAL_TESTS_ENABLED } from './helpers/real-env.js'
 
-/** 造一个最小 ustar 归档，含一个名为 name 的普通文件。 */
-function tarWith(name: string, body: Buffer): Buffer {
+/** 造一个单条目 tar 块序列（不含尾部全零块，便于拼接多条目）。 */
+function tarEntry(name: string, body: Buffer, typeFlag = '0'): Buffer {
   const header = Buffer.alloc(512)
   header.write(name, 0, 'utf8')
   header.write('0000644\0', 100, 'utf8')
   header.write(`${body.length.toString(8).padStart(11, '0')}\0`, 124, 'utf8')
-  header.write('0', 156, 'utf8')
+  header.write(typeFlag, 156, 'utf8')
   header.write('ustar\0', 257, 'utf8')
   header.write('00', 263, 'utf8')
   let sum = 0
   for (const byte of header) sum += byte
   header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'utf8')
   const pad = Buffer.alloc((512 - (body.length % 512)) % 512)
-  return Buffer.concat([header, body, pad, Buffer.alloc(1024)])
+  return Buffer.concat([header, body, pad])
+}
+
+/** 造一个最小 ustar 归档，含一个名为 name 的普通文件。 */
+function tarWith(name: string, body: Buffer): Buffer {
+  return Buffer.concat([tarEntry(name, body, '0'), Buffer.alloc(1024)])
+}
+
+/** 造一条 PAX 扩展记录：`<len> <key>=<value>\n`。 */
+function paxRecord(key: string, value: string): Buffer {
+  const tail = ` ${key}=${value}\n`
+  let len = Buffer.byteLength(tail) + 1
+  while (Buffer.byteLength(`${len}${tail}`) !== len) {
+    len = Buffer.byteLength(`${len}${tail}`)
+  }
+  return Buffer.from(`${len}${tail}`, 'utf8')
+}
+
+/** 把 Buffer 拆成细粒度 Web ReadableStream（模拟真实网络分片）。 */
+function chunkedStream(data: Buffer, chunkSize = 17): ReadableStream<Uint8Array> {
+  let offset = 0
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= data.length) {
+        controller.close()
+        return
+      }
+      const next = data.subarray(offset, Math.min(offset + chunkSize, data.length))
+      offset += next.length
+      controller.enqueue(new Uint8Array(next))
+    },
+  })
 }
 
 describe('官方 CLI 一键安装', () => {
   it('平台识别与官方 install.sh 一致', () => {
-    expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64' })).toEqual({ platform: 'linux_amd64', executable: 'agy' })
+    expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64' })).toEqual({
+      platform: 'linux_amd64',
+      executable: 'agy',
+    })
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64', isMusl: true }).platform).toBe('linux_amd64_musl')
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'arm64', isAndroid: true }).platform).toBe('android_arm64')
-    expect(resolveAgyCliTarget({ platform: 'android', arch: 'arm64' })).toEqual({ platform: 'android_arm64', executable: 'agy' })
+    expect(resolveAgyCliTarget({ platform: 'android', arch: 'arm64' })).toEqual({
+      platform: 'android_arm64',
+      executable: 'agy',
+    })
     expect(resolveAgyCliTarget({ platform: 'darwin', arch: 'arm64' }).platform).toBe('darwin_arm64')
     expect(() => resolveAgyCliTarget({ platform: 'linux', arch: 'ia32' })).toThrow(/64 位/)
     expect(() => resolveAgyCliTarget({ platform: 'win32', arch: 'x64' })).toThrow(/Windows/)
@@ -64,7 +102,9 @@ describe('官方 CLI 一键安装', () => {
       const reportSpy = vi.spyOn(process.report, 'getReport')
       try {
         // glibcVersionRuntime 为空 -> musl
-        reportSpy.mockReturnValue({ header: { glibcVersionRuntime: '' }, sharedObjects: [] } as unknown as ReturnType<typeof process.report.getReport>)
+        reportSpy.mockReturnValue({ header: { glibcVersionRuntime: '' }, sharedObjects: [] } as unknown as ReturnType<
+          typeof process.report.getReport
+        >)
         expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64_musl', executable: 'agy' })
 
         // sharedObjects 含 musl -> musl
@@ -85,7 +125,9 @@ describe('官方 CLI 一键安装', () => {
         expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64', executable: 'agy' })
 
         // getReport 抛错时安全回退 glibc
-        reportSpy.mockImplementation(() => { throw new Error('report unavailable') })
+        reportSpy.mockImplementation(() => {
+          throw new Error('report unavailable')
+        })
         expect(resolveAgyCliTarget()).toEqual({ platform: 'linux_amd64', executable: 'agy' })
       } finally {
         reportSpy.mockRestore()
@@ -107,15 +149,160 @@ describe('官方 CLI 一键安装', () => {
     expect(() => parseAgyCliManifest(undefined)).toThrow(/url|sha512/)
     expect(() => parseAgyCliManifest({ url: 'https://storage.googleapis.com/a' })).toThrow()
     expect(() => parseAgyCliManifest({ url: 'https://storage.googleapis.com/a', sha512: 'abc' })).toThrow()
-    const ok = parseAgyCliManifest({ version: '1.2.3', url: 'https://storage.googleapis.com/a', sha512: 'a'.repeat(128) })
+    const ok = parseAgyCliManifest({
+      version: '1.2.3',
+      url: 'https://storage.googleapis.com/a',
+      sha512: 'a'.repeat(128),
+    })
     expect(ok.version).toBe('1.2.3')
   })
 
-  it('从 tar 里只取目标可执行文件', () => {
+  it('从 tar 里只取目标可执行文件，支持 PAX (x) / GNU LongName (L) 并校验边界截断', () => {
     const body = Buffer.from('#!/bin/sh\necho hi\n')
     const archive = tarWith('antigravity', body)
     expect(extractExecutableFromTar(archive, ['agy', 'antigravity']).toString()).toBe(body.toString())
     expect(() => extractExecutableFromTar(archive, ['agy'])).toThrow(/没有找到/)
+
+    // PAX (x) 覆盖长路径与大小
+    const paxPayload = Buffer.concat([
+      paxRecord('path', `${'deep/'.repeat(30)}agy`),
+      paxRecord('size', String(body.length)),
+    ])
+    const paxTar = Buffer.concat([
+      tarEntry('PaxHeader/agy', paxPayload, 'x'),
+      tarEntry('truncated_placeholder', body, '0'),
+      Buffer.alloc(1024),
+    ])
+    expect(extractExecutableFromTar(paxTar, ['agy']).toString()).toBe(body.toString())
+
+    // GNU LongName (L) 覆盖超长路径
+    const longPath = `${'nested/'.repeat(25)}antigravity\0`
+    const gnuTar = Buffer.concat([
+      tarEntry('././@LongLink', Buffer.from(longPath, 'utf8'), 'L'),
+      tarEntry('short_placeholder', body, '0'),
+      Buffer.alloc(1024),
+    ])
+    expect(extractExecutableFromTar(gnuTar, ['agy', 'antigravity']).toString()).toBe(body.toString())
+
+    // 截断的条目必须抛出 EXTRACT_FAILED，绝不静默返回不完整切片
+    const truncated = tarEntry('agy', Buffer.alloc(1000), '0').subarray(0, 700)
+    expect(() => extractExecutableFromTar(truncated, ['agy'])).toThrow(AgyCliInstallError)
+  })
+
+  it('流式解包 .tar.gz（含 PAX 扩展头与多片分块）、支持 force 覆盖升级并在校验失败或超时时清理临时文件', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agy-stream-install-'))
+    try {
+      const v1Body = Buffer.from('#!/bin/sh\necho agy-v1\n')
+      const v2Body = Buffer.from('#!/bin/sh\necho agy-v2\n')
+      const makeGz = (body: Buffer, usePax: boolean): Buffer => {
+        const tar = usePax
+          ? Buffer.concat([
+              tarEntry('README.md', Buffer.from('ignored readme\n'), '0'),
+              tarEntry('PaxHeader/agy', paxRecord('path', `${'release/'.repeat(20)}agy`), 'x'),
+              tarEntry('short_name', body, '0'),
+              Buffer.alloc(1024),
+            ])
+          : tarWith('bin/agy', body)
+        return gzipSync(tar)
+      }
+
+      const v1Gz = makeGz(v1Body, true)
+      const v1Sha = createHash('sha512').update(v1Gz).digest('hex')
+      const v2Gz = makeGz(v2Body, false)
+      const v2Sha = createHash('sha512').update(v2Gz).digest('hex')
+      const manifestUrl = `${AGY_CLI_MANIFEST_BASE}/manifests/linux_amd64.json`
+      const archiveUrl = 'https://storage.googleapis.com/agy-test/agy-linux-amd64.tar.gz'
+
+      let activeVersion = '1.5.30'
+      let activeSha = v1Sha
+      let activeBody: Buffer = v1Gz
+      const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === manifestUrl) {
+          return new Response(JSON.stringify({ version: activeVersion, url: archiveUrl, sha512: activeSha }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url === archiveUrl) {
+          return new Response(chunkedStream(activeBody, 19), { status: 200 })
+        }
+        return new Response('not found', { status: 404 })
+      }) as typeof fetch
+
+      // 1. 首次流式安装（PAX 长路径 + 19 字节细粒度网络分片）
+      const res1 = await installAgyCli({
+        targetDir: dir,
+        fetchImpl: fakeFetch,
+        target: { platform: 'linux_amd64', executable: 'agy' },
+      })
+      expect(res1).toEqual({ installed: true, path: join(dir, 'agy'), version: '1.5.30' })
+      expect(await readFile(join(dir, 'agy'), 'utf8')).toBe(v1Body.toString())
+      if (process.platform !== 'win32') {
+        expect((await stat(join(dir, 'agy'))).mode & 0o777).toBe(0o755)
+      }
+      expect((await readdir(dir)).some((name) => name.endsWith('.tmp'))).toBe(false)
+
+      // 2. 默认不覆盖已存在文件，但 force: true 可原子覆盖升级到新版
+      activeVersion = '1.5.31'
+      activeSha = v2Sha
+      activeBody = v2Gz
+      const skipped = await installAgyCli({
+        targetDir: dir,
+        fetchImpl: fakeFetch,
+        target: { platform: 'linux_amd64', executable: 'agy' },
+      })
+      expect(skipped.installed).toBe(false)
+      expect(await readFile(join(dir, 'agy'), 'utf8')).toBe(v1Body.toString())
+
+      const upgraded = await installAgyCli({
+        targetDir: dir,
+        fetchImpl: fakeFetch,
+        target: { platform: 'linux_amd64', executable: 'agy' },
+        force: true,
+      })
+      expect(upgraded).toEqual({ installed: true, path: join(dir, 'agy'), version: '1.5.31' })
+      expect(await readFile(join(dir, 'agy'), 'utf8')).toBe(v2Body.toString())
+      expect((await readdir(dir)).some((name) => name.endsWith('.tmp'))).toBe(false)
+
+      // 3. 篡改数据（非合法 gzip 且 SHA-512 不匹配）报 CHECKSUM_MISMATCH，原文件完好且无 .tmp 残留
+      activeBody = Buffer.from('tampered-not-even-gzip')
+      await expect(
+        installAgyCli({
+          targetDir: dir,
+          fetchImpl: fakeFetch,
+          target: { platform: 'linux_amd64', executable: 'agy' },
+          force: true,
+        }),
+      ).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.CHECKSUM_MISMATCH })
+      expect(await readFile(join(dir, 'agy'), 'utf8')).toBe(v2Body.toString())
+      expect((await readdir(dir)).some((name) => name.endsWith('.tmp'))).toBe(false)
+
+      // 4. 网络超时触发 DOWNLOAD_FAILED，无 .tmp 残留
+      const stallingFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === manifestUrl) {
+          return new Response(JSON.stringify({ version: '1.5.32', url: archiveUrl, sha512: v2Sha }), { status: 200 })
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')), {
+            once: true,
+          })
+        })
+      }) as typeof fetch
+      await expect(
+        installAgyCli({
+          targetDir: dir,
+          fetchImpl: stallingFetch,
+          target: { platform: 'linux_amd64', executable: 'agy' },
+          force: true,
+          timeoutMs: 30,
+        }),
+      ).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED })
+      expect((await readdir(dir)).some((name) => name.endsWith('.tmp'))).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('目标文件已存在时直接跳过下载', async () => {
@@ -124,11 +311,15 @@ describe('官方 CLI 一键安装', () => {
       await writeFile(join(dir, 'agy'), '#!/bin/sh\n', { mode: 0o755 })
       const result = await installAgyCli({
         targetDir: dir,
-        fetchImpl: (() => { throw new Error('不应触发网络下载') }) as unknown as typeof fetch,
+        fetchImpl: (() => {
+          throw new Error('不应触发网络下载')
+        }) as unknown as typeof fetch,
         target: { platform: 'linux_amd64', executable: 'agy' },
       })
       expect(result.installed).toBe(false)
-    } finally { await rm(dir, { recursive: true, force: true }) }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('gunzipArchive 与 installAgyCli 强制限制解压输出上限，阻断 gzip 炸弹且不误杀真实二进制', async () => {
@@ -141,9 +332,9 @@ describe('官方 CLI 一键安装', () => {
     // 压缩后仅几百字节、解压后 128 KiB 的全零 gzip 超过 64 KiB 上限时必须抛出 EXTRACT_FAILED
     const bombGz = gzipSync(Buffer.alloc(128 * 1024))
     expect(bombGz.byteLength).toBeLessThan(2048)
-    await expect(gunzipArchive(bombGz, 64 * 1024)).rejects.toSatisfy((error: unknown) => (
-      error instanceof AgyCliInstallError && error.code === AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED
-    ))
+    await expect(gunzipArchive(bombGz, 64 * 1024)).rejects.toSatisfy(
+      (error: unknown) => error instanceof AgyCliInstallError && error.code === AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
+    )
 
     // 端到端 installAgyCli：即使 manifest 合法且 sha512 与压缩包匹配，解压超限也必须中止且不落盘
     const dir = await mkdtemp(join(tmpdir(), 'agy-bomb-'))
@@ -165,12 +356,14 @@ describe('官方 CLI 一键安装', () => {
         return new Response('not found', { status: 404 })
       }) as typeof fetch
 
-      await expect(installAgyCli({
-        targetDir: dir,
-        fetchImpl: fakeFetch,
-        target: { platform: 'linux_amd64', executable: 'agy' },
-        maxUncompressedBytes: 64 * 1024,
-      })).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED })
+      await expect(
+        installAgyCli({
+          targetDir: dir,
+          fetchImpl: fakeFetch,
+          target: { platform: 'linux_amd64', executable: 'agy' },
+          maxUncompressedBytes: 64 * 1024,
+        }),
+      ).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED })
 
       await expect(access(join(dir, 'agy'))).rejects.toThrow()
     } finally {
@@ -178,18 +371,24 @@ describe('官方 CLI 一键安装', () => {
     }
   })
 
-  it.skipIf(!REAL_TESTS_ENABLED)('实机拉取官方 release manifest 并通过地址白名单与 sha512 校验', async () => {
-    const realFetch = createRealProxiedFetch()
-    try {
-      const target = resolveAgyCliTarget()
-      const resp = await realFetch(`${AGY_CLI_MANIFEST_BASE}/manifests/${target.platform}.json`, { redirect: 'error' })
-      expect(resp.ok, `官方 manifest 返回 HTTP ${resp.status}`).toBe(true)
-      const manifest = parseAgyCliManifest(await resp.json())
-      expect(manifest.version.length).toBeGreaterThan(0)
-      expect(manifest.sha512).toMatch(/^[a-f0-9]{128}$/)
-      expect(assertAgyCliUrl(manifest.url).hostname).toBe('storage.googleapis.com')
-    } finally {
-      await realFetch.close()
-    }
-  }, 30_000)
+  it.skipIf(!REAL_TESTS_ENABLED)(
+    '实机拉取官方 release manifest 并通过地址白名单与 sha512 校验',
+    async () => {
+      const realFetch = createRealProxiedFetch()
+      try {
+        const target = resolveAgyCliTarget()
+        const resp = await realFetch(`${AGY_CLI_MANIFEST_BASE}/manifests/${target.platform}.json`, {
+          redirect: 'error',
+        })
+        expect(resp.ok, `官方 manifest 返回 HTTP ${resp.status}`).toBe(true)
+        const manifest = parseAgyCliManifest(await resp.json())
+        expect(manifest.version.length).toBeGreaterThan(0)
+        expect(manifest.sha512).toMatch(/^[a-f0-9]{128}$/)
+        expect(assertAgyCliUrl(manifest.url).hostname).toBe('storage.googleapis.com')
+      } finally {
+        await realFetch.close()
+      }
+    },
+    30_000,
+  )
 })

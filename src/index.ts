@@ -11,31 +11,36 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-llm'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
 import { AntigravityRemoteService, registerAntigravityRemote, withStorageDirLock } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
+import {
+  agyCliCandidates,
+  createEphemeralConversationCleaner,
+  createSubprocessCliRun,
+  fetchAgyModels,
+} from './runtime/agy-cli.js'
 import { installAgyCli } from './runtime/agy-cli-install.js'
-import { agyCliCandidates, createEphemeralConversationCleaner, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
 import { resolveCacheDir } from './runtime/binary.js'
-import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import type { ProxySettings } from './runtime/proxy.js'
+import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
-import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
+import { AGY_PROVIDER_ID, AntigravityAcpAdapter } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
 import { createFileSessionStore } from './session/session-store.js'
-import { liveHostConfig } from './settings.js'
 import type { AntigravityPluginConfig } from './settings.js'
+import { liveHostConfig } from './settings.js'
 
 export { AGY_PROVIDER_ID } from './session/adapter.js'
-export { Config } from './settings.js'
 export type { AntigravityHostConfig } from './settings.js'
+export { Config } from './settings.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -63,17 +68,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     return url ? { url } : undefined
   }
 
-  const pluginFetch = createLiveProxiedFetch(() =>
-    resolveHttpsProxy(readProxySettings()),
-  )
+  const pluginFetch = createLiveProxiedFetch(() => resolveHttpsProxy(readProxySettings()))
 
   const findCli = (): string | undefined =>
     agyCliCandidates(process.env, homedir(), config.agyCliPath).find((candidate) => existsSync(candidate))
 
-  const cliRun = createSubprocessCliRun(
-    ctx.subprocess,
-    readProxySettings,
-  )
+  const cliRun = createSubprocessCliRun(ctx.subprocess, readProxySettings)
   const ephemeralCleaner = createEphemeralConversationCleaner({
     run: (req) => withStorageDirLock(req.homeDir, () => cliRun(req)),
     resolveCliPath: findCli,
@@ -157,13 +157,17 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       if (acc?.id) accountTierNames.set(acc.id, tierName)
     },
     isSeededSession: (dshSessionId) => {
-      const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean } } | undefined } | undefined
+      const sessions = ctx.get('sessions') as
+        | { get?(id: string): { header?: { isSeeded?: boolean } } | undefined }
+        | undefined
       return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
     },
     resolveParentSessionId: (dshSessionId) => {
       // DSH 0.3.0 中普通 fork 省略 parentSession（仍保留 isSeeded: true 以走平滑 reset-fresh），
       // subagent / 侧边会话保留 parentSession，可触发 ACP session/fork 免冷重放。
-      const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean; parentSession?: string } } | undefined } | undefined
+      const sessions = ctx.get('sessions') as
+        | { get?(id: string): { header?: { isSeeded?: boolean; parentSession?: string } } | undefined }
+        | undefined
       const header = sessions?.get?.(dshSessionId)?.header
       if (header?.isSeeded !== true || !header.parentSession) return undefined
       return String(header.parentSession)
@@ -226,8 +230,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 宿主卸载内存活会话（含进程关闭/重启与 live → cold 切换）时仅释放内存句柄、MCP 作用域与
   // ACP 进程侧活跃会话，保留 sessions.json 持久化映射以便重新打开或重启后 session/resume。
   ctx.on('session/disposed', (session) => {
-    try { adapter.releaseConversation(String(session.id)) }
-    catch (error) { log.warn('antigravity-acp: 释放已卸载会话失败', error) }
+    try {
+      adapter.releaseConversation(String(session.id))
+    } catch (error) {
+      log.warn('antigravity-acp: 释放已卸载会话失败', error)
+    }
   })
 
   const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter)
@@ -293,14 +300,20 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       unregisterAdapter()
     }
     yield async () => {
-      try { await adapter.dispose() }
-      finally {
-        try { await runtime.dispose() }
-        finally {
-          try { await accounts.dispose() }
-          finally {
-            try { await sessionStore.close() }
-            finally { await pluginFetch.close() }
+      try {
+        await adapter.dispose()
+      } finally {
+        try {
+          await runtime.dispose()
+        } finally {
+          try {
+            await accounts.dispose()
+          } finally {
+            try {
+              await sessionStore.close()
+            } finally {
+              await pluginFetch.close()
+            }
           }
         }
       }

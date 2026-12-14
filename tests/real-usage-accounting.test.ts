@@ -11,14 +11,17 @@
  *    差额输入，整轮 `cacheReadTokens > 0`、`outputTokens > 0`，末步上下文水位严格锚定在
  *    单步窗口内（不按调用次数膨胀），且每一步样本都通过 DSH 严格校验。
  */
-import { describe, expect, it } from 'vitest'
-import {
-  createAssistantMessage,
-  createToolResultMessage,
-  createUserMessage,
-  ToolCallId,
+
+import type {
+  ContentBlock,
+  GenerateOptions,
+  RequestMessage,
+  TokenUsage,
+  ToolCallBlock,
+  ToolSchema,
 } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, RequestMessage, TokenUsage, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { describe, expect, it } from 'vitest'
 import { createRealAdapter } from './helpers/real-adapter.js'
 
 const REAL_ENABLED = process.env.AGY_REAL_ACP === '1'
@@ -98,10 +101,12 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
       const sessionId = `real-usage-multi-${Date.now()}` as GenerateOptions['sessionId']
       const messages: RequestMessage[] = [
         createUserMessage({
-          content: [{
-            type: 'text',
-            text: '请先调用工具 lookup_magic_value（tag="first"），拿到结果后再调用一次 lookup_magic_value（tag="second"），最后把两个结果相加后用一句话告诉我总和。',
-          }],
+          content: [
+            {
+              type: 'text',
+              text: '请先调用工具 lookup_magic_value（tag="first"），拿到结果后再调用一次 lookup_magic_value（tag="second"），最后把两个结果相加后用一句话告诉我总和。',
+            },
+          ],
           source: { kind: 'user' },
         }),
       ]
@@ -120,10 +125,12 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
         assertValidDshUsage(step.usage)
         stepUsages.push(step.usage)
 
-        messages.push(createAssistantMessage({
-          content: step.blocks,
-          source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
-        }))
+        messages.push(
+          createAssistantMessage({
+            content: step.blocks,
+            source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+          }),
+        )
 
         if (step.finishKind === 'tool-calls') {
           toolRounds += 1
@@ -131,11 +138,13 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
           expect(calls.length).toBeGreaterThan(0)
           for (const call of calls) {
             const val = call.arguments.includes('first') ? '10001' : '20002'
-            messages.push(createToolResultMessage({
-              callId: ToolCallId(call.id),
-              content: [{ type: 'text', text: val }],
-              isError: false,
-            }))
+            messages.push(
+              createToolResultMessage({
+                callId: ToolCallId(call.id),
+                content: [{ type: 'text', text: val }],
+                isError: false,
+              }),
+            )
           }
           continue
         }
@@ -156,7 +165,8 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
       expect(last.outputTokens).toBeGreaterThan(0)
 
       // 末步上下文水位应贴近单步上下文，绝不应膨胀成各步总和。
-      const firstPrompt = stepUsages[0]!.inputTokens + (stepUsages[0]!.cacheReadTokens ?? 0) + (stepUsages[0]!.cacheWriteTokens ?? 0)
+      const firstPrompt =
+        stepUsages[0]!.inputTokens + (stepUsages[0]!.cacheReadTokens ?? 0) + (stepUsages[0]!.cacheWriteTokens ?? 0)
       const lastPrompt = last.inputTokens + (last.cacheReadTokens ?? 0) + (last.cacheWriteTokens ?? 0)
       expect(lastPrompt).toBeLessThan(firstPrompt * 1.8)
     } finally {

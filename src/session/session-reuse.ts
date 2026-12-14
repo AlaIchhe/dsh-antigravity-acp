@@ -13,7 +13,8 @@ import { createHash } from 'node:crypto'
 import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 
 type GenerateOptions = LlmGenerateOptions<string>
-import { isDirectUserRequest } from './message-source.js'
+
+import { isDirectUserRequest } from './transcript.js'
 
 export const ROUTE_FINGERPRINT_VERSION = 3
 
@@ -32,7 +33,12 @@ export function messageSourceKind(message: RequestMessage): string | undefined {
 
 export function messageValue(message: RequestMessage): unknown {
   return message.role === 'tool'
-    ? { role: message.role, content: message.content, toolCallId: message.toolCallId, isError: message.isError === true }
+    ? {
+        role: message.role,
+        content: message.content,
+        toolCallId: message.toolCallId,
+        isError: message.isError === true,
+      }
     : { role: message.role, content: message.content }
 }
 
@@ -56,12 +62,16 @@ export function reusableSessionKey(options: Pick<GenerateOptions, 'sessionId' | 
 export function routeFingerprint(
   options: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'system'>,
 ): string {
-  return createHash('sha256').update(stableJson({
-    provider: options.provider,
-    model: options.model,
-    effort: options.reasoningEffort?.toString(),
-    system: options.system ?? '',
-  })).digest('hex')
+  return createHash('sha256')
+    .update(
+      stableJson({
+        provider: options.provider,
+        model: options.model,
+        effort: options.reasoningEffort?.toString(),
+        system: options.system ?? '',
+      }),
+    )
+    .digest('hex')
 }
 
 /**
@@ -70,14 +80,16 @@ export function routeFingerprint(
  * 思考档位是 ACP 的运行时 `config_option`，可在复用或 `session/resume` 时通过
  * `session/set_config_option` 原位切换，无需重开会话或全量重放历史。
  */
-export function routeBaseFingerprint(
-  options: Pick<GenerateOptions, 'provider' | 'model' | 'system'>,
-): string {
-  return createHash('sha256').update(stableJson({
-    provider: options.provider,
-    model: options.model,
-    system: options.system ?? '',
-  })).digest('hex')
+export function routeBaseFingerprint(options: Pick<GenerateOptions, 'provider' | 'model' | 'system'>): string {
+  return createHash('sha256')
+    .update(
+      stableJson({
+        provider: options.provider,
+        model: options.model,
+        system: options.system ?? '',
+      }),
+    )
+    .digest('hex')
 }
 
 /**
@@ -87,26 +99,28 @@ export function routeBaseFingerprint(
  * 切换模型或档位均可在原 ACP 会话上通过 `session/set_config_option` 原位续聊（免重放）；
  * 只有 system 本身变化才视为不可恢复。
  */
-export function routeSystemFingerprint(
-  options: Pick<GenerateOptions, 'provider' | 'system'>,
-): string {
-  return createHash('sha256').update(stableJson({
-    provider: options.provider,
-    system: options.system ?? '',
-  })).digest('hex')
+export function routeSystemFingerprint(options: Pick<GenerateOptions, 'provider' | 'system'>): string {
+  return createHash('sha256')
+    .update(
+      stableJson({
+        provider: options.provider,
+        system: options.system ?? '',
+      }),
+    )
+    .digest('hex')
 }
 
 export function toolsDigest(tools: GenerateOptions['tools'] | undefined): string {
-  return createHash('sha256').update(stableJson(
-    [...(tools ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
-  )).digest('hex')
+  return createHash('sha256')
+    .update(stableJson([...(tools ?? [])].sort((a, b) => a.name.localeCompare(b.name))))
+    .digest('hex')
 }
 
 /** 仅用于诊断日志：汇总 `messages` 中所有 `role === 'system'` 消息的内容摘要。 */
 export function systemMessagesDigest(messages: readonly RequestMessage[]): string {
-  return createHash('sha256').update(stableJson(
-    messages.filter((message) => message.role === 'system').map((message) => message.content),
-  )).digest('hex')
+  return createHash('sha256')
+    .update(stableJson(messages.filter((message) => message.role === 'system').map((message) => message.content)))
+    .digest('hex')
 }
 
 /** 判断消息序列是否包含宿主上下文压缩产生的 `compact-checkpoint`。 */
@@ -140,7 +154,9 @@ function hasPrunedToolText(content: readonly ContentBlock[]): boolean {
 }
 
 function hasOffloadedImageBlock(content: readonly ContentBlock[]): boolean {
-  return content.some((block) => block.type === 'image' && (block as { readonly offloaded?: unknown }).offloaded === true)
+  return content.some(
+    (block) => block.type === 'image' && (block as { readonly offloaded?: unknown }).offloaded === true,
+  )
 }
 
 /**
@@ -148,10 +164,11 @@ function hasOffloadedImageBlock(content: readonly ContentBlock[]): boolean {
  * 用于约束跨进程重启后 `coreSkeletonHash` 校验仅对真实宿主缩减生效，防止普通内容篡改绕过。
  */
 export function hasPrunedOrOffloadedMutation(messages: readonly RequestMessage[]): boolean {
-  return messages.some((message) => (
-    (message.role === 'tool' && (hasPrunedToolText(message.content) || hasOffloadedImageBlock(message.content)))
-    || (message.role === 'user' && hasOffloadedImageBlock(message.content))
-  ))
+  return messages.some(
+    (message) =>
+      (message.role === 'tool' && (hasPrunedToolText(message.content) || hasOffloadedImageBlock(message.content))) ||
+      (message.role === 'user' && hasOffloadedImageBlock(message.content)),
+  )
 }
 
 /**
@@ -179,8 +196,8 @@ export function historyMessageMatches(original: RequestMessage, candidate: Reque
 
     // 1. 仅发生图片 offload（未裁剪文本）
     if (
-      original.content.length === candidate.content.length
-      && original.content.every((block, index) => contentBlockMatchesWithOffload(block, candidate.content[index]!))
+      original.content.length === candidate.content.length &&
+      original.content.every((block, index) => contentBlockMatchesWithOffload(block, candidate.content[index]!))
     ) {
       return true
     }
@@ -263,8 +280,12 @@ export function prefixHash(messages: readonly RequestMessage[], count: number = 
 }
 
 export function prefixMatches(messages: readonly RequestMessage[], sentCount: number, sentHash: string): boolean {
-  return Number.isSafeInteger(sentCount) && sentCount >= 0 && sentCount <= messages.length
-    && prefixHash(messages, sentCount) === sentHash
+  return (
+    Number.isSafeInteger(sentCount) &&
+    sentCount >= 0 &&
+    sentCount <= messages.length &&
+    prefixHash(messages, sentCount) === sentHash
+  )
 }
 
 /** 提取排除 `role === 'developer'` 后的对话主干消息（`system / user / assistant / tool`）。 */
@@ -706,9 +727,10 @@ export class ContinuationState {
     while (histIdx < this.#history.length && prefIdx < prefix.length) {
       const entry = this.#history[histIdx]!
       const message = prefix[prefIdx]!
-      const matched = (entry.role === 'system' && message.role === 'system')
-        || (messageId(message) === entry.id && stableJson(messageValue(message)) === entry.value)
-        || historyMessageMatches(entry.message, message)
+      const matched =
+        (entry.role === 'system' && message.role === 'system') ||
+        (messageId(message) === entry.id && stableJson(messageValue(message)) === entry.value) ||
+        historyMessageMatches(entry.message, message)
       if (matched) {
         histIdx += 1
         prefIdx += 1

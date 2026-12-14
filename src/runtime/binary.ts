@@ -4,10 +4,10 @@
  * 解析顺序：`config.agyCliPath` → 环境变量 `AGY_CLI_BIN` → `PATH` → 平台默认安装目录。
  * 不执行自动下载，找不到直接报 `AGY_BINARY_MISSING`。
  */
-import { access, mkdir, rm } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { access, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import { homedir as osHomedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { agyCliCandidates } from './agy-cli.js'
+import { join, posix, resolve, win32 } from 'node:path'
 
 export const CACHE_SUBPATH = ['cache', 'antigravity-acp'] as const
 
@@ -27,10 +27,36 @@ export class AgyBinaryError extends Error {
   }
 }
 
-const DEFAULT_ACP_FLAGS = [
-  '--disable-telemetry',
-  '--include-default-customizations=false',
-] as const
+export function agyCliCandidates(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = osHomedir(),
+  explicitPath?: string,
+  platform: NodeJS.Platform = process.platform,
+): readonly string[] {
+  const override = explicitPath?.trim() || env.AGY_CLI_BIN?.trim()
+  if (override) return [override]
+  const paths = platform === 'win32' ? win32 : posix
+  const executable = platform === 'win32' ? 'agy.exe' : 'agy'
+  const searchPath = Object.entries(env).find(([key]) =>
+    platform === 'win32' ? key.toLowerCase() === 'path' : key === 'PATH',
+  )?.[1]
+  const fromPath = (searchPath ?? '')
+    .split(paths.delimiter)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+    .filter((entry) => paths.isAbsolute(entry))
+    .map((entry) => paths.join(entry, executable))
+  const localAppData = env.LOCALAPPDATA?.trim()
+  const defaults =
+    platform === 'win32'
+      ? [
+          ...(localAppData ? [win32.join(localAppData, 'agy', 'bin', 'agy.exe')] : []),
+          win32.join(home, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
+        ]
+      : [posix.join(home, '.local', 'bin', 'agy'), posix.join(home, 'bin', 'agy')]
+  return [...new Set([...fromPath, ...defaults])]
+}
+
+const DEFAULT_ACP_FLAGS = ['--disable-telemetry', '--include-default-customizations=false'] as const
 
 function hasFlag(args: readonly string[], names: readonly string[]): boolean {
   return args.some((arg) => names.some((name) => arg === name || arg.startsWith(`${name}=`)))
@@ -63,10 +89,7 @@ export interface ResolveAgentArgsOptions {
  *   `--cli_dir_name <dirName>` 以隔离 CLI 设置（`agy 1.5.30+`）；
  * - 若用户在 `extraArgs` 中已显式指定同名 flag，则尊重用户配置不覆盖。
  */
-export function resolveAgentArgs(
-  extraArgs?: readonly string[],
-  options?: ResolveAgentArgsOptions,
-): string[] {
+export function resolveAgentArgs(extraArgs?: readonly string[], options?: ResolveAgentArgsOptions): string[] {
   const extra = extraArgs ?? []
   const base = extra[0] === 'acp' ? [...extra] : ['acp', ...extra]
   const out = [...base]
@@ -100,7 +123,8 @@ export interface RuntimeDirectory {
 }
 
 export async function createRuntimeDirectory(baseDir = tmpdir()): Promise<RuntimeDirectory> {
-  const root = join(baseDir, `agy-acp-run-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+  await mkdir(baseDir, { recursive: true, mode: 0o700 })
+  const root = await mkdtemp(join(baseDir, 'agy-acp-run-'))
   const tmpDir = join(root, 'tmp')
   await mkdir(tmpDir, { recursive: true, mode: 0o700 })
   return { root, tmpDir }
@@ -122,9 +146,14 @@ export interface AgentBinaryOptions {
   platform?: NodeJS.Platform
 }
 
-async function fileExists(path: string): Promise<boolean> {
+async function isExecutableFile(path: string, platform: NodeJS.Platform): Promise<boolean> {
   try {
-    await access(path)
+    const info = await stat(path)
+    if (!info.isFile()) return false
+    if (platform !== 'win32') {
+      await access(path, constants.X_OK)
+      if ((info.mode & 0o111) === 0) return false
+    }
     return true
   } catch {
     return false
@@ -138,20 +167,20 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
 
   if (options.cliPath && options.cliPath.trim().length > 0) {
     const candidate = options.cliPath.trim()
-    if (!(await fileExists(candidate))) {
-      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `config.agyCliPath 不存在: ${candidate}`)
+    if (!(await isExecutableFile(candidate, platform))) {
+      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `config.agyCliPath 不存在或不可执行: ${candidate}`)
     }
     return { executablePath: resolve(candidate), source: 'config' }
   }
 
   for (const candidate of agyCliCandidates(env, home, undefined, platform)) {
-    if (await fileExists(candidate)) {
+    if (await isExecutableFile(candidate, platform)) {
       return { executablePath: resolve(candidate), source: 'cli' }
     }
   }
 
   throw new AgyBinaryError(
     AGY_BINARY_ERROR.BINARY_MISSING,
-    '未找到官方 agy CLI（未配置 agyCliPath / AGY_CLI_BIN，且未在 PATH 或默认目录找到 agy；可在设置页点击「安装官方 CLI」）。',
+    '未找到官方 agy CLI（未配置 agyCliPath / AGY_CLI_BIN，且未在 PATH 或默认目录找到可执行 agy；可在设置页点击「安装官方 CLI」）。',
   )
 }

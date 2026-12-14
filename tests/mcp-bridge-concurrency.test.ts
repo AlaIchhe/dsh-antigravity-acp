@@ -1,13 +1,14 @@
 import { gzipSync } from 'node:zlib'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js'
-import type { ToolSchema } from '@deepseek-ai/dsh-llm'
-import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BridgeParkedCall, OtelUsageSample } from '../src/bridge/mcp-bridge.js'
+import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
 import { OTEL_AUTH_HEADER, OTEL_MAX_BODY_BYTES, OTEL_TRACES_PATH } from '../src/bridge/otel-receiver.js'
+import { parsePermissionHandoff } from '../src/session/permission.js'
 import {
   BRIDGE_ROUTER_TOOL_NAME,
   MCP_TOOL_OVERHEAD_BYTES,
@@ -17,7 +18,6 @@ import {
   renderToolSignature,
   renderToolSignatures,
 } from '../src/session/tool-args.js'
-import { parsePermissionHandoff } from '../src/session/permission.js'
 
 const READ_TOOL: ToolSchema = {
   name: 'read_note',
@@ -129,13 +129,20 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
         properties: {
           description: { type: 'string', description: longProse },
           command: { type: 'string', description: longProse },
-          sandbox_permissions: { type: 'string', enum: ['workspace-write', 'danger-full-access'], description: longProse },
+          sandbox_permissions: {
+            type: 'string',
+            enum: ['workspace-write', 'danger-full-access'],
+            description: longProse,
+          },
         },
         required: ['description', 'command'],
       },
     }
     // 小规模工具集不应被裁剪
-    expect(planExposedTools([READ_TOOL, bashLike], { allowOverflowRouter: false }).exposed).toEqual([READ_TOOL, bashLike])
+    expect(planExposedTools([READ_TOOL, bashLike], { allowOverflowRouter: false }).exposed).toEqual([
+      READ_TOOL,
+      bashLike,
+    ])
 
     // 1. 55 工具（Issue #8 规模）：全部一等直出、不触发路由，总估算字节（含 agy 每工具 340 B 注入开销）严格 <= 40 KB
     const medium55: ToolSchema[] = [
@@ -192,7 +199,9 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const listedBash = listed.tools.find((t) => t.name === 'bash')
     expect(listedBash).toBeDefined()
     expect((listedBash as { _meta?: Record<string, unknown> })._meta).toEqual({ 'antigravity/alwaysLoad': true })
-    const props = (listedBash!.inputSchema as { properties?: Record<string, Record<string, unknown>>; required?: string[] }).properties
+    const props = (
+      listedBash!.inputSchema as { properties?: Record<string, Record<string, unknown>>; required?: string[] }
+    ).properties
     expect(Object.keys(props ?? {})).toEqual(['description', 'command', 'sandbox_permissions'])
     expect(props?.sandbox_permissions?.enum).toEqual(['workspace-write', 'danger-full-access'])
     expect((listedBash!.inputSchema as { required?: string[] }).required).toEqual(['description', 'command'])
@@ -202,23 +211,28 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const firstRouted = plan.routedNames[0]!
     expect(signatures).toContain(`[via ${BRIDGE_ROUTER_TOOL_NAME}]`)
     expect(signatures).toContain(`- ${firstRouted}(target: string) [via ${BRIDGE_ROUTER_TOOL_NAME}]`)
-    expect(signatures).not.toContain(`- bash(description: string, command: string, sandbox_permissions?: "workspace-write"|"danger-full-access") [via ${BRIDGE_ROUTER_TOOL_NAME}]`)
+    expect(signatures).not.toContain(
+      `- bash(description: string, command: string, sandbox_permissions?: "workspace-write"|"danger-full-access") [via ${BRIDGE_ROUTER_TOOL_NAME}]`,
+    )
 
     // 权限识别层必须放行 mcp_dsh-tools_dsh_call_tool
-    const handoff = parsePermissionHandoff({
-      sessionId: 'sess-router',
-      options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
-      toolCall: {
-        toolCallId: 'tc-1',
-        name: `mcp_dsh-tools_${BRIDGE_ROUTER_TOOL_NAME}`,
-        title: `Run mcp_dsh-tools_${BRIDGE_ROUTER_TOOL_NAME}`,
-        rawInput: { name: firstRouted, arguments: { target: 'hello' } },
+    const handoff = parsePermissionHandoff(
+      {
+        sessionId: 'sess-router',
+        options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
+        toolCall: {
+          toolCallId: 'tc-1',
+          name: `mcp_dsh-tools_${BRIDGE_ROUTER_TOOL_NAME}`,
+          title: `Run mcp_dsh-tools_${BRIDGE_ROUTER_TOOL_NAME}`,
+          rawInput: { name: firstRouted, arguments: { target: 'hello' } },
+        },
       },
-    }, {
-      sessionId: 'sess-router',
-      serverName: 'dsh-tools',
-      tools: bridge.exposedToolSchemas('conv-E::chat'),
-    })
+      {
+        sessionId: 'sess-router',
+        serverName: 'dsh-tools',
+        tools: bridge.exposedToolSchemas('conv-E::chat'),
+      },
+    )
     expect(handoff?.name).toBe(BRIDGE_ROUTER_TOOL_NAME)
 
     // 通过 dsh_call_tool 调用溢出工具：支持剥离误带前缀、缺参拦截、以及透明解包还原真实工具名
@@ -259,7 +273,9 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
       description: `Verbose deferred tool ${idx}: ${'long plugin documentation text '.repeat(15)}`,
       parameters: {
         type: 'object',
-        properties: { arg: { type: 'string', description: `Detailed deferred param ${idx}: ${'details '.repeat(15)}` } },
+        properties: {
+          arg: { type: 'string', description: `Detailed deferred param ${idx}: ${'details '.repeat(15)}` },
+        },
       },
     }))
     const all = [coreTool, ...deferredTools]
@@ -267,7 +283,11 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const coreBytes = Buffer.byteLength(JSON.stringify([coreTool]), 'utf8')
     // 选一个足够容纳完整 coreTool + 压缩后的 deferredTools、但小于 rawBytes 的预算
     const targetBudget = Math.max(25_000, Math.floor((rawBytes + coreBytes) / 2))
-    const compacted = planExposedTools(all, { maxBytes: targetBudget, perToolOverheadBytes: 0, allowOverflowRouter: false }).exposed
+    const compacted = planExposedTools(all, {
+      maxBytes: targetBudget,
+      perToolOverheadBytes: 0,
+      allowOverflowRouter: false,
+    }).exposed
     const compactedCore = compacted.find((t) => t.name === 'bash')
     const compactedDeferred = compacted.find((t) => t.name === 'deferred_plugin_0')
     expect(compactedCore).toEqual(coreTool)
@@ -468,18 +488,24 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
 
     // 拦截炸弹后，正常 /v1/traces 与 /mcp 服务必须持续可用
     const validPayload = JSON.stringify({
-      resourceSpans: [{
-        scopeSpans: [{
-          spans: [{
-            attributes: [
-              { key: 'event.name', value: { stringValue: 'antigravity.gen_ai.usage' } },
-              { key: 'gen_ai.conversation.id', value: { stringValue: 'sess-after-bomb' } },
-              { key: 'gen_ai.usage.input_tokens', value: { intValue: '120' } },
-              { key: 'gen_ai.usage.output_tokens', value: { intValue: '45' } },
-            ],
-          }],
-        }],
-      }],
+      resourceSpans: [
+        {
+          scopeSpans: [
+            {
+              spans: [
+                {
+                  attributes: [
+                    { key: 'event.name', value: { stringValue: 'antigravity.gen_ai.usage' } },
+                    { key: 'gen_ai.conversation.id', value: { stringValue: 'sess-after-bomb' } },
+                    { key: 'gen_ai.usage.input_tokens', value: { intValue: '120' } },
+                    { key: 'gen_ai.usage.output_tokens', value: { intValue: '45' } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
     })
     const okTraceRes = await fetch(tracesUrl, {
       method: 'POST',
@@ -513,14 +539,19 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     let closeCount = 0
     const origHandleRequest = StreamableHTTPServerTransport.prototype.handleRequest
     const origClose = StreamableHTTPServerTransport.prototype.close
-    const handleSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'handleRequest').mockImplementation(function (this: StreamableHTTPServerTransport, ...args) {
+    const handleSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'handleRequest').mockImplementation(function (
+      this: StreamableHTTPServerTransport,
+      ...args
+    ) {
       if (!rotatedDuringInit) {
         rotatedDuringInit = true
         bridge.beginRound([READ_TOOL], 'conv-zombie')
       }
       return origHandleRequest.apply(this, args)
     })
-    const closeSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close').mockImplementation(async function (this: StreamableHTTPServerTransport) {
+    const closeSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close').mockImplementation(async function (
+      this: StreamableHTTPServerTransport,
+    ) {
       closeCount += 1
       return origClose.apply(this)
     })
@@ -577,7 +608,9 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     await connectClient(bridge2.url!, bridge2.tokenFor('conv-defer'))
 
     let deferredCloseCompleted = false
-    const slowCloseSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close').mockImplementation(async function (this: StreamableHTTPServerTransport) {
+    const slowCloseSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close').mockImplementation(async function (
+      this: StreamableHTTPServerTransport,
+    ) {
       await new Promise((r) => setTimeout(r, 35))
       const res = await origClose.apply(this)
       deferredCloseCompleted = true
@@ -622,17 +655,21 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     await vi.waitFor(() => expect(parked).toHaveLength(2))
     const [call1, call2] = parked as [BridgeParkedCall, BridgeParkedCall]
 
-    await expect(bridge.deliverResults([
-      { callId: call1.callId, text: 'ok1', isError: false },
-      { callId: 'dsh-tools-missing-999', text: 'bad', isError: false },
-    ])).rejects.toThrow(AGY_BRIDGE_ERROR.UNKNOWN_TOOL)
+    await expect(
+      bridge.deliverResults([
+        { callId: call1.callId, text: 'ok1', isError: false },
+        { callId: 'dsh-tools-missing-999', text: 'bad', isError: false },
+      ]),
+    ).rejects.toThrow(AGY_BRIDGE_ERROR.UNKNOWN_TOOL)
     expect(bridge.hasPending(call1.callId)).toBe(true)
     expect(bridge.hasPending(call2.callId)).toBe(true)
 
-    await expect(bridge.deliverResults([
-      { callId: call1.callId, text: 'ok1', isError: false },
-      { callId: call1.callId, text: 'dup', isError: false },
-    ])).rejects.toThrow(AGY_BRIDGE_ERROR.UNKNOWN_TOOL)
+    await expect(
+      bridge.deliverResults([
+        { callId: call1.callId, text: 'ok1', isError: false },
+        { callId: call1.callId, text: 'dup', isError: false },
+      ]),
+    ).rejects.toThrow(AGY_BRIDGE_ERROR.UNKNOWN_TOOL)
     expect(bridge.hasPending(call1.callId)).toBe(true)
 
     // 2. 通知版本推进：首次 sendNotification 失败时不推进 lastNotifiedVersion，下次调用重试成功后再推进
@@ -640,7 +677,11 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
 
     let notifyAttempts = 0
     const origSend = StreamableHTTPServerTransport.prototype.send
-    const sendSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'send').mockImplementation(async function (this: StreamableHTTPServerTransport, message, options) {
+    const sendSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'send').mockImplementation(async function (
+      this: StreamableHTTPServerTransport,
+      message,
+      options,
+    ) {
       if ('method' in message && message.method === 'notifications/tools/list_changed') {
         notifyAttempts += 1
         if (notifyAttempts === 1) {
@@ -674,5 +715,115 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     } finally {
       sendSpy.mockRestore()
     }
+  })
+
+  it('supports Symbol.asyncDispose and settles parked calls cleanly on concurrent close() and releaseScope()', async () => {
+    // 1. await using (Symbol.asyncDispose) closes bridge and clears listening state
+    let disposedBridge: McpToolBridge | undefined
+    {
+      await using bridge = new McpToolBridge()
+      disposedBridge = bridge
+      await bridge.start()
+      expect(bridge.listening).toBe(true)
+      expect(bridge.url).toBeTruthy()
+      expect(bridge.otelConfig).toBeDefined()
+    }
+    expect(disposedBridge.listening).toBe(false)
+    expect(disposedBridge.url).toBeUndefined()
+    expect(disposedBridge.otelConfig).toBeUndefined()
+
+    // 2. Concurrent parkCall + releaseScope() settles released owner's call with error without affecting other scopes
+    const bridge = new McpToolBridge()
+    bridges.push(bridge)
+    await bridge.start()
+
+    bridge.beginRound([READ_TOOL], 'conv-release-A')
+    bridge.beginRound([READ_TOOL], 'conv-release-B')
+
+    const parkedA: BridgeParkedCall[] = []
+    const parkedB: BridgeParkedCall[] = []
+    bridge.onParked('conv-release-A', (call) => parkedA.push(call))
+    bridge.onParked('conv-release-B', (call) => parkedB.push(call))
+
+    const clientA = await connectClient(bridge.url!, bridge.tokenFor('conv-release-A'))
+    const clientB = await connectClient(bridge.url!, bridge.tokenFor('conv-release-B'))
+
+    const callA = clientA.callTool({ name: 'read_note', arguments: { file_path: 'a.txt' } })
+    const callB = clientB.callTool({ name: 'read_note', arguments: { file_path: 'b.txt' } })
+
+    await vi.waitFor(() => {
+      expect(parkedA).toHaveLength(1)
+      expect(parkedB).toHaveLength(1)
+    })
+
+    bridge.releaseScope('conv-release-A')
+    expect(bridge.hasScope('conv-release-A')).toBe(false)
+    expect(bridge.hasPending(parkedA[0]!.callId)).toBe(false)
+
+    const settledA = await callA
+    expect(settledA.isError).toBe(true)
+    expect(JSON.stringify(settledA.content)).toContain('对话作用域已释放')
+
+    // conv-release-B remains healthy and deliverable
+    expect(bridge.hasPending(parkedB[0]!.callId)).toBe(true)
+    await bridge.deliverResults([{ callId: parkedB[0]!.callId, text: 'ok-B', isError: false }])
+    const settledB = await callB
+    expect(settledB.isError).not.toBe(true)
+    expect(JSON.stringify(settledB.content)).toContain('ok-B')
+
+    // 3. Re-entrant releaseScope() synchronously inside onParked listener settles immediately with zero hanging promise
+    bridge.beginRound([READ_TOOL], 'conv-reentrant')
+    let reentrantCallId: string | undefined
+    bridge.onParked('conv-reentrant', (call) => {
+      reentrantCallId = call.callId
+      bridge.releaseScope('conv-reentrant')
+    })
+    const clientReentrant = await connectClient(bridge.url!, bridge.tokenFor('conv-reentrant'))
+    const reentrantRes = await clientReentrant.callTool({
+      name: 'read_note',
+      arguments: { file_path: 'reentrant.txt' },
+    })
+    expect(reentrantCallId).toBeTruthy()
+    expect(bridge.hasPending(reentrantCallId!)).toBe(false)
+    expect(reentrantRes.isError).toBe(true)
+
+    // 4. Concurrent parkCall + close() settles parked call cleanly (zero hanging promises)
+    const closingBridge = new McpToolBridge()
+    bridges.push(closingBridge)
+    await closingBridge.start()
+    closingBridge.beginRound([READ_TOOL], 'conv-close-race')
+    const parkedClose: BridgeParkedCall[] = []
+    closingBridge.onParked('conv-close-race', (call) => parkedClose.push(call))
+    const clientClose = await connectClient(closingBridge.url!, closingBridge.tokenFor('conv-close-race'))
+
+    const closeCall = clientClose.callTool({ name: 'read_note', arguments: { file_path: 'closing.txt' } })
+    await vi.waitFor(() => expect(parkedClose).toHaveLength(1))
+
+    await closingBridge.close()
+    expect(closingBridge.hasPending(parkedClose[0]!.callId)).toBe(false)
+    const closeRes = await closeCall
+    expect(closeRes.isError).toBe(true)
+    expect(JSON.stringify(closeRes.content)).toContain(AGY_BRIDGE_ERROR.CLOSED)
+
+    // 5. Re-entrant close() synchronously inside onParked listener settles cleanly with zero hanging promise
+    const reentrantCloseBridge = new McpToolBridge()
+    bridges.push(reentrantCloseBridge)
+    await reentrantCloseBridge.start()
+    reentrantCloseBridge.beginRound([READ_TOOL], 'conv-close-reentrant')
+    let reentrantCloseTask: Promise<void> | undefined
+    reentrantCloseBridge.onParked('conv-close-reentrant', () => {
+      reentrantCloseTask = reentrantCloseBridge.close()
+    })
+    const clientReentrantClose = await connectClient(
+      reentrantCloseBridge.url!,
+      reentrantCloseBridge.tokenFor('conv-close-reentrant'),
+    )
+    const reentrantCloseRes = await clientReentrantClose.callTool({
+      name: 'read_note',
+      arguments: { file_path: 'reentrant-close.txt' },
+    })
+    await reentrantCloseTask
+    expect(reentrantCloseRes.isError).toBe(true)
+    expect(JSON.stringify(reentrantCloseRes.content)).toContain(AGY_BRIDGE_ERROR.CLOSED)
   })
 })

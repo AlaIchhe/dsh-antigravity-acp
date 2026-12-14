@@ -17,6 +17,7 @@
 
 ### CLI 能力与版本
 
+- 插件当前要求的官方 `agy` 最低基线为 `1.5.28`（依赖 `agy login --status` 登录态探测、原生 `session/resume` / `session/fork` 与逐轮 `messageId` 精确分叉），实测基线为 `1.5.30`。
 - `agy usage --json`（1.5.22 起）用于查询套餐额度，不新建对话。`session/fork`（1.5.23 起）允许符合条件的子会话继承上下文。这两个版本号只描述单项能力，不是插件的完整运行要求。
 - 插件默认使用 `--cli_dir_name` 隔离 CLI 设置。1.5.25 的帮助信息已包含该参数；1.5.30 起 `agy acp` 开始遵循 `settings.json` 的 `permissions` 规则。这是两项不同的变化，证据见[上游行为记录](claims.md)第 64、65 项。
 - DSH 的普通分叉与带有父会话标识的子会话并不等价。后者满足条件时可走 ACP `session/fork`，不能分叉时可能需要用已有历史重建。
@@ -79,4 +80,4 @@ dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@<插件
 
 **会话用量**是另一组数据。`usage_update.used` 表示上下文占用，不是累计计费量。多步工具回合中，插件用本地 OTel 样本校准分步估算，并在回合结束时与 `PromptResponse.usage` 对账。
 
-Host 与 Web Client 通过 `remote.antigravity` 交换账号、模型、额度和存储维护等数据，方法及参数以[共享 RPC 契约](../src/shared/rpc-contract.ts)为准。
+Host 与 Web Client 通过 `remote.antigravity` 交换账号、模型、额度和存储维护等数据，并通过 `watchEvents` 实时事件流推送账号、目录与额度变更（断线时自动回退温和轮询）；全部方法、事件流及深层运行时校验规则以[共享 RPC 契约](../src/shared/rpc-contract.ts)为准。

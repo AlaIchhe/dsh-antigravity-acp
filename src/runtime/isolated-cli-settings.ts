@@ -16,15 +16,17 @@
  * 因此本模块把用户 `settings.json` 复制到 `<appDataDir>/<cliDirName>/settings.json` 并剔除
  * `permissions` / `toolPermission`，**绝不修改用户原文件**。
  */
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { writeAtomicText } from '../storage/atomic-json.js'
+import { isRecord } from '../core/guards.js'
+import { writeAtomicIfChanged } from '../storage/atomic-fs.js'
+import { APP_DATA_DIR_NAME, appDataDirOf, geminiDirOf } from './agy-paths.js'
 
 /** 插件托管的 CLI 设置子目录名（传给 `--cli_dir_name`）。 */
 export const MANAGED_CLI_DIR_NAME = 'dsh-bridge'
 
-/** `agy` 默认 app data 目录名（与 `src/accounts/isolation.ts` 的 `APP_DATA_DIR_NAME` 一致）。 */
-export const DEFAULT_APP_DATA_DIR_NAME = 'antigravity-cli'
+/** `agy` 默认 app data 目录名（与 `agy-paths.ts` 的 `APP_DATA_DIR_NAME` 一致）。 */
+export const DEFAULT_APP_DATA_DIR_NAME = APP_DATA_DIR_NAME
 
 /**
  * 必须从隔离副本中剔除的字段：二者都能让 `agy` 跳过 `session/request_permission`，
@@ -32,7 +34,7 @@ export const DEFAULT_APP_DATA_DIR_NAME = 'antigravity-cli'
  */
 export const STRIPPED_SETTINGS_KEYS = ['permissions', 'toolPermission'] as const
 
-const MAX_SOURCE_SETTINGS_BYTES = 1_048_576
+export const MAX_SOURCE_SETTINGS_BYTES = 1_048_576
 
 export interface ManagedCliSettingsPaths {
   /** 用户原始 `settings.json`（只读）。 */
@@ -61,11 +63,23 @@ export interface IsolatedCliSettingsResult extends ManagedCliSettingsPaths {
   readonly changed: boolean
 }
 
+function assertSafeDirSegment(segment: string, fieldName: string): string {
+  if (!segment || segment === '.' || segment.includes('..') || /[/\\\0]/.test(segment)) {
+    throw new Error(`非法的 ${fieldName} 目录名（禁止包含 .. 或路径分隔符）：${segment}`)
+  }
+  return segment
+}
+
 /** 解析托管 CLI 设置目录的源/目标路径。 */
 export function resolveManagedCliSettingsPaths(input: EnsureIsolatedCliSettingsInput): ManagedCliSettingsPaths {
-  const cliDirName = input.cliDirName?.trim() || MANAGED_CLI_DIR_NAME
-  const geminiDir = input.geminiDir?.trim() || join(input.accountHome, '.gemini')
-  const appDataDir = join(geminiDir, input.appDataDir?.trim() || DEFAULT_APP_DATA_DIR_NAME)
+  const cliDirName = assertSafeDirSegment(input.cliDirName?.trim() || MANAGED_CLI_DIR_NAME, 'cliDirName')
+  const customGeminiDir = input.geminiDir?.trim()
+  const customAppDataDir = input.appDataDir?.trim()
+  const appDataDirName = customAppDataDir ? assertSafeDirSegment(customAppDataDir, 'appDataDir') : APP_DATA_DIR_NAME
+  const appDataDir =
+    !customGeminiDir && !customAppDataDir
+      ? appDataDirOf(input.accountHome)
+      : join(customGeminiDir || geminiDirOf(input.accountHome), appDataDirName)
   return {
     sourcePath: join(appDataDir, 'settings.json'),
     targetPath: join(appDataDir, cliDirName, 'settings.json'),
@@ -84,7 +98,11 @@ export function buildIsolatedSettingsText(sourceText: string | undefined): {
   readonly strippedKeys: readonly string[]
   readonly sourceReadable: boolean
 } {
-  const empty = { text: `${JSON.stringify({}, null, 2)}\n`, strippedKeys: [] as readonly string[], sourceReadable: false }
+  const empty = {
+    text: `${JSON.stringify({}, null, 2)}\n`,
+    strippedKeys: [] as readonly string[],
+    sourceReadable: false,
+  }
   if (sourceText === undefined) return empty
   // `agy 1.5.30` 已能容忍 BOM，这里仍主动剥离以保证本模块自身可解析。
   const normalized = sourceText.charCodeAt(0) === 0xfeff ? sourceText.slice(1) : sourceText
@@ -94,16 +112,27 @@ export function buildIsolatedSettingsText(sourceText: string | undefined): {
   } catch {
     return empty
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return empty
-  const record = { ...(parsed as Record<string, unknown>) }
+  if (!isRecord(parsed)) return empty
+  const record = { ...parsed }
   const strippedKeys: string[] = []
   for (const key of STRIPPED_SETTINGS_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(record, key)) {
+    if (Object.hasOwn(record, key)) {
       delete record[key]
       strippedKeys.push(key)
     }
   }
   return { text: `${JSON.stringify(record, null, 2)}\n`, strippedKeys, sourceReadable: true }
+}
+
+async function readBoundedSourceSettings(sourcePath: string): Promise<string | undefined> {
+  try {
+    const info = await stat(sourcePath)
+    if (!info.isFile() || info.size > MAX_SOURCE_SETTINGS_BYTES) return undefined
+    const text = await readFile(sourcePath, 'utf8')
+    return Buffer.byteLength(text, 'utf8') <= MAX_SOURCE_SETTINGS_BYTES ? text : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -117,13 +146,9 @@ export async function ensureIsolatedCliSettings(
   input: EnsureIsolatedCliSettingsInput,
 ): Promise<IsolatedCliSettingsResult> {
   const paths = resolveManagedCliSettingsPaths(input)
-  const sourceText = await readFile(paths.sourcePath, 'utf8')
-    .then((text) => (Buffer.byteLength(text, 'utf8') <= MAX_SOURCE_SETTINGS_BYTES ? text : undefined))
-    .catch(() => undefined)
+  const sourceText = await readBoundedSourceSettings(paths.sourcePath)
   const built = buildIsolatedSettingsText(sourceText)
-  const existing = await readFile(paths.targetPath, 'utf8').catch(() => undefined)
-  const changed = existing !== built.text
-  if (changed) await writeAtomicText(paths.targetPath, built.text, 0o600)
+  const changed = await writeAtomicIfChanged(paths.targetPath, built.text, 0o600)
   return { ...paths, strippedKeys: built.strippedKeys, sourceReadable: built.sourceReadable, changed }
 }
 
@@ -136,7 +161,8 @@ const CLI_DIR_FLAG_NAMES = {
  * 从 `extraArgs` 中解析 `--gemini-dir` / `--app-data-dir` 覆盖值（同时支持
  * `--flag value` 与 `--flag=value` 两种写法），使隔离副本与 `agy` 实际读取位置一致。
  *
- * 取最后一次出现，与 Go `flag` 包「后出现者胜」的语义一致。
+ * 遇到 `--` 立即停止解析；消费 `--flag value` 后跳过 value 本身；取最后一次出现，
+ * 与 Go `flag` 包语义一致。
  */
 export function readCliDirOverrides(extraArgs: readonly string[] | undefined): {
   readonly geminiDir?: string
@@ -147,18 +173,27 @@ export function readCliDirOverrides(extraArgs: readonly string[] | undefined): {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (arg === undefined) continue
-    for (const [key, names] of Object.entries(CLI_DIR_FLAG_NAMES) as [keyof typeof CLI_DIR_FLAG_NAMES, readonly string[]][]) {
+    if (arg === '--') break
+    let consumedNext = false
+    for (const [key, names] of Object.entries(CLI_DIR_FLAG_NAMES) as [
+      keyof typeof CLI_DIR_FLAG_NAMES,
+      readonly string[],
+    ][]) {
       for (const name of names) {
         if (arg === name) {
           const next = args[i + 1]?.trim()
           // 下一个参数以 `-` 开头视为缺值，交给 agy 自身报错
-          if (next && !next.startsWith('-')) result[key] = next
+          if (next && !next.startsWith('-')) {
+            result[key] = next
+            consumedNext = true
+          }
         } else if (arg.startsWith(`${name}=`)) {
           const value = arg.slice(name.length + 1).trim()
           if (value) result[key] = value
         }
       }
     }
+    if (consumedNext) i += 1
   }
   return result
 }

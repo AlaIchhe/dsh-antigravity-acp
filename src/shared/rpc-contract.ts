@@ -1,10 +1,12 @@
 /**
- * Host 与 Web Client 共享的 Typert RPC 契约（无 Node 依赖）。
+ * Host 与 Web Client 共享的单一声明式 Typert RPC 契约（零 Node 依赖）。
  *
- * 1.0 破坏性重命名：统一命名空间 `remote.antigravity`，按领域拆出明确方法，
- * 不再把账号管理、CLI 安装、模型查询全部塞进 `agyQuota/account`。
+ * - 全部 12 个一元方法 + 1 个实时事件流方法（`watchEvents`）从同一张方法表派生；
+ * - 所有请求与响应均做深层运行时校验（包括嵌套数组元素与联合枚举），杜绝浅校验强转；
+ * - Host 与 Client 共享命名空间匹配辅助与类型推导，消除 4 处手工同步。
  */
 import type { InvocationDescriptor, TypertCodec, TypertSchema } from '@deepseek-ai/dsh-typert-protocol'
+import { isRecord } from './guards.js'
 
 export const PACKAGE_NAME = 'dsh-bundle-antigravity-acp'
 export const REMOTE_SERVICE_NAME = 'antigravity'
@@ -18,24 +20,34 @@ export interface SettingsNamespaceLike {
 }
 
 /** 兼容精确 `llm-antigravity-acp` 与带前缀 `include:llm-antigravity-acp`。 */
+export function isMatchingSettingsNamespaceId(ns: string | undefined, activeNs?: string | null): boolean {
+  if (!ns) return true
+  if (activeNs && ns === activeNs) return true
+  return ns === SETTINGS_ENTRY_ID || ns.endsWith(`:${SETTINGS_ENTRY_ID}`)
+}
+
+/** 从设置文档命名空间列表中定位本插件的条目。 */
 export function matchSettingsNamespace<T extends SettingsNamespaceLike>(
   namespaces: readonly T[] | undefined,
 ): T | undefined {
   if (!namespaces?.length) return undefined
   return (
-    namespaces.find((item) => item?.ns === SETTINGS_ENTRY_ID)
-    ?? namespaces.find((item) => typeof item?.ns === 'string' && item.ns.endsWith(`:${SETTINGS_ENTRY_ID}`))
+    namespaces.find((item) => item?.ns === SETTINGS_ENTRY_ID) ??
+    namespaces.find((item) => typeof item?.ns === 'string' && item.ns.endsWith(`:${SETTINGS_ENTRY_ID}`))
   )
 }
 
 /* ── 共享 DTO 类型 ─────────────────────────────────────────────────── */
 
-export type QuotaErrorCode =
-  | 'cli-missing'
-  | 'token-missing'
-  | 'verification-required'
-  | 'request-failed'
-  | 'bad-response'
+export const QUOTA_ERROR_CODES = [
+  'cli-missing',
+  'token-missing',
+  'verification-required',
+  'request-failed',
+  'bad-response',
+] as const
+
+export type QuotaErrorCode = (typeof QUOTA_ERROR_CODES)[number]
 
 export interface QuotaBucket {
   name: string
@@ -75,7 +87,17 @@ export interface AccountView {
   createdAt: number
 }
 
-export type AccountAuthPhase = 'idle' | 'preparing' | 'waiting' | 'exchanging' | 'done' | 'failed' | 'cancelled'
+export const ACCOUNT_AUTH_PHASES = [
+  'idle',
+  'preparing',
+  'waiting',
+  'exchanging',
+  'done',
+  'failed',
+  'cancelled',
+] as const
+
+export type AccountAuthPhase = (typeof ACCOUNT_AUTH_PHASES)[number]
 
 export interface AccountAuthView {
   phase: AccountAuthPhase
@@ -123,6 +145,21 @@ export interface StorageStatsResult {
   message?: string
 }
 
+export const ANTIGRAVITY_EVENT_KINDS = [
+  'accounts-changed',
+  'auth-changed',
+  'quota-invalidated',
+  'models-changed',
+] as const
+
+export type AntigravityEventKind = (typeof ANTIGRAVITY_EVENT_KINDS)[number]
+
+export interface AntigravityEvent {
+  kind: AntigravityEventKind
+  accountId?: string
+  timestamp: number
+}
+
 /* ── 请求类型 ──────────────────────────────────────────────────────── */
 
 export interface ReadQuotaRequest {
@@ -156,15 +193,71 @@ export interface AccountIdRequest {
   id: string
 }
 
-/* ── 运行时严格校验（Host 与 Client 共用，杜绝漂移） ──────────────── */
+/* ── 严格深层运行时校验（Host 与 Client 共用） ─────────────────────── */
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+const QUOTA_ERROR_CODE_SET = new Set<string>(QUOTA_ERROR_CODES)
+const AUTH_PHASE_SET = new Set<string>(ACCOUNT_AUTH_PHASES)
+const EVENT_KIND_SET = new Set<string>(ANTIGRAVITY_EVENT_KINDS)
+
+function strictCodec<T>(typeSymbol: string, parse: (value: unknown) => T): TypertCodec<T> {
+  const schema: TypertSchema<T> = { parse }
+  return { mode: 'strict', typeSymbol, create: () => schema }
 }
 
-function strictCodec(typeSymbol: string, parse: (value: unknown) => unknown): TypertCodec {
-  const schema: TypertSchema = { parse }
-  return { mode: 'strict', typeSymbol, create: () => schema }
+function assertOptionalString(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') throw new TypeError(`Invalid ${label}`)
+  return value
+}
+
+function assertOptionalFiniteNumber(value: unknown, label: string): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError(`Invalid ${label}`)
+  return value
+}
+
+function parseQuotaBucket(value: unknown): QuotaBucket {
+  if (!isRecord(value)) throw new TypeError('Invalid QuotaBucket')
+  if (typeof value.name !== 'string') throw new TypeError('Invalid QuotaBucket.name')
+  if (typeof value.disabled !== 'boolean') throw new TypeError('Invalid QuotaBucket.disabled')
+  const description = assertOptionalString(value.description, 'QuotaBucket.description')
+  const win = assertOptionalString(value.window, 'QuotaBucket.window')
+  const remainingFraction = assertOptionalFiniteNumber(value.remainingFraction, 'QuotaBucket.remainingFraction')
+  const remainingPct = assertOptionalFiniteNumber(value.remainingPct, 'QuotaBucket.remainingPct')
+  const remainingAmount = assertOptionalFiniteNumber(value.remainingAmount, 'QuotaBucket.remainingAmount')
+  const resetTime = assertOptionalString(value.resetTime, 'QuotaBucket.resetTime')
+  return {
+    name: value.name,
+    ...(description === undefined ? {} : { description }),
+    ...(win === undefined ? {} : { window: win }),
+    ...(remainingFraction === undefined ? {} : { remainingFraction }),
+    ...(remainingPct === undefined ? {} : { remainingPct }),
+    ...(remainingAmount === undefined ? {} : { remainingAmount }),
+    ...(resetTime === undefined ? {} : { resetTime }),
+    disabled: value.disabled,
+  }
+}
+
+function parseQuotaGroup(value: unknown): QuotaGroup {
+  if (!isRecord(value)) throw new TypeError('Invalid QuotaGroup')
+  if (typeof value.name !== 'string') throw new TypeError('Invalid QuotaGroup.name')
+  if (!Array.isArray(value.buckets)) throw new TypeError('Invalid QuotaGroup.buckets')
+  const id = assertOptionalString(value.id, 'QuotaGroup.id')
+  const description = assertOptionalString(value.description, 'QuotaGroup.description')
+  let models: string[] | undefined
+  if (value.models !== undefined) {
+    if (!Array.isArray(value.models) || !value.models.every((m) => typeof m === 'string')) {
+      throw new TypeError('Invalid QuotaGroup.models')
+    }
+    models = value.models
+  }
+  return {
+    ...(id === undefined ? {} : { id }),
+    name: value.name,
+    ...(description === undefined ? {} : { description }),
+    ...(models === undefined ? {} : { models }),
+    buckets: value.buckets.map(parseQuotaBucket),
+  }
 }
 
 export function parseReadQuotaRequest(value: unknown): ReadQuotaRequest | undefined {
@@ -172,8 +265,11 @@ export function parseReadQuotaRequest(value: unknown): ReadQuotaRequest | undefi
   if (!isRecord(value)) throw new TypeError('Invalid ReadQuotaRequest')
   const { force, model, accountId } = value
   if (force !== undefined && typeof force !== 'boolean') throw new TypeError('Invalid ReadQuotaRequest.force')
-  if (model !== undefined && (typeof model !== 'string' || !model.trim())) throw new TypeError('Invalid ReadQuotaRequest.model')
-  if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim())) throw new TypeError('Invalid ReadQuotaRequest.accountId')
+  if (model !== undefined && (typeof model !== 'string' || !model.trim()))
+    throw new TypeError('Invalid ReadQuotaRequest.model')
+  if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim())) {
+    throw new TypeError('Invalid ReadQuotaRequest.accountId')
+  }
   return {
     ...(force === undefined ? {} : { force }),
     ...(model === undefined ? {} : { model: model.trim() }),
@@ -186,13 +282,38 @@ export function parseQuotaSnapshot(value: unknown): QuotaSnapshot {
   if (value.status !== 'ok' && value.status !== 'error') throw new TypeError('Invalid QuotaSnapshot.status')
   if (typeof value.updatedAt !== 'string') throw new TypeError('Invalid QuotaSnapshot.updatedAt')
   if (!Array.isArray(value.groups)) throw new TypeError('Invalid QuotaSnapshot.groups')
-  return value as unknown as QuotaSnapshot
+  const plan = assertOptionalString(value.plan, 'QuotaSnapshot.plan')
+  const requestedModel = assertOptionalString(value.requestedModel, 'QuotaSnapshot.requestedModel')
+  let error: QuotaSnapshot['error']
+  if (value.error !== undefined) {
+    if (!isRecord(value.error)) throw new TypeError('Invalid QuotaSnapshot.error')
+    if (typeof value.error.code !== 'string' || !QUOTA_ERROR_CODE_SET.has(value.error.code)) {
+      throw new TypeError('Invalid QuotaSnapshot.error.code')
+    }
+    if (typeof value.error.message !== 'string') throw new TypeError('Invalid QuotaSnapshot.error.message')
+    const verificationUrl = assertOptionalString(value.error.verificationUrl, 'QuotaSnapshot.error.verificationUrl')
+    error = {
+      code: value.error.code as QuotaErrorCode,
+      message: value.error.message,
+      ...(verificationUrl === undefined ? {} : { verificationUrl }),
+    }
+  }
+  return {
+    status: value.status,
+    updatedAt: value.updatedAt,
+    ...(plan === undefined ? {} : { plan }),
+    groups: value.groups.map(parseQuotaGroup),
+    ...(requestedModel === undefined ? {} : { requestedModel }),
+    ...(error === undefined ? {} : { error }),
+  }
 }
 
 export function parseListModelsRequest(value: unknown): ListModelsRequest | undefined {
   if (value === undefined || value === null) return undefined
   if (!isRecord(value)) throw new TypeError('Invalid ListModelsRequest')
-  if (value.force !== undefined && typeof value.force !== 'boolean') throw new TypeError('Invalid ListModelsRequest.force')
+  if (value.force !== undefined && typeof value.force !== 'boolean') {
+    throw new TypeError('Invalid ListModelsRequest.force')
+  }
   return value.force === undefined ? {} : { force: value.force }
 }
 
@@ -200,7 +321,18 @@ export function parseModelsResult(value: unknown): ModelsResult {
   if (!isRecord(value)) throw new TypeError('Invalid ModelsResult')
   if (value.status !== 'ok' && value.status !== 'error') throw new TypeError('Invalid ModelsResult.status')
   if (!Array.isArray(value.models)) throw new TypeError('Invalid ModelsResult.models')
-  return value as unknown as ModelsResult
+  const models: ModelRowView[] = value.models.map((item) => {
+    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.name !== 'string') {
+      throw new TypeError('Invalid ModelsResult.models item')
+    }
+    return { id: item.id, name: item.name }
+  })
+  const message = assertOptionalString(value.message, 'ModelsResult.message')
+  return {
+    status: value.status,
+    models,
+    ...(message === undefined ? {} : { message }),
+  }
 }
 
 export function parseStartLoginRequest(value: unknown): StartLoginRequest {
@@ -222,7 +354,9 @@ export function parseImportRefreshTokenRequest(value: unknown): ImportRefreshTok
   const mode = value.mode === undefined ? 'add' : value.mode
   if (mode !== 'add' && mode !== 'relogin') throw new TypeError('Invalid ImportRefreshTokenRequest.mode')
   const { id, alias, refreshToken } = value
-  if (id !== undefined && (typeof id !== 'string' || !id.trim())) throw new TypeError('Invalid ImportRefreshTokenRequest.id')
+  if (id !== undefined && (typeof id !== 'string' || !id.trim())) {
+    throw new TypeError('Invalid ImportRefreshTokenRequest.id')
+  }
   if (alias !== undefined && typeof alias !== 'string') throw new TypeError('Invalid ImportRefreshTokenRequest.alias')
   if (mode === 'relogin' && !id) throw new TypeError('ImportRefreshTokenRequest.id is required for relogin')
   if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
@@ -237,29 +371,79 @@ export function parseImportRefreshTokenRequest(value: unknown): ImportRefreshTok
 }
 
 export function parseSubmitCallbackRequest(value: unknown): SubmitCallbackRequest {
-  if (!isRecord(value) || typeof value.callbackUrl !== 'string') throw new TypeError('Invalid SubmitCallbackRequest')
+  if (!isRecord(value) || typeof value.callbackUrl !== 'string') {
+    throw new TypeError('Invalid SubmitCallbackRequest')
+  }
   return { callbackUrl: value.callbackUrl.slice(0, 4096) }
 }
 
 export function parseAccountIdRequest(value: unknown): AccountIdRequest {
-  if (!isRecord(value) || typeof value.id !== 'string' || !value.id.trim()) throw new TypeError('Invalid AccountIdRequest')
+  if (!isRecord(value) || typeof value.id !== 'string' || !value.id.trim()) {
+    throw new TypeError('Invalid AccountIdRequest')
+  }
   return { id: value.id.trim() }
+}
+
+function parseAccountView(value: unknown): AccountView {
+  if (!isRecord(value)) throw new TypeError('Invalid AccountView')
+  if (typeof value.id !== 'string') throw new TypeError('Invalid AccountView.id')
+  if (typeof value.alias !== 'string') throw new TypeError('Invalid AccountView.alias')
+  const email = assertOptionalString(value.email, 'AccountView.email')
+  if (typeof value.system !== 'boolean') throw new TypeError('Invalid AccountView.system')
+  if (typeof value.active !== 'boolean') throw new TypeError('Invalid AccountView.active')
+  if (typeof value.ready !== 'boolean') throw new TypeError('Invalid AccountView.ready')
+  if (typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt)) {
+    throw new TypeError('Invalid AccountView.createdAt')
+  }
+  return {
+    id: value.id,
+    alias: value.alias,
+    ...(email === undefined ? {} : { email }),
+    system: value.system,
+    active: value.active,
+    ready: value.ready,
+    createdAt: value.createdAt,
+  }
+}
+
+function parseAccountAuthView(value: unknown): AccountAuthView {
+  if (!isRecord(value)) throw new TypeError('Invalid AccountAuthView')
+  if (typeof value.phase !== 'string' || !AUTH_PHASE_SET.has(value.phase)) {
+    throw new TypeError('Invalid AccountAuthView.phase')
+  }
+  const message = assertOptionalString(value.message, 'AccountAuthView.message')
+  const authUrl = assertOptionalString(value.authUrl, 'AccountAuthView.authUrl')
+  const accountId = assertOptionalString(value.accountId, 'AccountAuthView.accountId')
+  const startedAt = assertOptionalFiniteNumber(value.startedAt, 'AccountAuthView.startedAt')
+  return {
+    phase: value.phase as AccountAuthPhase,
+    ...(message === undefined ? {} : { message }),
+    ...(authUrl === undefined ? {} : { authUrl }),
+    ...(accountId === undefined ? {} : { accountId }),
+    ...(startedAt === undefined ? {} : { startedAt }),
+  }
 }
 
 export function parseAccountsResult(value: unknown): AccountsResult {
   if (!isRecord(value)) throw new TypeError('Invalid AccountsResult')
   if (!Array.isArray(value.accounts)) throw new TypeError('Invalid AccountsResult.accounts')
   if (typeof value.activeAccountId !== 'string') throw new TypeError('Invalid AccountsResult.activeAccountId')
-  if (!isRecord(value.auth) || typeof value.auth.phase !== 'string') throw new TypeError('Invalid AccountsResult.auth')
   if (typeof value.cliInstalled !== 'boolean') throw new TypeError('Invalid AccountsResult.cliInstalled')
-  return value as unknown as AccountsResult
+  const message = assertOptionalString(value.message, 'AccountsResult.message')
+  return {
+    accounts: value.accounts.map(parseAccountView),
+    activeAccountId: value.activeAccountId,
+    auth: parseAccountAuthView(value.auth),
+    cliInstalled: value.cliInstalled,
+    ...(message === undefined ? {} : { message }),
+  }
 }
 
 export function parseInstallCliResult(value: unknown): InstallCliResult {
   if (!isRecord(value) || typeof value.installed !== 'boolean' || typeof value.message !== 'string') {
     throw new TypeError('Invalid InstallCliResult')
   }
-  return value as unknown as InstallCliResult
+  return { installed: value.installed, message: value.message }
 }
 
 export function parseMaintainStorageRequest(value: unknown): MaintainStorageRequest {
@@ -272,94 +456,167 @@ export function parseMaintainStorageRequest(value: unknown): MaintainStorageRequ
 export function parseStorageStatsResult(value: unknown): StorageStatsResult {
   if (!isRecord(value)) throw new TypeError('Invalid StorageStatsResult')
   if (value.status !== 'ok' && value.status !== 'error') throw new TypeError('Invalid StorageStatsResult.status')
-  if (typeof value.count !== 'number' || !Number.isFinite(value.count)) throw new TypeError('Invalid StorageStatsResult.count')
+  if (typeof value.count !== 'number' || !Number.isFinite(value.count)) {
+    throw new TypeError('Invalid StorageStatsResult.count')
+  }
   if (typeof value.totalSize !== 'string') throw new TypeError('Invalid StorageStatsResult.totalSize')
-  return value as unknown as StorageStatsResult
+  const backupsSize = assertOptionalString(value.backupsSize, 'StorageStatsResult.backupsSize')
+  const message = assertOptionalString(value.message, 'StorageStatsResult.message')
+  return {
+    status: value.status,
+    count: value.count,
+    totalSize: value.totalSize,
+    ...(backupsSize === undefined ? {} : { backupsSize }),
+    ...(message === undefined ? {} : { message }),
+  }
 }
 
-/* ── 共享 Typert Invocation 描述符 ──────────────────────────────────── */
+export function parseAntigravityEvent(value: unknown): AntigravityEvent {
+  if (!isRecord(value)) throw new TypeError('Invalid AntigravityEvent')
+  if (typeof value.kind !== 'string' || !EVENT_KIND_SET.has(value.kind)) {
+    throw new TypeError('Invalid AntigravityEvent.kind')
+  }
+  const accountId = assertOptionalString(value.accountId, 'AntigravityEvent.accountId')
+  if (typeof value.timestamp !== 'number' || !Number.isFinite(value.timestamp)) {
+    throw new TypeError('Invalid AntigravityEvent.timestamp')
+  }
+  return {
+    kind: value.kind as AntigravityEventKind,
+    ...(accountId === undefined ? {} : { accountId }),
+    timestamp: value.timestamp,
+  }
+}
+
+/* ── 单一声明式方法表与自动派生的 Typert 描述符 ─────────────────────── */
 
 const accountsResultCodec = strictCodec(`${PACKAGE_NAME}#AccountsResult`, parseAccountsResult)
+const storageStatsCodec = strictCodec(`${PACKAGE_NAME}#StorageStatsResult`, parseStorageStatsResult)
 
-/**
- * 构造直接 RPC 描述符。
- *
- * 注意：DSH `dsh-api-gateway` 客户端严格按 `values.length === descriptor.parameters.length`
- * 校验入参个数（`acceptsUndefined: true` 只允许显式传 `undefined`，不放行少传参数）。
- * 因此无参方法（`listAccounts` / `cancelAccountLogin` / `installCli`）必须声明 `parameters: []`。
- */
-function directMethod(
-  method: string,
-  reqCodec: TypertCodec | undefined,
-  resCodec: TypertCodec,
-  acceptsUndefined = false,
-): InvocationDescriptor {
+interface UnaryMethodSpec {
+  readonly kind: 'unary'
+  readonly req?: {
+    readonly typeSymbol: string
+    readonly parse: (value: unknown) => unknown
+    readonly optional?: boolean
+  }
+  readonly res: InvocationDescriptor['result']
+}
+
+interface StreamMethodSpec {
+  readonly kind: 'stream'
+  readonly res: InvocationDescriptor['result']
+}
+
+type AnyMethodSpec = UnaryMethodSpec | StreamMethodSpec
+
+export const ANTIGRAVITY_RPC_SPEC = {
+  readQuota: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#ReadQuotaRequest`, parse: parseReadQuotaRequest, optional: true },
+    res: strictCodec(`${PACKAGE_NAME}#QuotaSnapshot`, parseQuotaSnapshot),
+  },
+  listModels: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#ListModelsRequest`, parse: parseListModelsRequest, optional: true },
+    res: strictCodec(`${PACKAGE_NAME}#ModelsResult`, parseModelsResult),
+  },
+  listAccounts: { kind: 'unary', res: accountsResultCodec },
+  startAccountLogin: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#StartLoginRequest`, parse: parseStartLoginRequest },
+    res: accountsResultCodec,
+  },
+  importAccountRefreshToken: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#ImportRefreshTokenRequest`, parse: parseImportRefreshTokenRequest },
+    res: accountsResultCodec,
+  },
+  submitAccountCallback: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#SubmitCallbackRequest`, parse: parseSubmitCallbackRequest },
+    res: accountsResultCodec,
+  },
+  cancelAccountLogin: { kind: 'unary', res: accountsResultCodec },
+  activateAccount: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#AccountIdRequest`, parse: parseAccountIdRequest },
+    res: accountsResultCodec,
+  },
+  removeAccount: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#AccountIdRequest`, parse: parseAccountIdRequest },
+    res: accountsResultCodec,
+  },
+  installCli: {
+    kind: 'unary',
+    res: strictCodec(`${PACKAGE_NAME}#InstallCliResult`, parseInstallCliResult),
+  },
+  getStorageStats: { kind: 'unary', res: storageStatsCodec },
+  maintainStorage: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#MaintainStorageRequest`, parse: parseMaintainStorageRequest },
+    res: storageStatsCodec,
+  },
+  watchEvents: {
+    kind: 'stream',
+    res: strictCodec(`${PACKAGE_NAME}#AntigravityEvent`, parseAntigravityEvent),
+  },
+} as const satisfies Record<string, AnyMethodSpec>
+
+export type AntigravityRpcMethodName = keyof typeof ANTIGRAVITY_RPC_SPEC
+
+/** 从唯一方法表派生的客户端远程代理接口（兼容 Gateway 直接返回或信封包装）。 */
+export interface AntigravityRawRemoteFace {
+  readQuota?(req?: ReadQuotaRequest): Promise<unknown>
+  listModels?(req?: ListModelsRequest): Promise<unknown>
+  listAccounts?(): Promise<unknown>
+  startAccountLogin?(req: StartLoginRequest): Promise<unknown>
+  importAccountRefreshToken?(req: ImportRefreshTokenRequest): Promise<unknown>
+  submitAccountCallback?(req: SubmitCallbackRequest): Promise<unknown>
+  cancelAccountLogin?(): Promise<unknown>
+  activateAccount?(req: AccountIdRequest): Promise<unknown>
+  removeAccount?(req: AccountIdRequest): Promise<unknown>
+  installCli?(): Promise<unknown>
+  getStorageStats?(): Promise<unknown>
+  maintainStorage?(req: MaintainStorageRequest): Promise<unknown>
+  watchEvents?(signal?: AbortSignal): AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>
+}
+
+function buildInvocationDescriptor(method: string, spec: AnyMethodSpec): InvocationDescriptor {
+  if (spec.kind === 'stream') {
+    return {
+      id: `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/${method}`,
+      service: REMOTE_SERVICE_NAME,
+      namespace: REMOTE_SERVICE_NAME,
+      method,
+      mode: 'stream',
+      invocation: { kind: 'direct' },
+      parameters: [],
+      cancellation: { parameter: 'signal' },
+      result: spec.res,
+    }
+  }
   return {
     id: `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/${method}`,
     service: REMOTE_SERVICE_NAME,
     namespace: REMOTE_SERVICE_NAME,
     method,
     invocation: { kind: 'direct' },
-    parameters: reqCodec
-      ? [{ name: 'request', wire: 'request', source: 'json', ...(acceptsUndefined ? { acceptsUndefined: true as const } : {}), codec: reqCodec }]
+    parameters: spec.req
+      ? [
+          {
+            name: 'request',
+            wire: 'request',
+            source: 'json',
+            ...(spec.req.optional ? { acceptsUndefined: true as const } : {}),
+            codec: strictCodec(spec.req.typeSymbol, spec.req.parse),
+          },
+        ]
       : [],
-    result: resCodec,
+    result: spec.res,
   }
 }
 
-export const ANTIGRAVITY_REMOTE_INVOCATIONS: readonly InvocationDescriptor[] = [
-  directMethod(
-    'readQuota',
-    strictCodec(`${PACKAGE_NAME}#ReadQuotaRequest`, parseReadQuotaRequest),
-    strictCodec(`${PACKAGE_NAME}#QuotaSnapshot`, parseQuotaSnapshot),
-    true,
-  ),
-  directMethod(
-    'listModels',
-    strictCodec(`${PACKAGE_NAME}#ListModelsRequest`, parseListModelsRequest),
-    strictCodec(`${PACKAGE_NAME}#ModelsResult`, parseModelsResult),
-    true,
-  ),
-  directMethod('listAccounts', undefined, accountsResultCodec),
-  directMethod(
-    'startAccountLogin',
-    strictCodec(`${PACKAGE_NAME}#StartLoginRequest`, parseStartLoginRequest),
-    accountsResultCodec,
-  ),
-  directMethod(
-    'importAccountRefreshToken',
-    strictCodec(`${PACKAGE_NAME}#ImportRefreshTokenRequest`, parseImportRefreshTokenRequest),
-    accountsResultCodec,
-  ),
-  directMethod(
-    'submitAccountCallback',
-    strictCodec(`${PACKAGE_NAME}#SubmitCallbackRequest`, parseSubmitCallbackRequest),
-    accountsResultCodec,
-  ),
-  directMethod('cancelAccountLogin', undefined, accountsResultCodec),
-  directMethod(
-    'activateAccount',
-    strictCodec(`${PACKAGE_NAME}#AccountIdRequest`, parseAccountIdRequest),
-    accountsResultCodec,
-  ),
-  directMethod(
-    'removeAccount',
-    strictCodec(`${PACKAGE_NAME}#AccountIdRequest`, parseAccountIdRequest),
-    accountsResultCodec,
-  ),
-  directMethod(
-    'installCli',
-    undefined,
-    strictCodec(`${PACKAGE_NAME}#InstallCliResult`, parseInstallCliResult),
-  ),
-  directMethod(
-    'getStorageStats',
-    undefined,
-    strictCodec(`${PACKAGE_NAME}#StorageStatsResult`, parseStorageStatsResult),
-  ),
-  directMethod(
-    'maintainStorage',
-    strictCodec(`${PACKAGE_NAME}#MaintainStorageRequest`, parseMaintainStorageRequest),
-    strictCodec(`${PACKAGE_NAME}#StorageStatsResult`, parseStorageStatsResult),
-  ),
-]
+export const ANTIGRAVITY_REMOTE_INVOCATIONS: readonly InvocationDescriptor[] = Object.entries(ANTIGRAVITY_RPC_SPEC).map(
+  ([method, spec]) => buildInvocationDescriptor(method, spec),
+)

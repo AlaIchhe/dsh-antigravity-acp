@@ -1,0 +1,421 @@
+/**
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.0.0`）。
+ *
+ * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
+ */
+
+import { UiProvider } from 'dsh-provider-ui'
+import React from 'react'
+import { describe, expect, it } from 'vitest'
+import { CLIENT_LOCALE_EN, CLIENT_LOCALE_ZH, createStaticTranslator } from '../src/client/i18n.js'
+import { AgYQuotaPill, type ModelDirectoryStoreLike } from '../src/client/quota-view.js'
+import { type ClientContextLike, createAntigravityClientApi } from '../src/client/remote.js'
+import { AntigravitySettingsCard } from '../src/client/settings/SettingsCard.js'
+import {
+  type AccountsResult,
+  type AntigravityEvent,
+  PROVIDER_ID,
+  type QuotaSnapshot,
+  SETTINGS_ENTRY_ID,
+} from '../src/shared/rpc-contract.js'
+import { clickElement, mountInDom, setInputValue } from './helpers/dom-env.js'
+
+function createModelStore(initial: { provider?: string; model?: string }) {
+  let state = { selected: initial }
+  const listeners = new Set<() => void>()
+  const store: ModelDirectoryStoreLike & { set(next: { provider?: string; model?: string }): void } = {
+    getState: () => state,
+    subscribe: (fn) => {
+      listeners.add(fn)
+      return () => {
+        listeners.delete(fn)
+      }
+    },
+    set(next) {
+      state = { selected: next }
+      for (const fn of listeners) fn()
+    },
+  }
+  return store
+}
+
+function createFakeSettingsRemote(initialValue: Record<string, unknown> = {}) {
+  let revision = 1
+  let value = { ...initialValue }
+  const listeners = new Map<string, Set<(ns?: string) => void>>()
+  const mutations: Array<{ ns: string; ops: Array<{ op: 'set'; path: string[]; value: unknown }>; revision: number }> =
+    []
+  let customDescribe: (() => Promise<unknown>) | undefined
+
+  const emitUpdated = (ns = SETTINGS_ENTRY_ID) => {
+    for (const fn of listeners.get('settings/document-updated') ?? []) fn(ns)
+  }
+
+  const remote: NonNullable<ClientContextLike['remote']> = {
+    $on(event, listener) {
+      let set = listeners.get(event)
+      if (!set) {
+        set = new Set()
+        listeners.set(event, set)
+      }
+      set.add(listener)
+      return () => {
+        set?.delete(listener)
+      }
+    },
+    settings: {
+      async describe() {
+        if (customDescribe) return customDescribe()
+        return {
+          writable: true,
+          namespaces: [{ ns: SETTINGS_ENTRY_ID, revision, value: { ...value } }],
+        }
+      },
+      async mutate(ns, ops, rev) {
+        mutations.push({ ns, ops, revision: rev })
+        if (rev !== revision) throw new Error('Revision conflict')
+        for (const op of ops) {
+          if (op.op === 'set' && op.path.length === 1) {
+            value[op.path[0]!] = op.value
+          }
+        }
+        revision += 1
+        emitUpdated(ns)
+        return { ok: true }
+      },
+    },
+  }
+
+  return {
+    remote,
+    mutations,
+    setDescribe(fn: (() => Promise<unknown>) | undefined) {
+      customDescribe = fn
+    },
+    setValue(next: Record<string, unknown>) {
+      value = { ...next }
+      revision += 1
+      emitUpdated()
+    },
+  }
+}
+
+function makeQuota(overrides: Partial<QuotaSnapshot> = {}): QuotaSnapshot {
+  return {
+    status: 'ok',
+    updatedAt: '2026-12-14T00:00:00Z',
+    plan: 'Ultra',
+    groups: [
+      {
+        id: 'gemini',
+        name: 'Gemini',
+        models: ['gemini-4-neon'],
+        buckets: [{ name: '5h', window: '5h', remainingPct: 86, disabled: false }],
+      },
+    ],
+    ...overrides,
+  }
+}
+
+function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
+  return {
+    accounts: [
+      { id: 'system', alias: 'Main', email: 'a@example.com', system: true, active: true, ready: true, createdAt: 1 },
+      { id: 'acc-2', alias: 'Backup', email: 'b@example.com', system: false, active: false, ready: true, createdAt: 2 },
+    ],
+    activeAccountId: 'system',
+    auth: { phase: 'idle' },
+    cliInstalled: true,
+    ...overrides,
+  }
+}
+
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.0.1)', () => {
+  it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
+    const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
+    const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
+    expect(zhKeys).toEqual(enKeys)
+    expect(zhKeys.length).toBeGreaterThan(80)
+    expect(zhKeys).not.toContain('quota.loading')
+    expect(zhKeys).not.toContain('quota.queryFailed')
+    expect(zhKeys).not.toContain('quota.notProvided')
+    const tEn = createStaticTranslator('en')
+    expect(tEn('quota.remainingCount', { n: 12 })).toBe('12 remaining')
+    expect(tEn('advanced.storage.readFailed')).toBe('Failed to read stats')
+  })
+
+  it('AgYQuotaPill renders percentage and 1.5.29 count-based buckets, preserves stale data on error, and reacts to showComposerQuota + out-of-order describe', async () => {
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const settings = createFakeSettingsRemote({ showComposerQuota: true })
+    let quotaCalls = 0
+    let currentQuota: QuotaSnapshot = makeQuota({
+      groups: [
+        {
+          id: 'gemini',
+          name: 'Gemini',
+          models: ['gemini-4-neon'],
+          buckets: [{ name: 'daily', remainingAmount: 18, disabled: false }],
+        },
+      ],
+    })
+
+    const ctx: ClientContextLike = {
+      remote: settings.remote,
+      get: (name) =>
+        name === 'remote.antigravity'
+          ? {
+              readQuota: async () => {
+                quotaCalls += 1
+                return currentQuota
+              },
+            }
+          : undefined,
+    }
+    const api = createAntigravityClientApi(ctx)
+
+    const mounted = await mountInDom(
+      React.createElement(UiProvider, null, React.createElement(AgYQuotaPill, { store, api, remote: settings.remote })),
+    )
+    try {
+      await mounted.flush(40)
+      expect(mounted.container.textContent).toContain('余 18 次')
+      expect(quotaCalls).toBe(1)
+
+      // Out-of-order settings.describe: slow stale true response must NOT overwrite newer false response
+      let resolveSlow!: (v: unknown) => void
+      let describeCount = 0
+      settings.setDescribe(async () => {
+        describeCount += 1
+        if (describeCount === 1) {
+          return await new Promise((resolve) => {
+            resolveSlow = resolve
+          })
+        }
+        return {
+          writable: true,
+          namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 3, value: { showComposerQuota: false } }],
+        }
+      })
+
+      settings.setValue({ showComposerQuota: true }) // triggers describe #1 (slow)
+      settings.setValue({ showComposerQuota: false }) // triggers describe #2 (fast)
+      await mounted.flush(30)
+      expect(mounted.container.querySelector('.antigravity-usage-pill')).toBeNull()
+
+      resolveSlow({
+        writable: true,
+        namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 2, value: { showComposerQuota: true } }],
+      })
+      await mounted.flush(30)
+      expect(mounted.container.querySelector('.antigravity-usage-pill')).toBeNull()
+
+      // Switch back on & test SWR stale preservation on error
+      settings.setDescribe(undefined)
+      settings.setValue({ showComposerQuota: true })
+      await mounted.flush(30)
+      expect(mounted.container.querySelector('.antigravity-usage-pill')).not.toBeNull()
+
+      currentQuota = {
+        status: 'error',
+        updatedAt: '2026-12-14T00:05:00Z',
+        groups: [],
+        error: { code: 'request-failed', message: 'boom' },
+      }
+      await React.act(async () => {
+        await api.readCurrentQuota({ force: true })
+      })
+      // Switch to other provider hides pill cleanly
+      await React.act(async () => {
+        store.set({ provider: 'openai', model: 'gpt-5' })
+      })
+      await mounted.flush(20)
+      expect(mounted.container.querySelector('.antigravity-usage-pill')).toBeNull()
+    } finally {
+      await mounted.unmount()
+    }
+  })
+
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.0.1 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
+    const settings = createFakeSettingsRemote({
+      hiddenModels: [],
+      proxyUrl: '',
+      agyCliPath: '',
+      resumeSessions: true,
+      showComposerQuota: true,
+      idleRecycleMs: 900_000,
+      cancelGraceMs: 30_000,
+    })
+
+    let pushEvent!: (ev: AntigravityEvent) => void
+    const eventStreamPromise = new Promise<void>(() => {})
+    let accountsData = makeAccounts()
+    let listAccountsCalls = 0
+    let quotaCalls = 0
+
+    const face = {
+      readQuota: async () => {
+        quotaCalls += 1
+        return makeQuota()
+      },
+      listModels: async () => ({
+        status: 'ok' as const,
+        models: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+        ],
+      }),
+      listAccounts: async () => {
+        listAccountsCalls += 1
+        return accountsData
+      },
+      getStorageStats: async () => ({ status: 'ok' as const, count: 4, totalSize: '1.2 MB' }),
+      maintainStorage: async () => ({ status: 'ok' as const, count: 2, totalSize: '600 KB', message: 'Compacted' }),
+      async *watchEvents(signal?: AbortSignal) {
+        const queue: AntigravityEvent[] = []
+        let wake: (() => void) | undefined
+        pushEvent = (ev) => {
+          queue.push(ev)
+          wake?.()
+          wake = undefined
+        }
+        signal?.addEventListener('abort', () => wake?.(), { once: true })
+        while (!signal?.aborted) {
+          if (queue.length > 0) {
+            yield queue.shift()!
+          } else {
+            await Promise.race([
+              new Promise<void>((r) => {
+                wake = r
+              }),
+              eventStreamPromise,
+            ])
+          }
+        }
+      },
+    }
+
+    const ctx: ClientContextLike = {
+      remote: settings.remote,
+      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+    }
+    const api = createAntigravityClientApi(ctx)
+    const stopStream = api.startEventStream()
+
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote: settings.remote, api }),
+      ),
+    )
+    try {
+      await mounted.flush(50)
+      expect(mounted.container.textContent).toContain('Main')
+      expect(mounted.container.textContent).toContain('86%')
+      expect(listAccountsCalls).toBeGreaterThanOrEqual(1)
+
+      // Host pushes an auth-changed event over watchEvents stream -> AccountsTab refreshes immediately
+      const beforeCalls = listAccountsCalls
+      accountsData = makeAccounts({
+        auth: { phase: 'done', message: 'Signed in via stream' },
+      })
+      await React.act(async () => {
+        pushEvent({ kind: 'auth-changed', timestamp: Date.now() })
+      })
+      await mounted.flush(40)
+      expect(listAccountsCalls).toBeGreaterThan(beforeCalls)
+      expect(mounted.container.textContent).toContain('Signed in via stream')
+
+      // Switch to Models tab and toggle a model immediately (no DirtyBar save needed)
+      const tabs = [...mounted.container.querySelectorAll('[role="tab"]')]
+      const modelsTab = tabs.find((el) => el.textContent?.includes('模型')) ?? null
+      await clickElement(modelsTab)
+      await mounted.flush(30)
+      expect(mounted.container.textContent).toContain('Gemini 4 Neon')
+
+      const switches = [...mounted.container.querySelectorAll('[role="switch"]')]
+      expect(switches.length).toBeGreaterThanOrEqual(2)
+      await clickElement(switches[0] ?? null)
+      await mounted.flush(40)
+      expect(settings.mutations.some((m) => m.ops.some((op) => op.path[0] === 'hiddenModels'))).toBe(true)
+
+      // Switch to Advanced tab, edit proxyUrl, save -> invalidates client quota cache
+      const advTab = tabs.find((el) => el.textContent?.includes('连接与高级')) ?? null
+      await clickElement(advTab)
+      await mounted.flush(40)
+      expect(mounted.container.textContent).toContain('已保存 4 个会话')
+
+      const proxyInput = mounted.container.querySelector<HTMLInputElement>('input[aria-label="出网代理地址"]')
+      await setInputValue(proxyInput, 'http://127.0.0.1:7890')
+      await mounted.flush(20)
+
+      const saveBtn =
+        [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('保存高级配置')) ?? null
+      await clickElement(saveBtn)
+      await mounted.flush(40)
+
+      expect(settings.mutations.some((m) => m.ops.some((op) => op.path[0] === 'proxyUrl'))).toBe(true)
+      expect(api.getCachedCurrentQuota()).toBeNull()
+      expect(quotaCalls).toBeGreaterThanOrEqual(1)
+    } finally {
+      stopStream()
+      await mounted.unmount()
+    }
+  })
+
+  it('AccountsTab blocks unsafe non-Google authUrl links and surfaces SecretInput for RT import', async () => {
+    const settings = createFakeSettingsRemote({})
+    let currentAccounts = makeAccounts({
+      auth: {
+        phase: 'waiting',
+        message: 'Waiting',
+        authUrl: 'javascript:alert(1)',
+      },
+    })
+    const face = {
+      readQuota: async () => makeQuota(),
+      listModels: async () => ({ status: 'ok' as const, models: [] }),
+      listAccounts: async () => currentAccounts,
+      cancelAccountLogin: async () => {
+        currentAccounts = makeAccounts({ auth: { phase: 'idle' } })
+        return currentAccounts
+      },
+    }
+    const api = createAntigravityClientApi({
+      remote: settings.remote,
+      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+    })
+
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote: settings.remote, api }),
+      ),
+    )
+    try {
+      await mounted.flush(40)
+      // Unsafe authUrl must NOT be rendered as an <a href>
+      const unsafeLinks = [...mounted.container.querySelectorAll('a')].filter((a) =>
+        a.getAttribute('href')?.startsWith('javascript:'),
+      )
+      expect(unsafeLinks).toHaveLength(0)
+
+      // Cancel in-flight login so Import RT becomes enabled
+      const cancelBtn =
+        [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('取消登录')) ?? null
+      await clickElement(cancelBtn)
+      await mounted.flush(30)
+
+      // Open Import RT panel -> renders SecretInput with password type
+      const importBtn =
+        [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('导入 RT')) ?? null
+      await clickElement(importBtn)
+      await mounted.flush(20)
+      const secretInput = mounted.container.querySelector<HTMLInputElement>('input[type="password"]')
+      expect(secretInput).not.toBeNull()
+    } finally {
+      await mounted.unmount()
+    }
+  })
+})

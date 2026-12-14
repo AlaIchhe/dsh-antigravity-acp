@@ -59,12 +59,17 @@
     "LICENSE"
   ],
   "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "lint": "biome check src tests scripts vitest.config.ts",
+    "lint:fix": "biome check --write src tests scripts vitest.config.ts",
+    "format": "biome format --write src tests scripts vitest.config.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "vitest run",
-    "test:fast": "vitest run --exclude 'tests/real-*.test.ts' --exclude 'tests/integration-real-agent.test.ts'",
-    "test:real": "vitest run tests/real-session-core.test.ts",
-    "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
-    "check": "npm run typecheck && npm run build && npm run test",
+    "test:unit": "AGY_REAL_ACP=0 vitest run --exclude 'tests/real-*.test.ts' --exclude 'tests/integration-real-agent.test.ts'",
+    "test:fast": "npm run test:unit",
+    "test:real": "AGY_REAL_ACP=1 vitest run tests/real-session-core.test.ts",
+    "build": "npm run clean && tsc -p tsconfig.build.json && node scripts/build-client.mjs",
+    "check": "npm run lint && npm run typecheck && npm run build && npm run test:unit",
     "prepublishOnly": "node -e \"if (process.env.GITHUB_ACTIONS !== 'true' && process.env.ALLOW_LOCAL_PUBLISH !== '1') { console.error('Refusing local npm publish: push a v* git tag to let .github/workflows/publish.yml publish with provenance (or set ALLOW_LOCAL_PUBLISH=1 to override).'); process.exit(1); }\""
   },
   "peerDependencies": {
@@ -80,18 +85,20 @@
     "undici": "8.12.2"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@deepseek-ai/cordis": "4.2.0",
     "@deepseek-ai/dsh-attachment": "0.3.0-rc.1",
     "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
     "@deepseek-ai/dsh-session": "0.3.0-rc.1",
     "@deepseek-ai/dsh-subprocess": "0.3.0-rc.1",
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.1",
-    "@types/node": "^22.19.0",
+    "@types/node": "^24.19.5",
     "@types/react": "~19.3.3",
-    "@types/react-test-renderer": "19.3.1",
-    "dsh-provider-ui": "^0.3.0",
+    "@types/react-dom": "^19.3.0",
+    "dsh-provider-ui": "^1.0.1",
+    "happy-dom": "^21.0.4",
     "react": "19.3.1",
-    "react-test-renderer": "19.3.1",
+    "react-dom": "^19.3.1",
     "rolldown": "^1.2.14",
     "typescript": "^5.9.3",
     "vitest": "^5.0.4"

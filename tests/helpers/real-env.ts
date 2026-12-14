@@ -7,18 +7,19 @@
  * - 本机有真实二进制与凭据时默认启用实机测试；无凭据环境（如 GitHub Actions CI）自动 skip，
  *   除非显式设置 `AGY_REAL_ACP=1`（强制运行）。
  */
-import { spawn } from 'node:child_process'
+
 import type { ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { CLI_TOKEN_SUBPATH, hasIsolatedStoreFile } from '../../src/accounts/isolation.js'
 import { resolveAccountsDir } from '../../src/accounts/paths.js'
 import { loadAccountsFile } from '../../src/accounts/store.js'
-import { CLI_TOKEN_SUBPATH, hasIsolatedStoreFile } from '../../src/accounts/isolation.js'
 import { agyCliCandidates } from '../../src/runtime/agy-cli.js'
-import { createLiveProxiedFetch, resolveHttpsProxy } from '../../src/runtime/proxy.js'
 import type { ManagedFetch } from '../../src/runtime/proxy.js'
+import { createLiveProxiedFetch, resolveHttpsProxy } from '../../src/runtime/proxy.js'
 
 export interface RealAccountProbe {
   id: string
@@ -80,11 +81,12 @@ export const REAL_CLI_TOKEN_ACCOUNTS = REAL_ACCOUNTS.filter((a) => a.hasCliToken
  * 本机具备真实二进制与真实凭据时默认运行实机测试；
  * CI 环境无凭据自动跳过，`AGY_REAL_ACP=0` 可显式关闭，`AGY_REAL_ACP=1` 强制开启。
  */
-export const REAL_TESTS_ENABLED = process.env.AGY_REAL_ACP === '0'
-  ? false
-  : process.env.AGY_REAL_ACP === '1'
-    ? true
-    : process.env.CI !== 'true' && REAL_AGY_BIN !== undefined && REAL_READY_ACCOUNTS.length > 0
+export const REAL_TESTS_ENABLED =
+  process.env.AGY_REAL_ACP === '0'
+    ? false
+    : process.env.AGY_REAL_ACP === '1'
+      ? true
+      : process.env.CI !== 'true' && REAL_AGY_BIN !== undefined && REAL_READY_ACCOUNTS.length > 0
 
 export function createRealProxiedFetch(): ManagedFetch {
   return createLiveProxiedFetch(() => resolveHttpsProxy(undefined))

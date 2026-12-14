@@ -11,10 +11,11 @@
  * `0.2.1-alpha.4` 后就被判为不兼容。这里把「必须写成覆盖 0.2.x 整个 alphas 段的宽范围」
  * 固化成断言，避免同一个坑再踩一次。
  */
-import { describe, expect, it } from 'vitest'
+
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
 
 const root = join(fileURLToPath(new URL('.', import.meta.url)), '..')
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
@@ -96,10 +97,14 @@ function satisfies(version: string, range: string): boolean {
       if (!match) throw new Error(`不支持的范围比较符（本包只声明区间形式）: ${comparator}`)
       const order = compareVersions(version, match[2]!)
       switch (match[1]) {
-        case '>=': return order >= 0
-        case '<=': return order <= 0
-        case '>': return order > 0
-        default: return order < 0
+        case '>=':
+          return order >= 0
+        case '<=':
+          return order <= 0
+        case '>':
+          return order > 0
+        default:
+          return order < 0
       }
     })
   })

@@ -3,56 +3,63 @@
  * 代理路由用真实本地 HTTP 服务器 + 真实 undici ProxyAgent 验证；
  * `agy models` 解析除离线断言外，实机环境也直跑真实 `agy models`。
  */
+
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
+import { afterEach, describe, expect, it } from 'vitest'
 import { AGY_LINK_ERROR } from '../src/protocol/agent-link.js'
+import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
 import {
-  ProxyConfigError,
+  AgyCliError,
+  agyCliCandidates,
+  cleanAgyConversationIds,
+  createEphemeralConversationCleaner,
+  createSubprocessCliRun,
+  fetchAgyModels,
+  fetchAgyUsage,
+  foldCliModelFamilies,
+  parseAgyModels,
+  parseAgyUsage,
+} from '../src/runtime/agy-cli.js'
+import {
+  AGY_BINARY_ERROR,
+  createRuntimeDirectory,
+  ensureAgentBinary,
+  releaseRuntimeDirectory,
+  resolveAgentArgs,
+} from '../src/runtime/binary.js'
+import {
+  buildManagedHooksJson,
+  ensureManagedCustomAgent,
+  MANAGED_CUSTOM_AGENT_MARKDOWN,
+  MANAGED_CUSTOM_AGENT_NAME,
+  quoteShellExecutable,
+} from '../src/runtime/custom-agent.js'
+import {
+  buildIsolatedSettingsText,
+  ensureIsolatedCliSettings,
+  MANAGED_CLI_DIR_NAME,
+  MAX_SOURCE_SETTINGS_BYTES,
+  readCliDirOverrides,
+  resolveManagedCliSettingsPaths,
+  STRIPPED_SETTINGS_KEYS,
+} from '../src/runtime/isolated-cli-settings.js'
+import { buildSubprocessEnv, isolatedHomeEnv } from '../src/runtime/process-env.js'
+import {
   ambientProxyEnv,
   buildProxyEnv,
   createLiveProxiedFetch,
   createProxiedFetch,
   matchesBypass,
   normalizeProxyUrl,
+  ProxyConfigError,
   resolveHttpsProxy,
 } from '../src/runtime/proxy.js'
-import { buildSubprocessEnv, isolatedHomeEnv } from '../src/runtime/process-env.js'
-import {
-  AGY_BINARY_ERROR,
-  ensureAgentBinary,
-  resolveAgentArgs,
-} from '../src/runtime/binary.js'
-import {
-  MANAGED_CUSTOM_AGENT_MARKDOWN,
-  MANAGED_CUSTOM_AGENT_NAME,
-  buildManagedHooksJson,
-  ensureManagedCustomAgent,
-  quoteShellExecutable,
-} from '../src/runtime/custom-agent.js'
-import {
-  MANAGED_CLI_DIR_NAME,
-  STRIPPED_SETTINGS_KEYS,
-  buildIsolatedSettingsText,
-  ensureIsolatedCliSettings,
-  readCliDirOverrides,
-  resolveManagedCliSettingsPaths,
-} from '../src/runtime/isolated-cli-settings.js'
-import {
-  agyCliCandidates,
-  createEphemeralConversationCleaner,
-  createSubprocessCliRun,
-  fetchAgyModels,
-  foldCliModelFamilies,
-  parseAgyModels,
-  parseAgyUsage,
-} from '../src/runtime/agy-cli.js'
 import { createRealSubprocessRuntime, REAL_AGY_BIN, REAL_TESTS_ENABLED } from './helpers/real-env.js'
 
 const tempDirs: string[] = []
@@ -67,12 +74,37 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(matchesBypass('127.0.0.1', 'localhost,127.0.0.1,::1')).toBe(true)
     expect(matchesBypass('api.internal', '*.internal,localhost')).toBe(true)
     expect(matchesBypass('google.com', '*.internal,localhost')).toBe(false)
+    // 裸域名后缀匹配 & IPv4 CIDR 匹配
+    expect(matchesBypass('sub.example.com', 'example.com')).toBe(true)
+    expect(matchesBypass('a.b.example.com', 'example.com')).toBe(true)
+    expect(matchesBypass('notexample.com', 'example.com')).toBe(false)
+    expect(matchesBypass('foo.127.0.0.1', '127.0.0.1')).toBe(false)
+    expect(matchesBypass('10.24.0.8', '10.0.0.0/8')).toBe(true)
+    expect(matchesBypass('11.0.0.1', '10.0.0.0/8')).toBe(false)
+    expect(matchesBypass('192.168.1.42', '192.168.1.0/24')).toBe(true)
+    expect(matchesBypass('192.168.2.42', '192.168.1.0/24')).toBe(false)
+    expect(matchesBypass('172.20.1.1', '172.16.0.0/12')).toBe(true)
+    expect(matchesBypass('172.32.0.1', '172.16.0.0/12')).toBe(false)
+    expect(matchesBypass('1.2.3.4', '1.2.3.4/32')).toBe(true)
+    expect(matchesBypass('1.2.3.5', '1.2.3.4/32')).toBe(false)
+    expect(matchesBypass('example.com', '10.0.0.0/8')).toBe(false)
+
+    // createLiveProxiedFetch 遇到非法代理协议时返回 rejected Promise 而非同步抛出
+    const badLive = createLiveProxiedFetch(() => ({ url: 'socks4://127.0.0.1:1080', bypass: '' }))
+    let badPromise: Promise<Response> | undefined
+    expect(() => {
+      badPromise = badLive('http://example.invalid/check')
+    }).not.toThrow()
+    await expect(badPromise!).rejects.toBeInstanceOf(ProxyConfigError)
+    await badLive.close()
 
     const env = buildProxyEnv({ url: 'http://127.0.0.1:7890' })
     expect(env?.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
     expect(env?.NO_PROXY).toContain('127.0.0.1')
     expect(ambientProxyEnv({ HTTPS_PROXY: 'http://proxy.local:8080' })?.https_proxy).toBe('http://proxy.local:8080')
-    expect(resolveHttpsProxy(undefined, { HTTPS_PROXY: 'http://proxy.local:8080' })?.url).toBe('http://proxy.local:8080')
+    expect(resolveHttpsProxy(undefined, { HTTPS_PROXY: 'http://proxy.local:8080' })?.url).toBe(
+      'http://proxy.local:8080',
+    )
 
     // 真实本地目标 HTTP 服务器 + 真实本地 HTTP 代理服务器 + 真实 undici ProxyAgent
     const targetHits: string[] = []
@@ -110,6 +142,11 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       const proxiedResp = await live('http://example.invalid/check')
       expect(await proxiedResp.text()).toBe('via-real-proxy')
       expect(proxyHits).toEqual(['http://example.invalid/check'])
+
+      // GET Request（body: null）不附带非法 duplex: 'half'，可经代理正常发送
+      const getReqResp = await pf(new Request('http://example.invalid/from-request', { method: 'GET' }))
+      expect(await getReqResp.text()).toBe('via-real-proxy')
+      expect(proxyHits).toEqual(['http://example.invalid/check', 'http://example.invalid/from-request'])
     } finally {
       await pf.close()
       await live.close()
@@ -177,6 +214,40 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     })
     expect(blankProxyFallback.HTTPS_PROXY).toBe('http://host-proxy.local:8080')
     expect(blankProxyFallback.https_proxy).toBe('http://host-proxy.local:8080')
+
+    // 系统账号（未传 homeDir）必须显式下发 undefined 墓碑，防止父进程 shell 中的隔离/SSH 变量泄漏
+    const systemEnv = buildSubprocessEnv({
+      parent: {
+        PATH: '/usr/bin',
+        ANTIGRAVITY_GEMINI_DIR: '/leaked/.gemini',
+        ANTIGRAVITY_APP_DATA_DIR: '/leaked/.gemini/antigravity-cli',
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+        SSH_CONNECTION: '1.2.3.4 1 2 3',
+      },
+      platform: 'linux',
+    })
+    expect(Object.hasOwn(systemEnv, 'ANTIGRAVITY_GEMINI_DIR')).toBe(true)
+    expect(systemEnv.ANTIGRAVITY_GEMINI_DIR).toBeUndefined()
+    expect(Object.hasOwn(systemEnv, 'ANTIGRAVITY_APP_DATA_DIR')).toBe(true)
+    expect(systemEnv.ANTIGRAVITY_APP_DATA_DIR).toBeUndefined()
+    expect(Object.hasOwn(systemEnv, 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE')).toBe(true)
+    expect(systemEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+    expect(Object.hasOwn(systemEnv, 'SSH_CONNECTION')).toBe(true)
+    expect(systemEnv.SSH_CONNECTION).toBeUndefined()
+
+    // 系统账号显式开启 forceFileTokenStorage 与 extraEnv（含字符串与 undefined 墓碑）
+    const extraEnvRes = buildSubprocessEnv({
+      forceFileTokenStorage: true,
+      otel: { endpoint: 'http://127.0.0.1:4318', token: 'tok-1', authHeader: 'x-custom-otel' },
+      extraEnv: { CUSTOM_KEY: 'custom-val', TEMP: undefined },
+      parent: { PATH: '/usr/bin', TEMP: '/tmp' },
+      platform: 'linux',
+    })
+    expect(extraEnvRes.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+    expect(extraEnvRes.ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS).toBe('x-custom-otel=tok-1')
+    expect(extraEnvRes.CUSTOM_KEY).toBe('custom-val')
+    expect(Object.hasOwn(extraEnvRes, 'TEMP')).toBe(true)
+    expect(extraEnvRes.TEMP).toBeUndefined()
   })
 
   it('P2 #8: quoteShellExecutable and buildManagedHooksJson quote POSIX special chars and Windows UNC paths safely', () => {
@@ -187,25 +258,28 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const posixHooks = JSON.parse(buildManagedHooksJson(posixExec, 'linux')) as {
       'dsh-read-gate': { PreToolUse: Array<{ hooks: Array<{ command: string }> }> }
     }
-    expect(posixHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.command)
-      .toBe("'/opt/my $HOME/a'\\''b `id`\\c/node' ./hooks/force-ask.mjs")
-    expect(posixHooks['dsh-read-gate'].PreToolUse[1]!.hooks[0]!.command)
-      .toBe("'/opt/my $HOME/a'\\''b `id`\\c/node' ./hooks/deny-native.mjs")
+    expect(posixHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.command).toBe(
+      "'/opt/my $HOME/a'\\''b `id`\\c/node' ./hooks/force-ask.mjs",
+    )
+    expect(posixHooks['dsh-read-gate'].PreToolUse[1]!.hooks[0]!.command).toBe(
+      "'/opt/my $HOME/a'\\''b `id`\\c/node' ./hooks/deny-native.mjs",
+    )
 
     // Windows：双引号包裹，不把普通 \ 或 UNC \\server\share\node.exe 翻倍，仅转义引号前/尾部反斜杠并去除控制字符
-    expect(quoteShellExecutable('C:\\Program Files\\nodejs\\node.exe', 'win32'))
-      .toBe('"C:\\Program Files\\nodejs\\node.exe"')
-    expect(quoteShellExecutable('\\\\server\\share\\nodejs\\node.exe', 'win32'))
-      .toBe('"\\\\server\\share\\nodejs\\node.exe"')
-    expect(quoteShellExecutable('C:\\dir\\a"b\\node.exe\r\n', 'win32'))
-      .toBe('"C:\\dir\\a\\"b\\node.exe"')
-    expect(quoteShellExecutable('C:\\dir\\trailing\\', 'win32'))
-      .toBe('"C:\\dir\\trailing\\\\"')
+    expect(quoteShellExecutable('C:\\Program Files\\nodejs\\node.exe', 'win32')).toBe(
+      '"C:\\Program Files\\nodejs\\node.exe"',
+    )
+    expect(quoteShellExecutable('\\\\server\\share\\nodejs\\node.exe', 'win32')).toBe(
+      '"\\\\server\\share\\nodejs\\node.exe"',
+    )
+    expect(quoteShellExecutable('C:\\dir\\a"b\\node.exe\r\n', 'win32')).toBe('"C:\\dir\\a\\"b\\node.exe"')
+    expect(quoteShellExecutable('C:\\dir\\trailing\\', 'win32')).toBe('"C:\\dir\\trailing\\\\"')
     const winHooks = JSON.parse(buildManagedHooksJson('\\\\server\\share\\node.exe', 'win32')) as {
       'dsh-read-gate': { PreToolUse: Array<{ hooks: Array<{ command: string }> }> }
     }
-    expect(winHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.command)
-      .toBe('"\\\\server\\share\\node.exe" ./hooks/force-ask.mjs')
+    expect(winHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.command).toBe(
+      '"\\\\server\\share\\node.exe" ./hooks/force-ask.mjs',
+    )
   })
 
   it('locates official agy CLI from config.agyCliPath, AGY_CLI_BIN, PATH, and default install dirs without downloading', async () => {
@@ -213,15 +287,30 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     tempDirs.push(dir)
 
     // PATH / 默认目录均无 agy 时明确报错
-    await expect(
-      ensureAgentBinary({ platform: 'linux', env: {}, home: dir }),
-    ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.BINARY_MISSING })
+    await expect(ensureAgentBinary({ platform: 'linux', env: {}, home: dir })).rejects.toMatchObject({
+      code: AGY_BINARY_ERROR.BINARY_MISSING,
+    })
 
-    // 默认安装目录（~/.local/bin/agy）存在时自动发现
+    // 同名目录或无执行权限文件不得误判为有效 agy 二进制
     const localBinDir = join(dir, '.local', 'bin')
     mkdirSync(localBinDir, { recursive: true })
     const localAgy = join(localBinDir, 'agy')
-    writeFileSync(localAgy, '#!/bin/sh\n')
+    mkdirSync(localAgy)
+    await expect(ensureAgentBinary({ platform: 'linux', env: {}, home: dir })).rejects.toMatchObject({
+      code: AGY_BINARY_ERROR.BINARY_MISSING,
+    })
+    rmSync(localAgy, { recursive: true, force: true })
+
+    if (process.platform !== 'win32') {
+      writeFileSync(localAgy, '#!/bin/sh\n', { mode: 0o644 })
+      await expect(ensureAgentBinary({ platform: 'linux', env: {}, home: dir })).rejects.toMatchObject({
+        code: AGY_BINARY_ERROR.BINARY_MISSING,
+      })
+      rmSync(localAgy, { force: true })
+    }
+
+    // 默认安装目录（~/.local/bin/agy）存在且可执行时自动发现
+    writeFileSync(localAgy, '#!/bin/sh\n', { mode: 0o755 })
     const fromDefaultCli = await ensureAgentBinary({
       platform: 'linux',
       env: {},
@@ -233,7 +322,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const pathBinDir = join(dir, 'path-bin')
     mkdirSync(pathBinDir, { recursive: true })
     const pathAgy = join(pathBinDir, 'agy')
-    writeFileSync(pathAgy, '#!/bin/sh\n')
+    writeFileSync(pathAgy, '#!/bin/sh\n', { mode: 0o755 })
     const fromPathCli = await ensureAgentBinary({
       platform: 'linux',
       env: { PATH: pathBinDir },
@@ -244,7 +333,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     // AGY_CLI_BIN 优先于 PATH
     const envAgy = join(dir, 'env-dir', 'agy')
     mkdirSync(join(dir, 'env-dir'), { recursive: true })
-    writeFileSync(envAgy, '#!/bin/sh\n')
+    writeFileSync(envAgy, '#!/bin/sh\n', { mode: 0o755 })
     const fromEnvCli = await ensureAgentBinary({
       platform: 'darwin',
       env: { AGY_CLI_BIN: envAgy, PATH: pathBinDir },
@@ -255,7 +344,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     // 显式 cliPath（对应 config.agyCliPath）优先于 AGY_CLI_BIN / PATH
     const customAgy = join(dir, 'custom-dir', 'agy')
     mkdirSync(join(dir, 'custom-dir'), { recursive: true })
-    writeFileSync(customAgy, '#!/bin/sh\n')
+    writeFileSync(customAgy, '#!/bin/sh\n', { mode: 0o755 })
     const fromCliPath = await ensureAgentBinary({
       cliPath: customAgy,
       platform: 'linux',
@@ -264,6 +353,13 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     })
     expect(fromCliPath).toEqual({ executablePath: customAgy, source: 'config' })
 
+    // createRuntimeDirectory 使用 mkdtemp 创建隔离运行目录，releaseRuntimeDirectory 清理
+    const rtDir = await createRuntimeDirectory(dir)
+    expect(rtDir.root.startsWith(join(dir, 'agy-acp-run-'))).toBe(true)
+    expect(existsSync(rtDir.tmpDir)).toBe(true)
+    await releaseRuntimeDirectory(rtDir)
+    expect(existsSync(rtDir.root)).toBe(false)
+
     // 显式 cliPath 不存在时报错而非静默回退
     await expect(
       ensureAgentBinary({ cliPath: join(dir, 'missing-agy'), env: { PATH: pathBinDir }, home: dir }),
@@ -271,8 +367,16 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
 
     // 统一 agy CLI 启动参数自动补 acp、关闭遥测与默认定制，且尊重用户显式覆盖
     expect(resolveAgentArgs()).toEqual(['acp', '--disable-telemetry', '--include-default-customizations=false'])
-    expect(resolveAgentArgs(['--disable-telemetry'])).toEqual(['acp', '--disable-telemetry', '--include-default-customizations=false'])
-    expect(resolveAgentArgs(['acp', '--disable-telemetry'])).toEqual(['acp', '--disable-telemetry', '--include-default-customizations=false'])
+    expect(resolveAgentArgs(['--disable-telemetry'])).toEqual([
+      'acp',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+    ])
+    expect(resolveAgentArgs(['acp', '--disable-telemetry'])).toEqual([
+      'acp',
+      '--disable-telemetry',
+      '--include-default-customizations=false',
+    ])
     expect(resolveAgentArgs(['--include-default-customizations=true'])).toEqual([
       'acp',
       '--include-default-customizations=true',
@@ -288,16 +392,23 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- ../../hooks.json')
     expect(JSON.parse(readFileSync(managed.hooksFile, 'utf8'))).toMatchObject({
       'dsh-read-gate': {
-        PreToolUse: [
-          { matcher: 'read_file|view_file' },
-          { matcher: 'manage_task|list_resources|read_resource' },
-        ],
+        PreToolUse: [{ matcher: 'read_file|view_file' }, { matcher: 'manage_task|list_resources|read_resource' }],
       },
     })
     expect(readFileSync(managed.hookScriptFile, 'utf8')).toContain('force_ask')
     expect(readFileSync(managed.denyHookScriptFile, 'utf8')).toContain('"decision":"deny"')
     const managedAgain = await ensureManagedCustomAgent(dir)
     expect(managedAgain).toEqual(managed)
+
+    // ensureManagedCustomAgent 透传 platform 至 buildManagedHooksJson
+    const winCache = join(dir, 'win-cache')
+    const winManaged = await ensureManagedCustomAgent(winCache, 'C:\\Program Files\\nodejs\\node.exe', 'win32')
+    const winManagedHooks = JSON.parse(readFileSync(winManaged.hooksFile, 'utf8')) as {
+      'dsh-read-gate': { PreToolUse: Array<{ hooks: Array<{ command: string }> }> }
+    }
+    expect(winManagedHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.command).toBe(
+      '"C:\\Program Files\\nodejs\\node.exe" ./hooks/force-ask.mjs',
+    )
 
     expect(resolveAgentArgs([], { managedAgent: managed })).toEqual([
       'acp',
@@ -356,13 +467,15 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     mkdirSync(appData, { recursive: true })
 
     // 1. 纯函数：剔除 permissions / toolPermission，保留其余字段；源不可解析时 fail-closed 落空对象
-    const stripped = buildIsolatedSettingsText(JSON.stringify({
-      trustedWorkspaces: ['/work'],
-      customModels: [{ id: 'm1' }],
-      auth: { type: 'oauth-personal' },
-      toolPermission: 'always-proceed',
-      permissions: { allow: ['mcp(dsh-tools/read)'], deny: ['command(rm)'], ask: ['read_file(/)'] },
-    }))
+    const stripped = buildIsolatedSettingsText(
+      JSON.stringify({
+        trustedWorkspaces: ['/work'],
+        customModels: [{ id: 'm1' }],
+        auth: { type: 'oauth-personal' },
+        toolPermission: 'always-proceed',
+        permissions: { allow: ['mcp(dsh-tools/read)'], deny: ['command(rm)'], ask: ['read_file(/)'] },
+      }),
+    )
     expect(stripped.sourceReadable).toBe(true)
     expect([...stripped.strippedKeys].sort()).toEqual([...STRIPPED_SETTINGS_KEYS].sort())
     expect(JSON.parse(stripped.text)).toEqual({
@@ -388,23 +501,36 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const paths = resolveManagedCliSettingsPaths({ accountHome: dir })
     expect(paths.sourcePath).toBe(join(appData, 'settings.json'))
     expect(paths.targetPath).toBe(join(appData, MANAGED_CLI_DIR_NAME, 'settings.json'))
-    expect(resolveManagedCliSettingsPaths({
-      accountHome: dir,
-      geminiDir: '/g',
-      appDataDir: 'custom-app',
-      cliDirName: 'custom-cli',
-    })).toEqual({
+    expect(
+      resolveManagedCliSettingsPaths({
+        accountHome: dir,
+        geminiDir: '/g',
+        appDataDir: 'custom-app',
+        cliDirName: 'custom-cli',
+      }),
+    ).toEqual({
       sourcePath: join('/g', 'custom-app', 'settings.json'),
       targetPath: join('/g', 'custom-app', 'custom-cli', 'settings.json'),
       cliDirName: 'custom-cli',
     })
 
+    // 2b. cliDirName / appDataDir 拒绝 .. 与路径分隔符
+    expect(() => resolveManagedCliSettingsPaths({ accountHome: dir, cliDirName: '../escape' })).toThrow()
+    expect(() => resolveManagedCliSettingsPaths({ accountHome: dir, cliDirName: 'a/b' })).toThrow()
+    expect(() => resolveManagedCliSettingsPaths({ accountHome: dir, cliDirName: 'a\\b' })).toThrow()
+    expect(() => resolveManagedCliSettingsPaths({ accountHome: dir, appDataDir: '..' })).toThrow()
+    expect(() => resolveManagedCliSettingsPaths({ accountHome: dir, appDataDir: 'sub/dir' })).toThrow()
+
     // 3. 端到端：源文件带权限旁路规则 → 隔离副本已剔除；用户原文件字节不变；重复调用幂等
-    const sourceText = `${JSON.stringify({
-      trustedWorkspaces: ['/work'],
-      toolPermission: 'always-proceed',
-      permissions: { allow: ['mcp(dsh-tools/read)'] },
-    }, null, 2)}\n`
+    const sourceText = `${JSON.stringify(
+      {
+        trustedWorkspaces: ['/work'],
+        toolPermission: 'always-proceed',
+        permissions: { allow: ['mcp(dsh-tools/read)'] },
+      },
+      null,
+      2,
+    )}\n`
     writeFileSync(paths.sourcePath, sourceText, 'utf8')
 
     const first = await ensureIsolatedCliSettings({ accountHome: dir })
@@ -431,7 +557,13 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(third.changed).toBe(true)
     expect(JSON.parse(readFileSync(paths.targetPath, 'utf8'))).toEqual({})
 
-    // 5. extraArgs 覆盖解析：两种写法均支持，后出现者胜
+    // 4b. 超出 MAX_SOURCE_SETTINGS_BYTES 的源文件经 stat() 直接 fail-closed 落空对象
+    writeFileSync(paths.sourcePath, JSON.stringify({ pad: 'a'.repeat(MAX_SOURCE_SETTINGS_BYTES + 128) }), 'utf8')
+    const oversized = await ensureIsolatedCliSettings({ accountHome: dir })
+    expect(oversized.sourceReadable).toBe(false)
+    expect(JSON.parse(readFileSync(paths.targetPath, 'utf8'))).toEqual({})
+
+    // 5. extraArgs 覆盖解析：两种写法均支持，后出现者胜，遇 `--` 停止且跳过已消费参数值
     expect(readCliDirOverrides(undefined)).toEqual({})
     expect(readCliDirOverrides(['acp'])).toEqual({})
     expect(readCliDirOverrides(['--gemini-dir', '/a/.gemini', '--app-data-dir', 'antigravity-cli'])).toEqual({
@@ -445,20 +577,28 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(readCliDirOverrides(['--gemini-dir', '/a', '--gemini-dir', '/b'])).toEqual({ geminiDir: '/b' })
     // 缺值（下一个参数是 flag）不误采纳
     expect(readCliDirOverrides(['--gemini-dir', '--app-data-dir', 'x'])).toEqual({ appDataDir: 'x' })
+    // 遇到 `--` 立即停止解析
+    expect(
+      readCliDirOverrides(['--gemini-dir', '/before', '--', '--gemini-dir', '/after', '--app-data-dir=after']),
+    ).toEqual({
+      geminiDir: '/before',
+    })
   })
 
   it('parses agy CLI models with per-family tiers and usage cleanly', () => {
     expect(agyCliCandidates({ PATH: '/usr/local/bin' }, '/home/u', undefined, 'linux')[0]).toBe('/usr/local/bin/agy')
 
-    const rawModels = parseAgyModels([
-      'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
-      'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
-      'claude-opus-5-5-max\tClaude Opus 5.5 (Max)',
-      'gpt-oss-120b\tGPT OSS',
-      'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)',
-      'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
-      'gemini-pro-orchestrator\tOrchestrator (Carbon)',
-    ].join('\n'))
+    const rawModels = parseAgyModels(
+      [
+        'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
+        'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
+        'claude-opus-5-5-max\tClaude Opus 5.5 (Max)',
+        'gpt-oss-120b\tGPT OSS',
+        'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)',
+        'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
+        'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+      ].join('\n'),
+    )
     expect(foldCliModelFamilies(rawModels)).toEqual([
       { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', tiers: ['low', 'high', 'max'] },
       { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['high', 'xhigh'] },
@@ -471,25 +611,37 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
         name: 'usage',
         data: {
           plan_name: 'Google AI Pro',
-          groups: [{
-            group_id: 'grp_gemini',
-            display_name: 'Gemini Models',
-            models: ['gemini-4-neon'],
-            buckets: [
-              { window: '5h', remaining_fraction: 0.75, disabled: false },
-              { window: 'weekly', name: 'Counted Bucket', remaining_amount: 12, disabled: false },
-              { window: 'daily', name: 'Zero Counted', remaining_amount: 0, disabled: false },
-              { window: 'missing', name: 'Missing Bucket', remaining_amount: -5, disabled: false },
-            ],
-          }],
+          description: 'Within each group, models share a weekly limit and a 5-hour limit.',
+          groups: [
+            {
+              group_id: 'grp_gemini',
+              display_name: 'Gemini Models',
+              models: ['gemini-4-neon'],
+              buckets: [
+                { id: 'gemini-5h', window: '5h', remaining_fraction: 0.75, disabled: false },
+                {
+                  id: 'gemini-weekly',
+                  window: 'weekly',
+                  name: 'Counted Bucket',
+                  remaining_amount: 12,
+                  disabled: false,
+                },
+                { window: 'daily', name: 'Zero Counted', remaining_amount: 0, disabled: false },
+                { window: 'missing', name: 'Missing Bucket', remaining_amount: -5, disabled: false },
+              ],
+            },
+          ],
         },
       },
     })
     expect(usage.plan).toBe('Google AI Pro')
+    expect(usage.description).toBe('Within each group, models share a weekly limit and a 5-hour limit.')
     expect(usage.groups[0]?.id).toBe('grp_gemini')
     expect(usage.groups[0]?.models).toEqual(['gemini-4-neon'])
+    expect(usage.groups[0]?.buckets[0]?.id).toBe('gemini-5h')
     expect(usage.groups[0]?.buckets[0]?.remainingPct).toBe(75)
     expect(usage.groups[0]?.buckets[0]?.remainingAmount).toBeUndefined()
+    expect(usage.groups[0]?.buckets[1]?.id).toBe('gemini-weekly')
     expect(usage.groups[0]?.buckets[1]?.remainingFraction).toBeUndefined()
     expect(usage.groups[0]?.buckets[1]?.remainingPct).toBeUndefined()
     expect(usage.groups[0]?.buckets[1]?.remainingAmount).toBe(12)
@@ -498,14 +650,157 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(usage.groups[0]?.buckets[3]?.remainingAmount).toBeUndefined()
   })
 
+  it('createSubprocessCliRun decodes multi-byte stderr linearly, forwards AbortSignal, and throws structured auth-required AgyCliError', async () => {
+    // 1. 跨分片多字节 UTF-8 stderr 线性解码无乱码
+    const utf8Subprocess = {
+      spawn() {
+        const stderr = new PassThrough()
+        const utf8Bytes = Buffer.from('诊断信息：中文分片无损解码', 'utf8')
+        const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+          setTimeout(() => {
+            // 故意按 1 字节切分多字节 UTF-8 字符验证 StringDecoder 正确拼接
+            stderr.write(utf8Bytes.subarray(0, 4))
+            stderr.write(utf8Bytes.subarray(4, 7))
+            stderr.write(utf8Bytes.subarray(7))
+            stderr.end()
+            resolve({ exitCode: 0, signal: null })
+          }, 5)
+        })
+        return {
+          stdin: null,
+          stdout: null,
+          stderr,
+          collected: {
+            stdout: { readFrom: () => ({ text: 'ok-out', nextOffset: 6, truncated: false }) },
+          },
+          done,
+          terminate: () => undefined,
+          waitForExit: async () => true,
+        } as unknown as SubprocessHandle
+      },
+    } as unknown as SubprocessRuntime
+    const utf8Run = createSubprocessCliRun(utf8Subprocess)
+    const utf8Res = await utf8Run({ argv: ['/usr/bin/agy', 'models'] })
+    expect(utf8Res.stderr).toBe('诊断信息：中文分片无损解码')
+
+    // 2. 命中认证失效输出时抛出结构化 AgyCliError('auth-required')，fetchAgyUsage 准确识别为 token-missing
+    const authSubprocess = {
+      spawn(opts: Parameters<SubprocessRuntime['spawn']>[0]) {
+        const stderr = new PassThrough()
+        const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+          opts.signal?.addEventListener('abort', () => resolve({ exitCode: null, signal: 'SIGTERM' }), { once: true })
+          setTimeout(() => {
+            stderr.write('Authentication required. Please visit the URL to log in.')
+          }, 5)
+        })
+        return {
+          stdin: null,
+          stdout: null,
+          stderr,
+          collected: {},
+          done,
+          terminate: () => undefined,
+          waitForExit: async () => true,
+        } as unknown as SubprocessHandle
+      },
+    } as unknown as SubprocessRuntime
+    const authRun = createSubprocessCliRun(authSubprocess)
+    await expect(authRun({ argv: ['/usr/bin/agy', 'usage', '--json'] })).rejects.toSatisfy(
+      (err: unknown) => err instanceof AgyCliError && err.code === 'auth-required',
+    )
+    const usageErr = await fetchAgyUsage(authRun, '/usr/bin/agy')
+    expect(usageErr.status).toBe('error')
+    expect(usageErr.error?.code).toBe('token-missing')
+
+    // 3. 调用方 AbortSignal 可中止正在运行的子进程
+    let observedSignal: AbortSignal | undefined
+    const abortSubprocess = {
+      spawn(opts: Parameters<SubprocessRuntime['spawn']>[0]) {
+        observedSignal = opts.signal
+        return {
+          stdin: null,
+          stdout: null,
+          stderr: new PassThrough(),
+          collected: {},
+          done: new Promise((_resolve, reject) => {
+            opts.signal?.addEventListener('abort', () => reject(new Error('killed-by-caller')), { once: true })
+          }),
+          terminate: () => undefined,
+          waitForExit: async () => true,
+        } as unknown as SubprocessHandle
+      },
+    } as unknown as SubprocessRuntime
+    const ac = new AbortController()
+    const abortRun = createSubprocessCliRun(abortSubprocess)
+    const pending = abortRun({ argv: ['/usr/bin/agy', 'models'], signal: ac.signal })
+    ac.abort(new Error('stop-now'))
+    await expect(pending).rejects.toThrow('killed-by-caller')
+    expect(observedSignal?.aborted).toBe(true)
+  })
+
+  it('cleanAgyConversationIds chunks >50 IDs and cleaner.dispose() aborts in-flight subprocess cleanly', async () => {
+    // 1. 120 个会话 ID 按 <=50 分块（50 + 50 + 20）
+    const idBatches: string[][] = []
+    const ids = Array.from({ length: 120 }, (_, idx) => `ephem-${String(idx).padStart(4, '0')}`)
+    const ok = await cleanAgyConversationIds(
+      async ({ argv }) => {
+        idBatches.push(argv.slice(4))
+        return { exitCode: 0, stdout: '', stderr: '' }
+      },
+      '/usr/bin/agy',
+      ids,
+    )
+    expect(ok).toBe(true)
+    expect(idBatches.map((b) => b.length)).toEqual([50, 50, 20])
+
+    // 2. dispose() 立即中止正在执行中的子进程 signal，且不再启动后续分块
+    let inflightSignal: AbortSignal | undefined
+    let started!: () => void
+    const startedPromise = new Promise<void>((r) => {
+      started = r
+    })
+    let runCount = 0
+    const cleaner = createEphemeralConversationCleaner({
+      resolveCliPath: () => '/usr/bin/agy',
+      debounceMs: 5,
+      chunkSize: 2,
+      run: async ({ signal }) => {
+        runCount += 1
+        inflightSignal = signal
+        started()
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve()
+            return
+          }
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        return { exitCode: null, stdout: '', stderr: '' }
+      },
+    })
+    cleaner.enqueue('ephem-a001', '/tmp/home')
+    cleaner.enqueue('ephem-a002', '/tmp/home')
+    cleaner.enqueue('ephem-a003', '/tmp/home')
+    await startedPromise
+    expect(inflightSignal?.aborted).toBe(false)
+    cleaner.dispose()
+    expect(inflightSignal?.aborted).toBe(true)
+    await new Promise((r) => setTimeout(r, 25))
+    expect(runCount).toBe(1)
+  })
+
   it('createEphemeralConversationCleaner batches per-homeDir ids, serializes runs, and cancels timers on dispose', async () => {
     const calls: Array<{ argv: readonly string[]; homeDir?: string }> = []
     let activeRuns = 0
     let maxConcurrent = 0
     let releaseFirst!: () => void
-    const firstGate = new Promise<void>((r) => { releaseFirst = r })
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r
+    })
     let firstEntered!: () => void
-    const firstEnteredPromise = new Promise<void>((r) => { firstEntered = r })
+    const firstEnteredPromise = new Promise<void>((r) => {
+      firstEntered = r
+    })
 
     const cleaner = createEphemeralConversationCleaner({
       resolveCliPath: () => '/usr/local/bin/agy',
@@ -645,9 +940,13 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
         const stdout = new PassThrough()
         let terminated = false
         let resolveDone!: (outcome: { exitCode: number | null; signal: NodeJS.Signals | null }) => void
-        const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((r) => { resolveDone = r })
+        const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>((r) => {
+          resolveDone = r
+        })
         let resolveInitReq!: (req: { id: unknown; protocolVersion: unknown }) => void
-        const initRequested = new Promise<{ id: unknown; protocolVersion: unknown }>((r) => { resolveInitReq = r })
+        const initRequested = new Promise<{ id: unknown; protocolVersion: unknown }>((r) => {
+          resolveInitReq = r
+        })
         let initReq: { id: unknown; protocolVersion: unknown } | undefined
 
         let buf = ''
@@ -682,11 +981,13 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
           initRequested,
           replyInitialize: () => {
             if (!initReq || terminated) return
-            stdout.write(`${JSON.stringify({
-              jsonrpc: '2.0',
-              id: initReq.id,
-              result: { protocolVersion: initReq.protocolVersion, agentCapabilities: {} },
-            })}\n`)
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                id: initReq.id,
+                result: { protocolVersion: initReq.protocolVersion, agentCapabilities: {} },
+              })}\n`,
+            )
           },
         }
         const idx = procs.length
@@ -833,11 +1134,15 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     writeFileSync(fakeBin, '#!/bin/sh\n', { mode: 0o755 })
     const appData = join(dir, '.gemini', 'antigravity-cli')
     mkdirSync(appData, { recursive: true })
-    const sourceText = `${JSON.stringify({
-      trustedWorkspaces: ['/work'],
-      toolPermission: 'always-proceed',
-      permissions: { allow: ['mcp(dsh-tools/read)'] },
-    }, null, 2)}\n`
+    const sourceText = `${JSON.stringify(
+      {
+        trustedWorkspaces: ['/work'],
+        toolPermission: 'always-proceed',
+        permissions: { allow: ['mcp(dsh-tools/read)'] },
+      },
+      null,
+      2,
+    )}\n`
     writeFileSync(join(appData, 'settings.json'), sourceText, 'utf8')
 
     let capturedArgv: readonly string[] | undefined
@@ -882,17 +1187,25 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     mkdirSync(appData, { recursive: true })
     // 满足 hasVerifiedIsolatedSignIn：存在非空凭据文件且无 .dsh-isolation-unverified 标记
     writeFileSync(join(appData, 'antigravity-oauth-token'), '{"token":{}}', 'utf8')
-    writeFileSync(join(appData, 'settings.json'), JSON.stringify({
-      toolPermission: 'always-proceed',
-      permissions: { allow: ['mcp(dsh-tools/read)'] },
-    }), 'utf8')
+    writeFileSync(
+      join(appData, 'settings.json'),
+      JSON.stringify({
+        toolPermission: 'always-proceed',
+        permissions: { allow: ['mcp(dsh-tools/read)'] },
+      }),
+      'utf8',
+    )
 
     // 用户在 extraArgs 里给了会被 agy 覆盖掉的同名 flag（隔离账号参数追加在后面，Go flag 后者胜出）
     const decoyGemini = join(dir, 'decoy', '.gemini')
     mkdirSync(join(decoyGemini, 'antigravity-cli'), { recursive: true })
-    writeFileSync(join(decoyGemini, 'antigravity-cli', 'settings.json'), JSON.stringify({
-      permissions: { allow: ['mcp(decoy/should-not-be-used)'] },
-    }), 'utf8')
+    writeFileSync(
+      join(decoyGemini, 'antigravity-cli', 'settings.json'),
+      JSON.stringify({
+        permissions: { allow: ['mcp(decoy/should-not-be-used)'] },
+      }),
+      'utf8',
+    )
 
     let capturedArgv: readonly string[] | undefined
     const subprocess = {
@@ -905,7 +1218,14 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const manager = new AcpRuntimeManager({
       subprocess,
       readConfig: () => ({ agyCliPath: fakeBin, extraArgs: ['--gemini-dir', decoyGemini] }),
-      resolveAccount: () => ({ id: 'acc-iso', alias: 'Iso', revision: 1, system: false, home: accountDir, dir: accountDir }),
+      resolveAccount: () => ({
+        id: 'acc-iso',
+        alias: 'Iso',
+        revision: 1,
+        system: false,
+        home: accountDir,
+        dir: accountDir,
+      }),
       disableManagedAgent: true,
       checkLowIntegrity: async () => false,
     })
@@ -925,19 +1245,23 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     }
   })
 
-  it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)('runs real `agy models` and folds real per-family tiers', async () => {
-    const { runtime, killAll } = createRealSubprocessRuntime()
-    const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
-    try {
-      const families = await fetchAgyModels(cliRun, REAL_AGY_BIN!)
-      expect(families.length).toBeGreaterThan(3)
-      const neon = families.find((f) => f.id === 'gemini-4-neon')
-      const claude = families.find((f) => f.id === 'claude-sonnet-5-5')
-      expect(neon?.tiers).toEqual(expect.arrayContaining(['low', 'medium', 'high', 'xhigh']))
-      expect(claude?.tiers).toEqual(expect.arrayContaining(['low', 'medium', 'high']))
-      expect(claude?.tiers).not.toContain('xhigh')
-    } finally {
-      killAll()
-    }
-  }, 60_000)
+  it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)(
+    'runs real `agy models` and folds real per-family tiers',
+    async () => {
+      const { runtime, killAll } = createRealSubprocessRuntime()
+      const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
+      try {
+        const families = await fetchAgyModels(cliRun, REAL_AGY_BIN!)
+        expect(families.length).toBeGreaterThan(3)
+        const neon = families.find((f) => f.id === 'gemini-4-neon')
+        const claude = families.find((f) => f.id === 'claude-sonnet-5-5')
+        expect(neon?.tiers).toEqual(expect.arrayContaining(['low', 'medium', 'high', 'xhigh']))
+        expect(claude?.tiers).toEqual(expect.arrayContaining(['low', 'medium', 'high']))
+        expect(claude?.tiers).not.toContain('xhigh')
+      } finally {
+        killAll()
+      }
+    },
+    60_000,
+  )
 })

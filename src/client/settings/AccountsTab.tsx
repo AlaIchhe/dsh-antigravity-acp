@@ -1,16 +1,34 @@
 /**
- * 设置页「账号」标签：多账号卡片（切换 / 登录 / 重新登录 / 二次确认删除）、
- * 无头手动回调粘贴、已登录账号按需读取额度与官方 CLI 一键安装按钮。
+ * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.0.1` 原语 + `watchEvents` 实时同步）。
  */
+
+import {
+  Button,
+  Card,
+  CodeBlock,
+  ConfirmButton,
+  Notice,
+  Row,
+  SecretInput,
+  SettingsGroup,
+  Stack,
+  Tag,
+  TextInput,
+} from 'dsh-provider-ui'
 import React from 'react'
-import { Button, Card, CodeBlock, ConfirmButton, Notice, Tag, TextInput } from 'dsh-provider-ui'
-import type { AccountView, AccountsResult, QuotaSnapshot } from '../../shared/rpc-contract.js'
-import { createStaticTranslator } from '../i18n.js'
-import type { TranslateFn } from '../i18n.js'
+import { errorMessage } from '../../shared/guards.js'
+import type { AccountsResult, AccountView } from '../../shared/rpc-contract.js'
+import { useQuotaSnapshot } from '../hooks.js'
+import { createStaticTranslator, type TranslateFn } from '../i18n.js'
+import { QuotaDetails } from '../quota-view.js'
 import type { AntigravityClientApi } from '../remote.js'
-import { QuotaDetails, mergeQuotaUpdate } from '../quota-view.js'
 
 const DEFAULT_T = createStaticTranslator('zh')
+const SAFE_AUTH_ORIGINS = ['https://accounts.google.com/', 'https://antigravity.google/']
+
+function isSafeAuthUrl(url: string | undefined): url is string {
+  return typeof url === 'string' && SAFE_AUTH_ORIGINS.some((prefix) => url.startsWith(prefix))
+}
 
 function AccountQuotaBlock({
   api,
@@ -23,83 +41,34 @@ function AccountQuotaBlock({
   active: boolean
   t: TranslateFn
 }) {
-  const [data, setData] = React.useState<QuotaSnapshot | null>(() => api.getCachedAccountQuota(account.id))
-  const [refreshing, setRefreshing] = React.useState(false)
-  const versionRef = React.useRef(0)
-  const aliveRef = React.useRef(true)
-
-  React.useEffect(() => {
-    aliveRef.current = true
-    return () => { aliveRef.current = false }
-  }, [])
-
-  const load = React.useCallback(async (force: boolean) => {
-    const version = ++versionRef.current
-    if (force) setRefreshing(true)
-    try {
-      const value = await api.readAccountQuota(account.id, force)
-      if (aliveRef.current && version === versionRef.current) setData((prev) => mergeQuotaUpdate(prev, value))
-    } catch (error) {
-      if (aliveRef.current && version === versionRef.current) {
-        const failure: QuotaSnapshot = {
-          status: 'error',
-          updatedAt: new Date().toISOString(),
-          groups: [],
-          error: { code: 'request-failed', message: error instanceof Error ? error.message : String(error) },
-        }
-        setData((prev) => mergeQuotaUpdate(prev, failure))
-      }
-    } finally {
-      if (aliveRef.current && version === versionRef.current) setRefreshing(false)
-    }
-  }, [api, account.id])
-
-  // 订阅同账号额度更新（例如药丸刷新）与账号变更（例如原地重登换号），
-  // 并仅在账号标签可见且账号已登录时静默校验，避免切页闪烁。
-  React.useEffect(() => {
-    let alive = true
-    const cached = api.getCachedAccountQuota(account.id)
-    setData(cached)
-    const offQuota = api.subscribeAccountQuota(account.id, (next) => {
-      if (alive) setData(next)
-    })
-    const offAccount = api.subscribeAccountChanged(() => {
-      if (!alive) return
-      versionRef.current += 1
-      setRefreshing(false)
-      setData(api.getCachedAccountQuota(account.id))
-      if (active && account.ready) {
-        void load(false)
-      }
-    })
-    if (active && account.ready) {
-      void load(false)
-    }
-    return () => {
-      alive = false
-      offQuota()
-      offAccount()
-      versionRef.current += 1
-      setRefreshing(false)
-    }
-  }, [active, account.id, account.ready, api, load])
+  const { data, refreshing, refresh } = useQuotaSnapshot({
+    api,
+    accountId: account.id,
+    enabled: active && account.ready,
+  })
 
   return (
-    <div style={{ display: 'grid', gap: '6px', paddingTop: '6px', borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16))' }}>
-      <div className="dpui-row-between">
+    <Stack gap="6px">
+      <Row between>
         <span className="dpui-field-desc">
           {data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('accounts.planQuota')}
         </span>
-        <Button disabled={refreshing} onClick={() => { void load(true) }}>
+        <Button
+          size="sm"
+          disabled={refreshing}
+          onClick={() => {
+            void refresh(true)
+          }}
+        >
           {refreshing ? t('accounts.refreshing') : t('accounts.refreshQuota')}
         </Button>
-      </div>
+      </Row>
       {!account.ready && !data ? (
         <span className="dpui-field-desc">{t('accounts.notReadyQuotaHint')}</span>
       ) : (
         <QuotaDetails data={data} t={t} />
       )}
-    </div>
+    </Stack>
   )
 }
 
@@ -119,10 +88,8 @@ export function AccountsTab({
   const [callbackUrl, setCallbackUrl] = React.useState('')
   const [showRtImport, setShowRtImport] = React.useState(false)
   const [refreshTokenInput, setRefreshTokenInput] = React.useState('')
-  const [copiedState, setCopiedState] = React.useState<'idle' | 'copied' | 'failed'>('idle')
   const [installingCli, setInstallingCli] = React.useState(false)
   const aliveRef = React.useRef(true)
-  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const accountsReqRef = React.useRef(0)
   const pollInflightRef = React.useRef(false)
 
@@ -130,9 +97,22 @@ export function AccountsTab({
     aliveRef.current = true
     return () => {
       aliveRef.current = false
-      if (copyTimerRef.current !== undefined) clearTimeout(copyTimerRef.current)
     }
   }, [])
+
+  const applyAccountSnapshot = React.useCallback(
+    (next: AccountsResult) => {
+      setState(next)
+      if (next.auth.phase === 'done') {
+        setNotice({ kind: 'ok', text: next.auth.message ?? t('accounts.loginSuccess') })
+        setCallbackUrl('')
+        api.notifyAccountChanged({ invalidate: true })
+      } else if (next.auth.phase === 'failed') {
+        setNotice({ kind: 'error', text: next.auth.message ?? t('accounts.loginFailed') })
+      }
+    },
+    [api, t],
+  )
 
   const refresh = React.useCallback(async () => {
     const reqId = ++accountsReqRef.current
@@ -144,7 +124,7 @@ export function AccountsTab({
       }
     } catch (error) {
       if (aliveRef.current && reqId === accountsReqRef.current) {
-        setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+        setNotice({ kind: 'error', text: errorMessage(error) })
       }
     }
   }, [api])
@@ -154,30 +134,53 @@ export function AccountsTab({
     void refresh()
   }, [active, refresh])
 
-  // 等待浏览器授权或换码期间轮询登录状态
+  // 订阅 Host `watchEvents` 实时推送，登录完成或账号变更时立即拉取最新快照。
+  React.useEffect(() => {
+    if (!active) return
+    return api.subscribeHostEvents((event) => {
+      if (event.kind !== 'accounts-changed' && event.kind !== 'auth-changed') return
+      const reqId = ++accountsReqRef.current
+      void api.listAccounts().then(
+        (next) => {
+          if (aliveRef.current && reqId === accountsReqRef.current) {
+            applyAccountSnapshot(next)
+          }
+        },
+        () => undefined,
+      )
+    })
+  }, [active, api, applyAccountSnapshot])
+
+  // 等待浏览器授权或换码期间保留低频兜底轮询（Tab 不可见或页面隐藏时自动暂停，错误显式提示）。
   const authPhase = state?.auth.phase
   React.useEffect(() => {
+    if (!active) return
     if (authPhase !== 'preparing' && authPhase !== 'waiting' && authPhase !== 'exchanging') return
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       if (pollInflightRef.current) return
       pollInflightRef.current = true
       const reqId = ++accountsReqRef.current
-      void api.listAccounts().then((next) => {
-        if (!aliveRef.current || reqId !== accountsReqRef.current) return
-        setState(next)
-        if (next.auth.phase === 'done') {
-          setNotice({ kind: 'ok', text: next.auth.message ?? t('accounts.loginSuccess') })
-          setCallbackUrl('')
-          api.notifyAccountChanged({ invalidate: true })
-        } else if (next.auth.phase === 'failed') {
-          setNotice({ kind: 'error', text: next.auth.message ?? t('accounts.loginFailed') })
-        }
-      }).catch(() => undefined).finally(() => {
-        pollInflightRef.current = false
-      })
+      void api
+        .listAccounts()
+        .then(
+          (next) => {
+            if (aliveRef.current && reqId === accountsReqRef.current) {
+              applyAccountSnapshot(next)
+            }
+          },
+          (error) => {
+            if (aliveRef.current && reqId === accountsReqRef.current) {
+              setNotice({ kind: 'error', text: errorMessage(error) })
+            }
+          },
+        )
+        .finally(() => {
+          pollInflightRef.current = false
+        })
     }, 1_500)
     return () => clearInterval(timer)
-  }, [api, authPhase, t])
+  }, [active, api, authPhase, applyAccountSnapshot])
 
   const runAction = async (
     fn: () => Promise<AccountsResult>,
@@ -190,14 +193,18 @@ export function AccountsTab({
       accountsReqRef.current += 1
       setState(next)
       if (next.auth.phase === 'done') setCallbackUrl('')
-      if (next.message) setNotice({ kind: 'ok', text: next.message })
+      if (next.auth.phase === 'failed') {
+        setNotice({ kind: 'error', text: next.auth.message ?? next.message ?? t('accounts.loginFailed') })
+      } else if (next.message) {
+        setNotice({ kind: 'ok', text: next.message })
+      }
       if (notifyOptions !== false || next.auth.phase === 'done') {
-        const invalidate = next.auth.phase === 'done'
-          || (typeof notifyOptions === 'object' && notifyOptions.invalidate === true)
+        const invalidate =
+          next.auth.phase === 'done' || (typeof notifyOptions === 'object' && notifyOptions.invalidate === true)
         api.notifyAccountChanged({ invalidate })
       }
     } catch (error) {
-      if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      if (aliveRef.current) setNotice({ kind: 'error', text: errorMessage(error) })
     } finally {
       if (aliveRef.current) setBusy(false)
     }
@@ -212,27 +219,9 @@ export function AccountsTab({
       setNotice({ kind: 'ok', text: outcome.message })
       await refresh()
     } catch (error) {
-      if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      if (aliveRef.current) setNotice({ kind: 'error', text: errorMessage(error) })
     } finally {
       if (aliveRef.current) setInstallingCli(false)
-    }
-  }
-
-  const copyAuthUrl = (url: string) => {
-    const done = (ok: boolean) => {
-      if (!aliveRef.current) return
-      setCopiedState(ok ? 'copied' : 'failed')
-      if (copyTimerRef.current !== undefined) clearTimeout(copyTimerRef.current)
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = undefined
-        if (aliveRef.current) setCopiedState('idle')
-      }, 2_000)
-    }
-    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
-    if (clipboard && typeof clipboard.writeText === 'function') {
-      void clipboard.writeText(url).then(() => done(true), () => done(false))
-    } else {
-      done(false)
     }
   }
 
@@ -240,27 +229,31 @@ export function AccountsTab({
   const authInFlight = auth?.phase === 'preparing' || auth?.phase === 'waiting' || auth?.phase === 'exchanging'
 
   return (
-    <div style={{ display: 'grid', gap: '12px' }}>
+    <Stack gap="12px">
       {notice ? (
         <Notice kind={notice.kind}>
-          <div className="dpui-row-between">
+          <Row between>
             <span>{notice.text}</span>
             {!state && notice.kind === 'error' ? (
-              <Button onClick={() => { void refresh() }}>
+              <Button
+                size="sm"
+                onClick={() => {
+                  void refresh()
+                }}
+              >
                 {t('accounts.retry')}
               </Button>
             ) : null}
-          </div>
+          </Row>
         </Notice>
       ) : null}
 
-      <div className="dpui-row">
+      <Row gap="8px" wrap>
         <TextInput
           type="text"
-          style={{ flex: '1 1 160px', width: 'auto' }}
+          aria-label={t('accounts.newAliasLabel')}
           placeholder={t('accounts.newAliasPlaceholder')}
           value={newAlias}
-          disabled={busy || authInFlight}
           onChange={(e) => setNewAlias(e.target.value)}
         />
         <Button
@@ -269,53 +262,53 @@ export function AccountsTab({
           onClick={() => {
             const alias = newAlias.trim()
             setNewAlias('')
-            setShowRtImport(false)
             void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }))
           }}
         >
           {t('accounts.addLogin')}
         </Button>
-        <Button
-          disabled={busy || authInFlight}
-          onClick={() => setShowRtImport((open) => !open)}
-        >
+        <Button disabled={busy || authInFlight} onClick={() => setShowRtImport((prev) => !prev)}>
           {t('accounts.importRt')}
         </Button>
         {state && !state.cliInstalled ? (
-          <Button disabled={installingCli} onClick={() => { void handleInstallCli() }}>
+          <Button
+            disabled={installingCli}
+            onClick={() => {
+              void handleInstallCli()
+            }}
+          >
             {installingCli ? t('accounts.installingCli') : t('accounts.installCli')}
           </Button>
         ) : null}
-      </div>
+      </Row>
 
-      {showRtImport && !authInFlight ? (
+      {showRtImport ? (
         <Card aria-label={t('accounts.importRtTitle')}>
-          <div style={{ display: 'grid', gap: '8px' }}>
-            <strong style={{ fontSize: '12px' }}>{t('accounts.importRtTitle')}</strong>
+          <Stack gap="8px">
+            <strong className="dpui-field-label">{t('accounts.importRtTitle')}</strong>
             <span className="dpui-field-desc">{t('accounts.importRtHint')}</span>
-            <div className="dpui-row">
-              <TextInput
-                type="password"
-                autoComplete="off"
-                style={{ flex: '1 1 220px', width: 'auto' }}
+            <Row gap="8px" wrap>
+              <SecretInput
+                aria-label={t('accounts.importRtLabel')}
                 placeholder={t('accounts.importRtPlaceholder')}
+                showLabel={t('accounts.showToken')}
+                hideLabel={t('accounts.hideToken')}
                 value={refreshTokenInput}
-                disabled={busy}
                 onChange={(e) => setRefreshTokenInput(e.target.value)}
               />
               <Button
                 variant="primary"
-                disabled={!refreshTokenInput.trim() || busy || authInFlight}
+                disabled={busy || authInFlight || !refreshTokenInput.trim()}
                 onClick={() => {
                   const alias = newAlias.trim()
-                  const rt = refreshTokenInput.trim()
+                  const token = refreshTokenInput.trim()
                   void runAction(async () => {
                     const next = await api.importAccountRefreshToken({
                       mode: 'add',
                       ...(alias ? { alias } : {}),
-                      refreshToken: rt,
+                      refreshToken: token,
                     })
-                    if (aliveRef.current) {
+                    if (next.auth.phase === 'done') {
                       setNewAlias('')
                       setRefreshTokenInput('')
                       setShowRtImport(false)
@@ -335,97 +328,120 @@ export function AccountsTab({
               >
                 {t('accounts.importRtCancel')}
               </Button>
-            </div>
-          </div>
+            </Row>
+          </Stack>
         </Card>
       ) : null}
 
       {authInFlight ? (
         <Card aria-label={t('accounts.authInProgress')}>
-          <div className="dpui-row-between">
-            <strong>{auth?.message ?? t('accounts.waitingAuth')}</strong>
-            <Button onClick={() => { void runAction(() => api.cancelAccountLogin()) }}>
-              {t('accounts.cancelLogin')}
-            </Button>
-          </div>
-          {auth?.authUrl ? (
-            <div style={{ display: 'grid', gap: '8px' }}>
-              <div className="dpui-row">
-                <Button onClick={() => copyAuthUrl(auth.authUrl!)}>
-                  {copiedState === 'copied'
-                    ? t('accounts.copied')
-                    : copiedState === 'failed'
-                      ? t('accounts.copyFailed')
-                      : t('accounts.copyAuthUrl')}
-                </Button>
-                <a href={auth.authUrl} target="_blank" rel="noreferrer noopener" style={{ fontSize: '12px' }}>
-                  {t('accounts.openAuthPage')}
-                </a>
-              </div>
-              <CodeBlock>{auth.authUrl}</CodeBlock>
-              <div className="dpui-row">
-                <TextInput
-                  type="text"
-                  style={{ flex: '1 1 200px', width: 'auto' }}
-                  placeholder={t('accounts.callbackPlaceholder')}
-                  value={callbackUrl}
-                  onChange={(e) => setCallbackUrl(e.target.value)}
-                />
-                <Button
-                  variant="primary"
-                  disabled={!callbackUrl.trim() || busy}
-                  onClick={() => { void runAction(() => api.submitAccountCallback(callbackUrl.trim())) }}
+          <Stack gap="8px">
+            <Row between>
+              <strong>{auth?.message ?? t('accounts.waitingAuth')}</strong>
+              <Button
+                onClick={() => {
+                  void runAction(() => api.cancelAccountLogin())
+                }}
+              >
+                {t('accounts.cancelLogin')}
+              </Button>
+            </Row>
+            {auth?.authUrl ? (
+              <Stack gap="8px">
+                {isSafeAuthUrl(auth.authUrl) ? (
+                  <Row gap="8px">
+                    <a href={auth.authUrl} target="_blank" rel="noreferrer noopener">
+                      {t('accounts.openAuthPage')}
+                    </a>
+                  </Row>
+                ) : null}
+                <CodeBlock
+                  copyText={auth.authUrl}
+                  copyLabel={t('accounts.copyAuthUrl')}
+                  copiedLabel={t('accounts.copied')}
+                  copyFailedLabel={t('accounts.copyFailed')}
                 >
-                  {t('accounts.submitCallback')}
-                </Button>
-              </div>
-            </div>
-          ) : null}
+                  {auth.authUrl}
+                </CodeBlock>
+                <Row gap="8px" wrap>
+                  <TextInput
+                    type="text"
+                    aria-label={t('accounts.callbackLabel')}
+                    placeholder={t('accounts.callbackPlaceholder')}
+                    value={callbackUrl}
+                    onChange={(e) => setCallbackUrl(e.target.value)}
+                  />
+                  <Button
+                    variant="primary"
+                    disabled={!callbackUrl.trim() || busy}
+                    onClick={() => {
+                      void runAction(() => api.submitAccountCallback(callbackUrl.trim()))
+                    }}
+                  >
+                    {t('accounts.submitCallback')}
+                  </Button>
+                </Row>
+              </Stack>
+            ) : null}
+          </Stack>
         </Card>
       ) : null}
 
-      <div style={{ display: 'grid', gap: '10px' }}>
-        {(state?.accounts ?? []).map((account) => (
-          <Card key={account.id} as="article" active={account.active}>
-            <div className="dpui-row-between">
-              <div className="dpui-row">
-                <strong>{account.alias}</strong>
-                {account.email ? <span className="dpui-muted">{account.email}</span> : null}
-                {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
-                <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
-              </div>
-              <div className="dpui-row">
-                {!account.active ? (
-                  <Button
-                    variant="primary"
-                    disabled={busy}
-                    onClick={() => { void runAction(() => api.activateAccount(account.id), true) }}
-                  >
-                    {t('accounts.useAccount')}
-                  </Button>
-                ) : null}
-                {!account.system ? (
-                  <>
-                    <Button
-                      disabled={busy || authInFlight}
-                      onClick={() => { void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id })) }}
-                    >
-                      {t('accounts.relogin')}
-                    </Button>
-                    <ConfirmButton
-                      label={t('accounts.delete')}
-                      confirmLabel={t('accounts.confirmDelete')}
-                      disabled={busy}
-                      onConfirm={() => { void runAction(() => api.removeAccount(account.id), { invalidate: true }) }}
-                    />
-                  </>
-                ) : null}
-              </div>
-            </div>
-            <AccountQuotaBlock api={api} account={account} active={active} t={t} />
-          </Card>
-        ))}
-      </div>
-    </div>
+      <SettingsGroup title={t('accounts.groupTitle')}>
+        <Stack gap="10px">
+          {(state?.accounts ?? []).map((account) => (
+            <Card key={account.id} as="article" active={account.active}>
+              <Stack gap="8px">
+                <Row between wrap>
+                  <Row gap="8px" wrap>
+                    <strong>{account.alias}</strong>
+                    {account.email ? <span className="dpui-muted">{account.email}</span> : null}
+                    {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
+                    <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
+                  </Row>
+                  <Row gap="8px" wrap>
+                    {!account.active ? (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          void runAction(() => api.activateAccount(account.id), true)
+                        }}
+                      >
+                        {t('accounts.useAccount')}
+                      </Button>
+                    ) : null}
+                    {!account.system ? (
+                      <>
+                        <Button
+                          size="sm"
+                          disabled={busy || authInFlight}
+                          onClick={() => {
+                            void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id }))
+                          }}
+                        >
+                          {t('accounts.relogin')}
+                        </Button>
+                        <ConfirmButton
+                          size="sm"
+                          label={t('accounts.delete')}
+                          confirmLabel={t('accounts.confirmDelete')}
+                          disabled={busy}
+                          onConfirm={() => {
+                            void runAction(() => api.removeAccount(account.id), { invalidate: true })
+                          }}
+                        />
+                      </>
+                    ) : null}
+                  </Row>
+                </Row>
+                <AccountQuotaBlock api={api} account={account} active={active} t={t} />
+              </Stack>
+            </Card>
+          ))}
+        </Stack>
+      </SettingsGroup>
+    </Stack>
   )
 }

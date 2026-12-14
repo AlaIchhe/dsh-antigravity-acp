@@ -3,11 +3,25 @@
  * TransformStream 交叉连接）验证 initialize 请求构造、响应关联、
  * authenticate 参数、session/new 会话保存、超时、通知分发与关闭语义。
  */
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { AnyMessage, Stream } from '@agentclientprotocol/sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AnyMessage } from '@agentclientprotocol/sdk'
-import { ACP_JSONRPC_RESOURCE_NOT_FOUND, AgentLink, AGY_LINK_ERROR, AgentLinkError, agentStreamFromSubprocess, boundedFrameStream, isResourceNotFoundError, launchAcpAgent, officialAgentEnv } from '../src/protocol/agent-link.js'
-import type { Stream } from '@agentclientprotocol/sdk'
+import type { RequestTimerControl } from '../src/protocol/agent-link.js'
+import {
+  ACP_JSONRPC_RESOURCE_NOT_FOUND,
+  AGY_CLIENT_INFO,
+  AGY_LINK_ERROR,
+  AgentLink,
+  AgentLinkError,
+  agentStreamFromSubprocess,
+  boundedFrameStream,
+  isResourceNotFoundError,
+  launchAcpAgent,
+  officialAgentEnv,
+  readPackageVersion,
+} from '../src/protocol/agent-link.js'
 
 /** client 侧 Stream 与 fake agent 侧读写端的交叉连接。 */
 function fakePair(): {
@@ -110,10 +124,14 @@ describe('AgentLink 超时与取消', () => {
   it('写入被 backpressure 永久阻塞时，deadline 仍结束请求并封闭连接', async () => {
     const link = new AgentLink({
       stream: { writable: new WritableStream({ write: () => new Promise(() => {}) }), readable: new ReadableStream() },
-      requestTimeoutMs: 20, closeTimeoutMs: 20,
+      requestTimeoutMs: 20,
+      closeTimeoutMs: 20,
     })
     const result = await Promise.race([
-      link.request('test', {}).then(() => 'unexpected', (error: AgentLinkError) => error.code),
+      link.request('test', {}).then(
+        () => 'unexpected',
+        (error: AgentLinkError) => error.code,
+      ),
       new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 200)),
     ])
     expect(result).toBe(AGY_LINK_ERROR.REQUEST_TIMEOUT)
@@ -123,15 +141,24 @@ describe('AgentLink 超时与取消', () => {
 
   it('写入阻塞期间 abort 仍立即结束；close 不等永远不完成的底层流', async () => {
     const link = new AgentLink({
-      stream: { writable: new WritableStream({ write: () => new Promise(() => {}) }), readable: new ReadableStream({ cancel: () => new Promise(() => {}) }) },
-      requestTimeoutMs: 10_000, closeTimeoutMs: 20,
+      stream: {
+        writable: new WritableStream({ write: () => new Promise(() => {}) }),
+        readable: new ReadableStream({ cancel: () => new Promise(() => {}) }),
+      },
+      requestTimeoutMs: 10_000,
+      closeTimeoutMs: 20,
     })
     link.start()
     const controller = new AbortController()
     const pending = link.request('test', {}, { signal: controller.signal })
     controller.abort()
     await expect(pending).rejects.toMatchObject({ code: AGY_LINK_ERROR.REQUEST_TIMEOUT })
-    expect(await Promise.race([link.close().then(() => 'closed'), new Promise((resolve) => setTimeout(() => resolve('hung'), 200))])).toBe('closed')
+    expect(
+      await Promise.race([
+        link.close().then(() => 'closed'),
+        new Promise((resolve) => setTimeout(() => resolve('hung'), 200)),
+      ]),
+    ).toBe('closed')
   })
   it('握手超时触发 AGY_HANDSHAKE_TIMEOUT', async () => {
     const pair = fakePair()
@@ -208,11 +235,16 @@ describe('AgentLink v1 能力协商', () => {
     await link.initialize()
     // ACP v1 不要求声明 mcpCapabilities；把「未声明」当「不支持」会让官方
     // `agy acp` 这条路径完全不可用，因此只在明确 http:false 时拒绝。
-    const session = await link.newSession({ cwd: '/tmp', mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }] })
+    const session = await link.newSession({
+      cwd: '/tmp',
+      mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+    })
     expect(session.sessionId).toBe('s-oauthless')
     expect(methods).toEqual(['initialize', 'session/new'])
     // 能力声明的放宽只针对 MCP：图像能力未声明时仍然在发请求前拒绝。
-    await expect(link.prompt({ sessionId: 'test', prompt: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+    await expect(
+      link.prompt({ sessionId: 'test', prompt: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] }),
+    ).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
     await link.close()
   })
 
@@ -236,9 +268,26 @@ describe('AgentLink v1 能力协商', () => {
     const link = new AgentLink({ stream: pair.stream })
     link.start()
     await link.initialize()
-    await expect(link.newSession({ cwd: '/tmp', mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
-    await expect(link.resumeSession({ sessionId: 's1', cwd: '/tmp', mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
-    await expect(link.forkSession({ sessionId: 's1', cwd: '/tmp', mcpServers: [{ type: 'sse', name: 'tools', url: 'http://127.0.0.1:1/sse', headers: [] }] })).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+    await expect(
+      link.newSession({
+        cwd: '/tmp',
+        mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+      }),
+    ).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+    await expect(
+      link.resumeSession({
+        sessionId: 's1',
+        cwd: '/tmp',
+        mcpServers: [{ type: 'http', name: 'tools', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+      }),
+    ).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+    await expect(
+      link.forkSession({
+        sessionId: 's1',
+        cwd: '/tmp',
+        mcpServers: [{ type: 'sse', name: 'tools', url: 'http://127.0.0.1:1/sse', headers: [] }],
+      }),
+    ).rejects.toMatchObject({ code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
     expect(methods).toEqual(['initialize'])
     await link.close()
   })
@@ -268,9 +317,15 @@ describe('AgentLink v1 能力协商', () => {
     link.start()
     await link.initialize()
     const httpServer = [{ type: 'http' as const, name: 'dsh-tools', url: 'http://127.0.0.1:1/mcp', headers: [] }]
-    await expect(link.newSession({ cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({ sessionId: 'session/new-ok' })
-    await expect(link.resumeSession({ sessionId: 's1', cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({ sessionId: 'session/resume-ok' })
-    await expect(link.forkSession({ sessionId: 's1', cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({ sessionId: 'session/fork-ok' })
+    await expect(link.newSession({ cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({
+      sessionId: 'session/new-ok',
+    })
+    await expect(link.resumeSession({ sessionId: 's1', cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({
+      sessionId: 'session/resume-ok',
+    })
+    await expect(link.forkSession({ sessionId: 's1', cwd: '/tmp', mcpServers: httpServer })).resolves.toMatchObject({
+      sessionId: 'session/fork-ok',
+    })
     expect(methods).toEqual(['initialize', 'session/new', 'session/resume', 'session/fork'])
     await link.close()
   })
@@ -285,7 +340,10 @@ describe('AgentLink 事件与会话', () => {
         await pair.agentOut.write({
           jsonrpc: '2.0',
           method: 'session/update',
-          params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } } },
+          params: {
+            sessionId: 's1',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } },
+          },
         })
       }
     })
@@ -345,7 +403,11 @@ describe('AgentLink 事件与会话', () => {
     const link = new AgentLink({
       stream: pair.stream,
       requestTimeoutMs: 2_000,
-      handlers: { onProtocolViolation: () => { throw new Error('写日志失败') } },
+      handlers: {
+        onProtocolViolation: () => {
+          throw new Error('写日志失败')
+        },
+      },
     })
     link.start()
     await link.initialize()
@@ -408,7 +470,11 @@ describe('AgentLink 事件与会话', () => {
           jsonrpc: '2.0',
           id: 'perm-1',
           method: 'session/request_permission',
-          params: { sessionId: 's1', toolCall: { toolCallId: 't1' }, options: [{ optionId: 'opt-1', name: 'Allow', kind: 'allow_once' }] },
+          params: {
+            sessionId: 's1',
+            toolCall: { toolCallId: 't1' },
+            options: [{ optionId: 'opt-1', name: 'Allow', kind: 'allow_once' }],
+          },
         })
       } else if (message.method === 'session/prompt') {
         await reply({ jsonrpc: '2.0', id: message.id!, result: { stopReason: 'end_turn' } })
@@ -472,9 +538,18 @@ describe('AgentLink 关闭语义', () => {
   })
 
   it('agentStreamFromSubprocess 在 stdio 不完整时抛 AGY_LAUNCH_FAILED', () => {
-    expect(() => agentStreamFromSubprocess({ stdin: undefined, stdout: undefined, stderr: undefined, control: undefined, collected: {}, done: Promise.resolve({ exitCode: 0, signal: null }), terminate: () => undefined, waitForExit: async () => true } as never)).toThrowError(
-      expect.objectContaining({ code: AGY_LINK_ERROR.LAUNCH_FAILED }),
-    )
+    expect(() =>
+      agentStreamFromSubprocess({
+        stdin: undefined,
+        stdout: undefined,
+        stderr: undefined,
+        control: undefined,
+        collected: {},
+        done: Promise.resolve({ exitCode: 0, signal: null }),
+        terminate: () => undefined,
+        waitForExit: async () => true,
+      } as never),
+    ).toThrowError(expect.objectContaining({ code: AGY_LINK_ERROR.LAUNCH_FAILED }))
   })
 })
 
@@ -554,7 +629,12 @@ describe('launchAcpAgent', () => {
     const subprocess = {
       spawn: (spec: unknown) => {
         specs.push(spec)
-        return { stdin: {}, stdout: {}, collected: { stderr: { readFrom: () => ({ text: '' }) } }, terminate: () => undefined }
+        return {
+          stdin: {},
+          stdout: {},
+          collected: { stderr: { readFrom: () => ({ text: '' }) } },
+          terminate: () => undefined,
+        }
       },
     }
     launchAcpAgent(subprocess as never, {
@@ -575,11 +655,13 @@ describe('launchAcpAgent', () => {
         return { stdin: {}, stdout: {}, terminate: () => undefined }
       },
     }
-    expect(() => launchAcpAgent(subprocess as never, {
-      executable: process.platform === 'win32' ? 'D:\\cache\\agy_acp_server.exe' : '/cache/agy_acp_server.exe',
-      tmpDir: 'D:\\tmp\\agy',
-      proxy: { url: 'ftp://127.0.0.1:21' },
-    })).toThrow()
+    expect(() =>
+      launchAcpAgent(subprocess as never, {
+        executable: process.platform === 'win32' ? 'D:\\cache\\agy_acp_server.exe' : '/cache/agy_acp_server.exe',
+        tmpDir: 'D:\\tmp\\agy',
+        proxy: { url: 'ftp://127.0.0.1:21' },
+      }),
+    ).toThrow()
     expect(spawned).toBe(false)
   })
 })
@@ -597,7 +679,11 @@ describe('AgentLink 请求写出失败', () => {
           throw new Error('pipe broken')
         },
       }),
-      readable: new ReadableStream<AnyMessage>({ start() { /* 永不产出 */ } }),
+      readable: new ReadableStream<AnyMessage>({
+        start() {
+          /* 永不产出 */
+        },
+      }),
     }
     const link = new AgentLink({ stream, requestTimeoutMs: 30 })
     link.start()
@@ -641,7 +727,10 @@ describe('ACP 单帧上限', () => {
 
   it('单个 chunk 就超限时按协议违规报错，而不是无界缓冲', async () => {
     const stream = boundedFrameStream(sourceOf(encode('x'.repeat(12))), 8)
-    const failure = await stream.getReader().read().catch((cause: unknown) => cause)
+    const failure = await stream
+      .getReader()
+      .read()
+      .catch((cause: unknown) => cause)
     expect(failure).toBeInstanceOf(AgentLinkError)
     expect((failure as AgentLinkError).code).toBe(AGY_LINK_ERROR.PROTOCOL_VIOLATION)
     expect((failure as Error).message).toContain('单帧超过上限')
@@ -659,7 +748,9 @@ describe('ACP 单帧上限', () => {
 describe('AgentLink 活跃续期超时（onTimerControl）', () => {
   it('touch 续期与 pause/resume 暂停能让长耗时请求超过初始 timeoutMs 仍正常返回', async () => {
     let resolveServer!: () => void
-    const serverReady = new Promise<void>((r) => { resolveServer = r })
+    const serverReady = new Promise<void>((r) => {
+      resolveServer = r
+    })
     let reqId: number | string | null | undefined
     let respond!: (value: unknown) => void
     const stream: Stream = {
@@ -685,10 +776,16 @@ describe('AgentLink 活跃续期超时（onTimerControl）', () => {
     link.start()
     try {
       let control: { touch(): void; pause(): void; resume(): void } | undefined
-      const pending = link.request<{ stopReason: string }>('session/prompt', {}, {
-        timeoutMs: 60,
-        onTimerControl: (c) => { control = c },
-      })
+      const pending = link.request<{ stopReason: string }>(
+        'session/prompt',
+        {},
+        {
+          timeoutMs: 60,
+          onTimerControl: (c) => {
+            control = c
+          },
+        },
+      )
       await serverReady
       expect(control).toBeDefined()
 
@@ -712,17 +809,31 @@ describe('AgentLink 活跃续期超时（onTimerControl）', () => {
 
   it('无活动且未暂停时仍在 timeoutMs 后报 AGY_REQUEST_TIMEOUT', async () => {
     const stream: Stream = {
-      writable: new WritableStream<AnyMessage>({ write() { /* keep open */ } }),
-      readable: new ReadableStream<AnyMessage>({ start() { /* silent */ } }),
+      writable: new WritableStream<AnyMessage>({
+        write() {
+          /* keep open */
+        },
+      }),
+      readable: new ReadableStream<AnyMessage>({
+        start() {
+          /* silent */
+        },
+      }),
     }
     const link = new AgentLink({ stream, requestTimeoutMs: 40 })
     link.start()
     try {
       let control: { touch(): void; pause(): void; resume(): void } | undefined
-      const pending = link.request('session/prompt', {}, {
-        timeoutMs: 40,
-        onTimerControl: (c) => { control = c },
-      })
+      const pending = link.request(
+        'session/prompt',
+        {},
+        {
+          timeoutMs: 40,
+          onTimerControl: (c) => {
+            control = c
+          },
+        },
+      )
       control!.pause()
       await new Promise((r) => setTimeout(r, 60))
       control!.resume()
@@ -846,6 +957,233 @@ describe('AgentLink 活跃续期超时（onTimerControl）', () => {
       expect(link.closed).toBe(false)
     } finally {
       await link.close()
+    }
+  })
+})
+
+describe('AgentLink AsyncDisposable 与定时器清理加固', () => {
+  it('[Symbol.asyncDispose]() 支持 await using 自动关闭链路并拒绝在途请求', async () => {
+    const pair = fakePair()
+    pumpAgent(pair, async (message, reply) => {
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
+      }
+    })
+
+    let capturedLink: AgentLink | undefined
+    let inflight!: Promise<unknown>
+    {
+      await using link = new AgentLink({ stream: pair.stream })
+      capturedLink = link
+      link.start()
+      await link.initialize()
+      inflight = link.request('session/list', {})
+      void inflight.catch(() => undefined)
+      expect(link.closed).toBe(false)
+    }
+
+    expect(capturedLink?.closed).toBe(true)
+    await expect(inflight).rejects.toMatchObject({ code: AGY_LINK_ERROR.LINK_CLOSED })
+    // 再次显式调用 [Symbol.asyncDispose] 或 close 保持幂等
+    await capturedLink?.[Symbol.asyncDispose]()
+    await capturedLink?.close()
+  })
+
+  it('pause/resume/touch 定时器在 close 时全部清理，关闭后再调用控制器不会泄漏新定时器', async () => {
+    vi.useFakeTimers()
+    const pair = fakePair()
+    pumpAgent(pair, () => undefined)
+    const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 5_000, closeTimeoutMs: 100 })
+    link.start()
+
+    let control: RequestTimerControl | undefined
+    const pending = link.request(
+      'session/prompt',
+      {},
+      {
+        timeoutMs: 5_000,
+        onTimerControl: (c) => {
+          control = c
+        },
+      },
+    )
+    void pending.catch(() => undefined)
+
+    expect(control).toBeDefined()
+    expect(vi.getTimerCount()).toBe(1)
+
+    // touch 重置定时器，维持单一活跃定时器
+    control!.touch()
+    expect(vi.getTimerCount()).toBe(1)
+
+    // pause 清除定时器；暂停期间 touch 不重新挂载定时器
+    control!.pause()
+    expect(vi.getTimerCount()).toBe(0)
+    control!.touch()
+    expect(vi.getTimerCount()).toBe(0)
+
+    // resume 重新挂载定时器
+    control!.resume()
+    expect(vi.getTimerCount()).toBe(1)
+
+    // close 立刻清理在途定时器与关闭超时定时器，且关闭后再次 touch/resume 不泄漏定时器
+    await link.close()
+    await expect(pending).rejects.toMatchObject({ code: AGY_LINK_ERROR.LINK_CLOSED })
+    expect(vi.getTimerCount()).toBe(0)
+
+    control!.resume()
+    control!.touch()
+    control!.pause()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('pause 状态下 close 不遗留定时器，且请求定时器均调用 unref()', async () => {
+    const unrefSpy = vi.fn()
+    const realSetTimeout = globalThis.setTimeout
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      const handle = realSetTimeout(fn, ms, ...args)
+      const origUnref = handle.unref?.bind(handle)
+      handle.unref = () => {
+        unrefSpy()
+        return origUnref ? origUnref() : handle
+      }
+      return handle
+    }) as typeof setTimeout)
+
+    try {
+      const pair = fakePair()
+      pumpAgent(pair, () => undefined)
+      const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 10_000, closeTimeoutMs: 50 })
+      link.start()
+
+      let control: RequestTimerControl | undefined
+      const pending = link.request(
+        'session/prompt',
+        {},
+        {
+          onTimerControl: (c) => {
+            control = c
+          },
+        },
+      )
+      void pending.catch(() => undefined)
+      control!.touch()
+      control!.pause()
+      await link.close()
+      await expect(pending).rejects.toMatchObject({ code: AGY_LINK_ERROR.LINK_CLOSED })
+      // 初始定时 + touch 重置 + closeBounded 兜底定时均调用了 unref()
+      expect(unrefSpy).toHaveBeenCalledTimes(3)
+    } finally {
+      setTimeoutSpy.mockRestore()
+    }
+  })
+
+  it('onTimerControl 同步抛错时立即清理 pending 与定时器，不误关共享链路', async () => {
+    vi.useFakeTimers()
+    const pair = fakePair()
+    pumpAgent(pair, async (message, reply) => {
+      if (message.method === 'session/list') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { sessions: ['ok'] } })
+      }
+    })
+    const link = new AgentLink({ stream: pair.stream, requestTimeoutMs: 5_000 })
+    link.start()
+
+    await expect(
+      link.request(
+        'session/prompt',
+        {},
+        {
+          onTimerControl: () => {
+            throw new Error('timer hook failed')
+          },
+        },
+      ),
+    ).rejects.toThrow('timer hook failed')
+
+    expect(vi.getTimerCount()).toBe(0)
+    expect(link.closed).toBe(false)
+
+    // 链路依然健康，后续请求正常完成
+    await expect(link.request('session/list', {})).resolves.toEqual({ sessions: ['ok'] })
+    await link.close()
+  })
+
+  it('非对象 JSON 帧（null / 原始值 / 数组）由 isRecord 拦截留痕，不崩溃也不关闭链路', async () => {
+    const pair = fakePair()
+    const violations: string[] = []
+    pumpAgent(pair, async (message, reply) => {
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
+        await pair.agentOut.write(null as unknown as AnyMessage)
+        await pair.agentOut.write('not-an-object' as unknown as AnyMessage)
+        await pair.agentOut.write([1, 2, 3] as unknown as AnyMessage)
+      } else if (message.method === 'session/list') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { sessions: [] } })
+      }
+    })
+    const link = new AgentLink({
+      stream: pair.stream,
+      handlers: { onProtocolViolation: (detail) => void violations.push(detail) },
+    })
+    link.start()
+    try {
+      await link.initialize()
+      await expect(link.request('session/list', {})).resolves.toEqual({ sessions: [] })
+      expect(link.closed).toBe(false)
+      await vi.waitFor(() => expect(violations).toHaveLength(3))
+    } finally {
+      await link.close()
+    }
+  })
+
+  it('launchAcpAgent 在提供 homeDir 时自动隔离文件凭据，未提供 homeDir 时仍支持显式 forceFileTokenStorage', () => {
+    const specs: Array<{ env: Record<string, string | undefined> }> = []
+    const subprocess = {
+      spawn: (spec: { env: Record<string, string | undefined> }) => {
+        specs.push(spec)
+        return { stdin: {}, stdout: {}, collected: {}, terminate: () => undefined }
+      },
+    }
+    const exe = process.platform === 'win32' ? 'D:\\cache\\agy_acp_server.exe' : '/cache/agy_acp_server.exe'
+    launchAcpAgent(subprocess as never, {
+      executable: exe,
+      tmpDir: '/tmp/agy',
+      homeDir: '/accounts/acc-1',
+      forceFileTokenStorage: true,
+    })
+    launchAcpAgent(subprocess as never, {
+      executable: exe,
+      tmpDir: '/tmp/agy',
+      forceFileTokenStorage: true,
+    })
+    expect(specs[0]?.env.HOME).toBe('/accounts/acc-1')
+    expect(specs[0]?.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+    expect(specs[1]?.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+    expect(specs[1]?.env.ANTIGRAVITY_GEMINI_DIR).toBeUndefined()
+  })
+
+  it('readPackageVersion 缓存包版本且与 AGY_CLIENT_INFO.version 一致', () => {
+    const first = readPackageVersion()
+    const second = readPackageVersion()
+    expect(first).toBe(second)
+    expect(first.length).toBeGreaterThan(0)
+    expect(AGY_CLIENT_INFO.version).toBe(first)
+  })
+
+  it('src/protocol/ 模块无任何 ../bridge/ 反向依赖且按模块清晰拆分', () => {
+    const protocolDir = fileURLToPath(new URL('../src/protocol', import.meta.url))
+    const files = readdirSync(protocolDir)
+      .filter((name) => name.endsWith('.ts'))
+      .sort()
+    expect(files).toEqual(['acp-types.ts', 'agent-link.ts', 'agent-stream.ts'])
+    for (const file of files) {
+      const source = readFileSync(join(protocolDir, file), 'utf8')
+      expect(source, `${file} 不应依赖 ../bridge/`).not.toMatch(/['"]\.\.\/bridge\//)
     }
   })
 })

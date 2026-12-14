@@ -51,10 +51,7 @@ export function stripModelTierSuffix(modelId: string): string {
 /**
  * 为设置页模型列表推导展示分组（与额度池解耦，按主前缀动态归类）。
  */
-export function modelDisplayGroup(
-  id: string | undefined | null,
-  fallbackName = '其它',
-): ModelDisplayGroup {
+export function modelDisplayGroup(id: string | undefined | null, fallbackName = '其它'): ModelDisplayGroup {
   const trimmed = id?.trim()
   if (!trimmed) return { key: 'other', name: fallbackName }
   const lower = trimmed.toLowerCase()
@@ -126,9 +123,7 @@ export function groupedQuotas(
     const name = group.name?.trim() || fallbackOtherName
     const key = (id ?? name).toLowerCase()
     const buckets = Array.isArray(group.buckets) ? group.buckets : []
-    const models = Array.isArray(group.models)
-      ? group.models.map((m) => m.trim()).filter(Boolean)
-      : []
+    const models = Array.isArray(group.models) ? group.models.map((m) => m.trim()).filter(Boolean) : []
 
     const existing = entries.get(key)
     if (existing) {

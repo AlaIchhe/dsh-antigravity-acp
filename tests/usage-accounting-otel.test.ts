@@ -2,10 +2,11 @@
  * 路线 1（OTel `/v1/traces` 异步校准 + 跨 Turn 前缀增量对账）专项单元测试。
  */
 import { mkdtempSync, rmSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import { afterEach, describe, expect, it } from 'vitest'
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import {
   createAssistantMessage,
   createToolResultMessage,
@@ -13,16 +14,17 @@ import {
   ReasoningEffortId,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import { afterEach, describe, expect, it } from 'vitest'
 import { McpToolBridge } from '../src/bridge/mcp-bridge.js'
+import type { OtelUsageSample } from '../src/bridge/otel-receiver.js'
 import {
   buildOtelSubprocessEnv,
   matchesOtelToken,
   OTEL_AUTH_HEADER,
+  OTEL_MAX_BODY_BYTES,
   OTEL_TRACES_PATH,
   parseOtlpTracesPayload,
 } from '../src/bridge/otel-receiver.js'
-import type { OtelUsageSample } from '../src/bridge/otel-receiver.js'
 import type { AgentLink } from '../src/protocol/agent-link.js'
 import { buildSubprocessEnv } from '../src/runtime/process-env.js'
 import { PERSISTED_CACHE_WARM_TTL_MS, SessionCoordinator } from '../src/session/session-coordinator.js'
@@ -38,11 +40,13 @@ import {
 import { createFileSessionStore, readSessionMap } from '../src/session/session-store.js'
 import { SessionUsageMemory, TurnUsageAccounting } from '../src/session/usage-accounting.js'
 
-function makeOtlpPayload(spans: Array<{
-  name?: string
-  startTimeUnixNano?: string
-  attributes: Array<{ key: string; value: Record<string, unknown> }>
-}>) {
+function makeOtlpPayload(
+  spans: Array<{
+    name?: string
+    startTimeUnixNano?: string
+    attributes: Array<{ key: string; value: Record<string, unknown> }>
+  }>,
+) {
   return {
     resourceSpans: [
       {
@@ -173,9 +177,19 @@ describe('OTel receiver & McpToolBridge /v1/traces integration', () => {
     const unsub = bridge.onOtelUsage((s) => received.push(s))
 
     const url = `${otel!.endpoint}${OTEL_TRACES_PATH}`
-    const body = JSON.stringify(makeOtlpPayload([
-      makeUsageSpan({ sessionId: 's-live', executionId: 'e-1', generatorIndex: 0, input: 1000, cacheRead: 9000, output: 150, thinking: 80 }),
-    ]))
+    const body = JSON.stringify(
+      makeOtlpPayload([
+        makeUsageSpan({
+          sessionId: 's-live',
+          executionId: 'e-1',
+          generatorIndex: 0,
+          input: 1000,
+          cacheRead: 9000,
+          output: 150,
+          thinking: 80,
+        }),
+      ]),
+    )
 
     // 405 on GET
     const getRes = await fetch(url, { method: 'GET' })
@@ -211,6 +225,145 @@ describe('OTel receiver & McpToolBridge /v1/traces integration', () => {
 
     unsub()
   })
+
+  it('rejects unauthorized token (401), gzip bomb & oversized body (413), and slow/hung POST body (408) asynchronously', async () => {
+    const bridge = new McpToolBridge({ otelBodyTimeoutMs: 60 })
+    bridges.push(bridge)
+    await bridge.start()
+
+    const otel = bridge.otelConfig!
+    const received: OtelUsageSample[] = []
+    const unsub = bridge.onOtelUsage((s) => received.push(s))
+    const url = `${otel.endpoint}${OTEL_TRACES_PATH}`
+
+    // 1. Wrong token rejected with 401
+    const wrongTokRes = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [OTEL_AUTH_HEADER]: 'wrong-token' },
+      body: '{}',
+    })
+    expect(wrongTokRes.status).toBe(401)
+
+    // 2. Gzip bomb (small compressed body, decompressed > OTEL_MAX_BODY_BYTES) rejected with 413
+    const gzipBomb = gzipSync(Buffer.alloc(OTEL_MAX_BODY_BYTES + 128 * 1024))
+    expect(gzipBomb.byteLength).toBeLessThan(64 * 1024)
+    const bombRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+        [OTEL_AUTH_HEADER]: otel.token,
+      },
+      body: gzipBomb,
+    })
+    expect(bombRes.status).toBe(413)
+
+    // 3. Oversized raw body (> OTEL_MAX_BODY_BYTES) rejected with 413 via streaming chunked upload
+    const oversizedStatus = await new Promise<number>((resolve, reject) => {
+      const target = new URL(url)
+      const req = httpRequest(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: target.pathname,
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+            [OTEL_AUTH_HEADER]: otel.token,
+          },
+        },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+        },
+      )
+      req.on('error', (err) => {
+        // Ignore EPIPE/ECONNRESET if server closed early after replying 413
+        if ((err as NodeJS.ErrnoException).code === 'EPIPE' || (err as NodeJS.ErrnoException).code === 'ECONNRESET')
+          return
+        reject(err)
+      })
+      const chunk = Buffer.alloc(512 * 1024, 0x20)
+      for (let i = 0; i < 5; i += 1) {
+        if (req.destroyed) break
+        req.write(chunk)
+      }
+      if (!req.destroyed) req.end()
+    })
+    expect(oversizedStatus).toBe(413)
+
+    // 4. Slow/hung POST body times out cleanly with 408 without hanging server
+    const slowStatus = await new Promise<number>((resolve, reject) => {
+      const target = new URL(url)
+      const req = httpRequest(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: target.pathname,
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+            [OTEL_AUTH_HEADER]: otel.token,
+          },
+        },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+          req.destroy()
+        },
+      )
+      req.on('error', (err) => {
+        if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') return
+        reject(err)
+      })
+      req.write('{"partial":')
+      // Intentionally never call req.end() to simulate hung sender
+    })
+    expect(slowStatus).toBe(408)
+
+    // 5. Malformed gzip is silently ignored (200 {}), and valid async gzipped OTel POST still succeeds afterwards
+    const badGzRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+        [OTEL_AUTH_HEADER]: otel.token,
+      },
+      body: Buffer.from('not-valid-gzip-bytes'),
+    })
+    expect(badGzRes.status).toBe(200)
+    expect(received).toHaveLength(0)
+
+    const validPayload = JSON.stringify(
+      makeOtlpPayload([
+        makeUsageSpan({
+          sessionId: 's-async-gz',
+          executionId: 'e-gz',
+          generatorIndex: 0,
+          input: 320,
+          cacheRead: 1200,
+          output: 64,
+        }),
+      ]),
+    )
+    const okGzRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+        [OTEL_AUTH_HEADER]: otel.token,
+      },
+      body: gzipSync(Buffer.from(validPayload, 'utf8')),
+    })
+    expect(okGzRes.status).toBe(200)
+    expect(received).toHaveLength(1)
+    expect(received[0]?.sessionId).toBe('s-async-gz')
+    expect(received[0]?.inputTokens).toBe(320)
+
+    unsub()
+  })
 })
 
 describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
@@ -231,10 +384,19 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
     expect(s0).toMatchObject({ inputTokens: 10_769, cacheReadTokens: 0, outputTokens: 0, totalTokens: 10_769 })
 
     // OTel for Step 0 arrives during tool execution
-    expect(acc.noteOtelUsage({
-      sessionId: sid, executionId: 'exec-1', generatorIndex: 0, responseId: 'r0',
-      inputTokens: 10_568, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 201, reasoningTokens: 162,
-    })).toBe(true)
+    expect(
+      acc.noteOtelUsage({
+        sessionId: sid,
+        executionId: 'exec-1',
+        generatorIndex: 0,
+        responseId: 'r0',
+        inputTokens: 10_568,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 201,
+        reasoningTokens: 162,
+      }),
+    ).toBe(true)
 
     // Step 1: OTel for Step 1 not arrived yet, calibrated by Step 0 OTel
     acc.noteObservedUsed(10_875)
@@ -244,10 +406,19 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
     expect(s1.cacheReadTokens).toBeGreaterThan(10_000)
 
     // OTel for Step 1 arrives before final step
-    expect(acc.noteOtelUsage({
-      sessionId: sid, executionId: 'exec-1', generatorIndex: 1, responseId: 'r1',
-      inputTokens: 2_292, cacheReadTokens: 8_511, cacheWriteTokens: 0, outputTokens: 72, reasoningTokens: 33,
-    })).toBe(true)
+    expect(
+      acc.noteOtelUsage({
+        sessionId: sid,
+        executionId: 'exec-1',
+        generatorIndex: 1,
+        responseId: 'r1',
+        inputTokens: 2_292,
+        cacheReadTokens: 8_511,
+        cacheWriteTokens: 0,
+        outputTokens: 72,
+        reasoningTokens: 33,
+      }),
+    ).toBe(true)
 
     // Step 2 (final): PromptResponse.usage arrives at 0ms
     acc.noteObservedUsed(10_984)
@@ -304,8 +475,14 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
 
     // OTel for Step 0 arrives: cache had actually expired (in=99k, cr=0, out=1k)!
     acc.noteOtelUsage({
-      sessionId: sid, executionId: 'e-exp', generatorIndex: 0, responseId: 'r0',
-      inputTokens: 99_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000,
+      sessionId: sid,
+      executionId: 'e-exp',
+      generatorIndex: 0,
+      responseId: 'r0',
+      inputTokens: 99_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 1_000,
     })
 
     // Step 1 (now warm again, real ~99k cr, 6k in): self-heals cumulative drift from Step 0
@@ -316,7 +493,7 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
     const hitAfter1 = cumCRAfter1 / (cumInAfter1 + cumCRAfter1)
     // True cumulative through step 1: in ~ 105k, cr ~ 99k -> hit ~ 48.5%
     expect(hitAfter1).toBeGreaterThan(0.47)
-    expect(hitAfter1).toBeLessThan(0.50)
+    expect(hitAfter1).toBeLessThan(0.5)
 
     // Step 2 arrives BEFORE OTel[1]: must NOT double-compensate Step 0's drift!
     acc.noteObservedUsed(110_000)
@@ -339,8 +516,15 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
     turn1.noteObservedUsed(50_000)
     const t1s0 = turn1.emitIntermediateStep()!
     turn1.noteOtelUsage({
-      sessionId: sid, executionId: 'exec-1', generatorIndex: 0, responseId: 't1-r0',
-      inputTokens: 5_000, cacheReadTokens: 0, cacheWriteTokens: 44_500, outputTokens: 500, startTimeMs: 10_100,
+      sessionId: sid,
+      executionId: 'exec-1',
+      generatorIndex: 0,
+      responseId: 't1-r0',
+      inputTokens: 5_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 44_500,
+      outputTokens: 500,
+      startTimeMs: 10_100,
     })
     turn1.noteObservedUsed(52_000)
     const t1s1 = turn1.emitIntermediateStep()!
@@ -357,15 +541,29 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
 
     // Late span from Turn 1 (exec-1) arrives during Turn 2 -> MUST be rejected by turn2
     const acceptedLate = turn2.noteOtelUsage({
-      sessionId: sid, executionId: 'exec-1', generatorIndex: 2, responseId: 't1-r2',
-      inputTokens: 1_000, cacheReadTokens: 50_000, cacheWriteTokens: 0, outputTokens: 300, startTimeMs: 15_000,
+      sessionId: sid,
+      executionId: 'exec-1',
+      generatorIndex: 2,
+      responseId: 't1-r2',
+      inputTokens: 1_000,
+      cacheReadTokens: 50_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+      startTimeMs: 15_000,
     })
     expect(acceptedLate).toBe(false)
 
     // Genuine Turn 2 span (exec-2) -> accepted
     const acceptedNew = turn2.noteOtelUsage({
-      sessionId: sid, executionId: 'exec-2', generatorIndex: 0, responseId: 't2-r0',
-      inputTokens: 1_500, cacheReadTokens: 51_000, cacheWriteTokens: 0, outputTokens: 200, startTimeMs: 20_100,
+      sessionId: sid,
+      executionId: 'exec-2',
+      generatorIndex: 0,
+      responseId: 't2-r0',
+      inputTokens: 1_500,
+      cacheReadTokens: 51_000,
+      cacheWriteTokens: 0,
+      outputTokens: 200,
+      startTimeMs: 20_100,
     })
     expect(acceptedNew).toBe(true)
   })
@@ -436,34 +634,58 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
       messages: [u1],
     }
     const cont = new ContinuationState(step1Opts)
-    const call1 = { type: 'tool-call' as const, id: ToolCallId('dsh-tools-1'), name: 'mcp__probe__ping', arguments: '{"text":"a"}' }
+    const call1 = {
+      type: 'tool-call' as const,
+      id: ToolCallId('dsh-tools-1'),
+      name: 'mcp__probe__ping',
+      arguments: '{"text":"a"}',
+    }
     cont.emitted(call1)
 
     const nextMessages = [
       u1,
       createAssistantMessage({ content: [call1], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } }),
-      createToolResultMessage({ callId: ToolCallId('dsh-tools-1'), content: [{ type: 'text', text: 'pong:a' }], isError: false }),
+      createToolResultMessage({
+        callId: ToolCallId('dsh-tools-1'),
+        content: [{ type: 'text', text: 'pong:a' }],
+        isError: false,
+      }),
     ]
 
     // Cold-start catalog updates default effort from medium -> high between Step 1 and Step 2
-    expect(cont.accepts({
-      ...step1Opts,
-      reasoningEffort: ReasoningEffortId('high'),
-      messages: nextMessages,
-    }, 1)).toBe(true)
+    expect(
+      cont.accepts(
+        {
+          ...step1Opts,
+          reasoningEffort: ReasoningEffortId('high'),
+          messages: nextMessages,
+        },
+        1,
+      ),
+    ).toBe(true)
 
     // Changing model or system mid-turn must still be rejected
-    expect(cont.accepts({
-      ...step1Opts,
-      model: 'claude-opus-5-5',
-      reasoningEffort: ReasoningEffortId('high'),
-      messages: nextMessages,
-    }, 1)).toBe(false)
-    expect(cont.accepts({
-      ...step1Opts,
-      system: 'changed-system',
-      messages: nextMessages,
-    }, 1)).toBe(false)
+    expect(
+      cont.accepts(
+        {
+          ...step1Opts,
+          model: 'claude-opus-5-5',
+          reasoningEffort: ReasoningEffortId('high'),
+          messages: nextMessages,
+        },
+        1,
+      ),
+    ).toBe(false)
+    expect(
+      cont.accepts(
+        {
+          ...step1Opts,
+          system: 'changed-system',
+          messages: nextMessages,
+        },
+        1,
+      ),
+    ).toBe(false)
   })
 
   it('persists lastContextTokens in sessions.json and restores it on resume/fork only within warm TTL', async () => {
@@ -555,33 +777,117 @@ describe('TurnUsageAccounting & SessionUsageMemory (Route 1)', () => {
     })
 
     // 前轮单步晚到 span（generatorIndex === 0，startTimeMs 早于本轮启动 5s）必须被拒绝，不能劫持 #executionId
-    expect(accounting.noteOtelUsage({
-      sessionId: 'sid-1',
-      executionId: 'exec-prior-1',
-      generatorIndex: 0,
-      responseId: 'resp-prior',
-      startTimeMs: now - 5_000,
-      inputTokens: 1_000,
-      outputTokens: 50,
-      reasoningTokens: 0,
-      cacheReadTokens: 8_000,
-      cacheWriteTokens: 0,
-    })).toBe(false)
+    expect(
+      accounting.noteOtelUsage({
+        sessionId: 'sid-1',
+        executionId: 'exec-prior-1',
+        generatorIndex: 0,
+        responseId: 'resp-prior',
+        startTimeMs: now - 5_000,
+        inputTokens: 1_000,
+        outputTokens: 50,
+        reasoningTokens: 0,
+        cacheReadTokens: 8_000,
+        cacheWriteTokens: 0,
+      }),
+    ).toBe(false)
     expect(bound).toEqual([])
 
     // 本轮真实 span（exec-curr-2）仍能正常绑定并计入
-    expect(accounting.noteOtelUsage({
-      sessionId: 'sid-1',
-      executionId: 'exec-curr-2',
-      generatorIndex: 0,
-      responseId: 'resp-curr',
-      startTimeMs: now + 100,
-      inputTokens: 200,
-      outputTokens: 80,
-      reasoningTokens: 20,
-      cacheReadTokens: 12_000,
-      cacheWriteTokens: 0,
-    })).toBe(true)
+    expect(
+      accounting.noteOtelUsage({
+        sessionId: 'sid-1',
+        executionId: 'exec-curr-2',
+        generatorIndex: 0,
+        responseId: 'resp-curr',
+        startTimeMs: now + 100,
+        inputTokens: 200,
+        outputTokens: 80,
+        reasoningTokens: 20,
+        cacheReadTokens: 12_000,
+        cacheWriteTokens: 0,
+      }),
+    ).toBe(true)
     expect(bound).toEqual(['exec-curr-2'])
+  })
+
+  it('auto-calibrates non-zero generatorIndex base offset (e.g. resumed session starting at index 2) without breaking 0-based out-of-order arrival', () => {
+    // 1. Non-zero starting generatorIndex (2, 3, 4) in a resumed session
+    const observedContexts: number[] = []
+    const resumed = new TurnUsageAccounting({
+      initialContextTokens: 20_000,
+      onContextObserved: (n) => observedContexts.push(n),
+    })
+
+    // Step 0 emits before OTel arrives (optimistic prefix estimate)
+    resumed.noteObservedUsed(22_000)
+    const s0 = resumed.emitIntermediateStep()!
+    expect(s0.cacheReadTokens).toBe(20_000)
+
+    // OTel for Step 0 arrives with generatorIndex=2 (actual: cache expired, 100% input)
+    expect(
+      resumed.noteOtelUsage({
+        sessionId: 'sid-offset',
+        executionId: 'exec-offset',
+        generatorIndex: 2,
+        responseId: 'r-2',
+        inputTokens: 21_500,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 500,
+      }),
+    ).toBe(true)
+
+    // Step 1 arrives with generatorIndex=3: step 0's true OTel (index 2) self-heals cumulative cache hit rate!
+    resumed.noteObservedUsed(24_000)
+    const s1 = resumed.emitIntermediateStep()!
+    const cumIn = s0.inputTokens + s1.inputTokens
+    const cumCR = (s0.cacheReadTokens ?? 0) + (s1.cacheReadTokens ?? 0)
+    // True through step 1: step0=(21.5k in, 0 cr) + step1=(~2.5k in, 21.5k cr) => ~50% hit, NOT 90%+
+    expect(cumCR / (cumIn + cumCR)).toBeLessThan(0.55)
+
+    // Final step OTel arrives with generatorIndex=4 and updates nextContext accurately
+    expect(
+      resumed.noteOtelUsage({
+        sessionId: 'sid-offset',
+        executionId: 'exec-offset',
+        generatorIndex: 4,
+        responseId: 'r-4',
+        inputTokens: 1_200,
+        cacheReadTokens: 24_000,
+        cacheWriteTokens: 0,
+        outputTokens: 400,
+      }),
+    ).toBe(true)
+    resumed.reconcileFinalStep({
+      inputTokens: 25_000,
+      cachedReadTokens: 45_500,
+      cachedWriteTokens: 0,
+      outputTokens: 1_100,
+      totalTokens: 71_600,
+    })
+    expect(observedContexts.at(-1)).toBe(25_200)
+
+    // 2. 0-based out-of-order arrival: step 1 arrives before step 0 -> must NOT falsely shift offset to 1
+    const ooo = new TurnUsageAccounting({ initialContextTokens: 10_000 })
+    ooo.noteObservedUsed(11_000)
+    ooo.emitIntermediateStep() // emittedSteps = 1
+    ooo.noteObservedUsed(12_000) // hasFreshObservation = true -> maxExpectedStepIdx = 1
+    expect(
+      ooo.noteOtelUsage({
+        sessionId: 'sid-ooo',
+        executionId: 'exec-ooo',
+        generatorIndex: 1,
+        responseId: 'ooo-1',
+        inputTokens: 1_500,
+        cacheReadTokens: 10_500,
+        cacheWriteTokens: 0,
+        outputTokens: 200,
+      }),
+    ).toBe(true)
+    // Step 1 matches generatorIndex=1 directly (not offset-shifted)
+    const oooS1 = ooo.emitIntermediateStep()!
+    expect(oooS1.cacheReadTokens).toBe(10_500)
+    expect(oooS1.inputTokens).toBe(1_500)
   })
 })
