@@ -94,6 +94,8 @@
     "advanced.resumeSessions.desc": "重启或空闲回收后通过 session/resume 接回原 ACP 会话。",
     "advanced.showComposerQuota.label": "在输入框旁显示额度药丸（showComposerQuota）",
     "advanced.showComposerQuota.desc": "关闭后隐藏对话输入框旁的 Antigravity 额度标签，并停止其 5 分钟后台定时轮询。",
+    "advanced.enableNativeImageGeneration.label": "启用内置 Nano Banana 生图（enableNativeImageGeneration）",
+    "advanced.enableNativeImageGeneration.desc": "允许模型调用 agy 原生 generate_image 生成/编辑图片；关闭时完全剔除并拒绝（需 agy >= 1.5.27）。",
     "advanced.idleRecycleMs.label": "空闲回收时长（毫秒）",
     "advanced.idleRecycleMs.desc": "默认 900000（15 分钟），范围 0–3600000；0 表示不回收。",
     "advanced.cancelGraceMs.label": "取消宽限期（毫秒）",

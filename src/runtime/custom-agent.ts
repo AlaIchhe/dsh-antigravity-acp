@@ -25,23 +25,33 @@ import { resolveCacheDir } from './binary.js'
 export const MANAGED_CUSTOM_AGENT_NAME = 'dsh-bridge'
 export const MANAGED_CUSTOM_AGENT_DIRNAME = 'managed-agent'
 
-export const MANAGED_CUSTOM_AGENT_MARKDOWN = [
-  '---',
-  `name: ${MANAGED_CUSTOM_AGENT_NAME}`,
-  'description: Minimal DeepSeek Harness bridge agent with default prompt sections excluded and read_file strictly gated by PreToolUse hook',
-  'mainAgent: true',
-  'subagent: false',
-  'excludeDefaultComponents: true',
-  'inheritCustomizations: false',
-  'inheritMcp: false',
-  'tools:',
-  '  - read_file',
-  'hooks:',
-  '  - ../../hooks.json',
-  '---',
-  'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
-  '',
-].join('\n')
+export interface ManagedCustomAgentOptions {
+  /** 是否在 `dsh-bridge` 中按需暴露原生 `generate_image`（Nano Banana）工具；默认 `false`。 */
+  readonly enableNativeImageGeneration?: boolean
+}
+
+export function buildManagedCustomAgentMarkdown(options: ManagedCustomAgentOptions = {}): string {
+  const tools = options.enableNativeImageGeneration === true ? ['read_file', 'generate_image'] : ['read_file']
+  return [
+    '---',
+    `name: ${MANAGED_CUSTOM_AGENT_NAME}`,
+    'description: Minimal DeepSeek Harness bridge agent with default prompt sections excluded and native tools strictly gated by PreToolUse hook',
+    'mainAgent: true',
+    'subagent: false',
+    'excludeDefaultComponents: true',
+    'inheritCustomizations: false',
+    'inheritMcp: false',
+    'tools:',
+    ...tools.map((tool) => `  - ${tool}`),
+    'hooks:',
+    '  - ../../hooks.json',
+    '---',
+    'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
+    '',
+  ].join('\n')
+}
+
+export const MANAGED_CUSTOM_AGENT_MARKDOWN = buildManagedCustomAgentMarkdown()
 
 export const MANAGED_FORCE_ASK_HOOK_SCRIPT = 'process.stdout.write(\'{"decision":"force_ask"}\\n\')\n'
 
@@ -72,7 +82,7 @@ export function buildManagedHooksJson(
     'dsh-read-gate': {
       PreToolUse: [
         {
-          matcher: 'read_file|view_file',
+          matcher: 'read_file|view_file|generate_image',
           hooks: [
             {
               type: 'command',
@@ -121,6 +131,7 @@ export async function ensureManagedCustomAgent(
   cacheDir: string = resolveCacheDir(),
   nodeExecutable: string = process.execPath,
   platform: NodeJS.Platform = process.platform,
+  options: ManagedCustomAgentOptions = {},
 ): Promise<ManagedCustomAgentProfile> {
   const rootDir = join(cacheDir, MANAGED_CUSTOM_AGENT_DIRNAME)
   const dotAgentsDir = join(rootDir, '.agents')
@@ -136,7 +147,7 @@ export async function ensureManagedCustomAgent(
   await writeAtomicIfChanged(hookScriptFile, MANAGED_FORCE_ASK_HOOK_SCRIPT, 0o600)
   await writeAtomicIfChanged(denyHookScriptFile, MANAGED_DENY_NATIVE_HOOK_SCRIPT, 0o600)
   await writeAtomicIfChanged(hooksFile, buildManagedHooksJson(nodeExecutable, platform), 0o600)
-  await writeAtomicIfChanged(agentFile, MANAGED_CUSTOM_AGENT_MARKDOWN, 0o600)
+  await writeAtomicIfChanged(agentFile, buildManagedCustomAgentMarkdown(options), 0o600)
 
   return {
     rootDir,

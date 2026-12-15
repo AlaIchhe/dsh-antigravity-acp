@@ -1,7 +1,7 @@
 /**
  * 回合状态机、工具续轮、取消宽限、步间宿主消息与权限放行回归测试。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
@@ -2546,5 +2546,105 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
       readSettings: () => ({}),
     })
     await adapter[Symbol.asyncDispose]()
+  })
+
+  it('Issue #25: PromptTurn strictly gates generate_image permission by opt-in flag, oneShot, and ImagePaths, and unlocks same-turn read_file for generated brain images', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'agy-turn-img-ws-'))
+    const brainRoot = mkdtempSync(join(tmpdir(), 'agy-turn-img-brain-'))
+    const outside = mkdtempSync(join(tmpdir(), 'agy-turn-img-out-'))
+    dirs.push(ws, brainRoot, outside)
+
+    const sessionBrainDir = join(brainRoot, 's-img')
+    mkdirSync(sessionBrainDir, { recursive: true })
+    const generatedImg = join(sessionBrainDir, 'logo_icon_123.jpg')
+    writeFileSync(generatedImg, 'jpg')
+    const outsideImg = join(outside, 'secret.png')
+    writeFileSync(outsideImg, 'png')
+
+    const mockLink = { prompt: () => new Promise(() => {}), cancel: async () => undefined } as unknown as AgentLink
+    const mockBridge = {
+      hasPending: () => false,
+      exposedToolSchemas: () => [],
+      exposedToolNames: () => [],
+      deliverResults: async () => undefined,
+    } as unknown as ConstructorParameters<typeof PromptTurn>[1]['bridge']
+
+    const options = [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+    ]
+    const makeGenReq = (toolCallId: string, rawInput: Record<string, unknown>) => ({
+      sessionId: 's-img',
+      toolCall: { toolCallId, name: 'generate_image', kind: 'other' as const, rawInput },
+      options,
+    })
+
+    // 1. 默认关闭时拒绝
+    const turnOff = new PromptTurn('s-img', {
+      link: mockLink,
+      bridge: mockBridge,
+      bridgeOwner: 'o1',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 10,
+      allowedBrainRoots: [brainRoot],
+      workspaceCwd: ws,
+      enableNativeImageGeneration: false,
+      onTerminate: () => undefined,
+    })
+    expect(turnOff.handleRequestPermission(makeGenReq('c1', { Prompt: 'a logo', ImageName: 'logo_icon' }))).toEqual({
+      outcome: { outcome: 'selected', optionId: 'deny' },
+    })
+
+    // 2. oneShot（标题/压缩）即便开启也严格拒绝
+    const turnOneShot = new PromptTurn('s-img', {
+      link: mockLink,
+      bridge: mockBridge,
+      bridgeOwner: 'o2',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 10,
+      oneShot: true,
+      allowedBrainRoots: [brainRoot],
+      workspaceCwd: ws,
+      enableNativeImageGeneration: true,
+      onTerminate: () => undefined,
+    })
+    expect(turnOneShot.handleRequestPermission(makeGenReq('c2', { Prompt: 'a logo', ImageName: 'logo_icon' }))).toEqual(
+      { outcome: { outcome: 'selected', optionId: 'deny' } },
+    )
+
+    // 3. 正常对话开启后：越界参考图拒绝；合法调用放行并回调，随后解锁本回合 read_file 查看刚生成的图片
+    const approved: Array<{ imageName: string; referenceCount: number }> = []
+    const turnOn = new PromptTurn('s-img', {
+      link: mockLink,
+      bridge: mockBridge,
+      bridgeOwner: 'o3',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 10,
+      allowedBrainRoots: [brainRoot],
+      workspaceCwd: ws,
+      enableNativeImageGeneration: true,
+      onNativeImageGenerationPermission: (info) => approved.push(info),
+      onTerminate: () => undefined,
+    })
+    expect(
+      turnOn.handleRequestPermission(
+        makeGenReq('c3-bad', { Prompt: 'edit', ImageName: 'logo_icon', ImagePaths: [outsideImg] }),
+      ),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } })
+    expect(
+      turnOn.handleRequestPermission(
+        makeGenReq('c3-ok', { Prompt: 'a logo', ImageName: 'logo_icon', AspectRatio: '1:1' }),
+      ),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+    expect(approved).toEqual([{ imageName: 'logo_icon', referenceCount: 0 }])
+
+    // 解锁同回合 read_file 查看本会话 brain 刚生成的图
+    expect(
+      turnOn.handleRequestPermission({
+        sessionId: 's-img',
+        toolCall: { toolCallId: 'c3-read', name: 'read_file', kind: 'read', rawInput: { Path: generatedImg } },
+        options,
+      }),
+    ).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
   })
 })

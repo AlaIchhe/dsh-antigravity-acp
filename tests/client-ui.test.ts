@@ -354,6 +354,11 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.1)', () => {
 
       const proxyInput = mounted.container.querySelector<HTMLInputElement>('input[aria-label="出网代理地址"]')
       await setInputValue(proxyInput, 'http://127.0.0.1:7890')
+      const genImgSwitch = mounted.container.querySelector<HTMLElement>(
+        '[role="switch"][aria-label*="enableNativeImageGeneration"]',
+      )
+      expect(genImgSwitch).not.toBeNull()
+      await clickElement(genImgSwitch)
       await mounted.flush(20)
 
       const saveBtn =
@@ -362,6 +367,11 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.1)', () => {
       await mounted.flush(40)
 
       expect(settings.mutations.some((m) => m.ops.some((op) => op.path[0] === 'proxyUrl'))).toBe(true)
+      expect(
+        settings.mutations.some((m) =>
+          m.ops.some((op) => op.path[0] === 'enableNativeImageGeneration' && op.value === true),
+        ),
+      ).toBe(true)
       expect(api.getCachedCurrentQuota()).toBeNull()
       expect(quotaCalls).toBeGreaterThanOrEqual(1)
     } finally {

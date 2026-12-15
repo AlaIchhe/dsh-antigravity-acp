@@ -21,11 +21,12 @@ import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
+import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
 import {
   describePermissionRequest,
   extractAutoReviewMeta,
   isBridgeMcpToolCallUpdate,
+  matchNativeImageGeneration,
   matchOffloadedMediaRead,
   parsePermissionHandoff,
 } from './permission.js'
@@ -65,6 +66,10 @@ export interface PromptTurnOptions {
   oneShot?: boolean
   /** 当前账号允许的 `brain` 根目录（Issue #13 落盘图片只读白名单锁死用）。 */
   allowedBrainRoots?: readonly string[]
+  /** 是否允许当前回合调用 `agy` 原生 `generate_image`（Nano Banana）生图（Issue #25）。 */
+  enableNativeImageGeneration?: boolean
+  /** 当前 DSH 会话工作区目录（用于约束 `generate_image` 的 `ImagePaths` 参考图边界）。 */
+  workspaceCwd?: string
   usage?: TurnUsageAccountingOptions
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
@@ -75,6 +80,7 @@ export interface PromptTurnOptions {
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
   onBridgePermission?(tool: string): void
   onOffloadedMediaPermission?(mediaPath: string): void
+  onNativeImageGenerationPermission?(info: NativeImageGenerationMatch): void
   onArgumentIssues?(info: { tool: string; missing: string[]; unknown: string[]; unknownCount: number }): void
 }
 
@@ -87,6 +93,8 @@ export class PromptTurn {
   readonly #parkSettleMs: number
   readonly #oneShot: boolean
   readonly #allowedBrainRoots: readonly string[]
+  readonly #enableNativeImageGeneration: boolean
+  readonly #workspaceCwd: string | undefined
   readonly #queue: StreamChunk[] = []
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
@@ -106,6 +114,7 @@ export class PromptTurn {
   #abortCleanup: (() => void) | undefined
   #hasOutput = false
   #hasDeliveredImage = false
+  #hasGeneratedImage = false
   #nativeRefusals = 0
   #stepTextParts: string[] = []
   #stepToolCallSeen = false
@@ -125,6 +134,7 @@ export class PromptTurn {
     | 'onPermissionDiagnostic'
     | 'onBridgePermission'
     | 'onOffloadedMediaPermission'
+    | 'onNativeImageGenerationPermission'
     | 'onArgumentIssues'
   >
 
@@ -137,6 +147,8 @@ export class PromptTurn {
     this.#parkSettleMs = options.parkSettleMs
     this.#oneShot = options.oneShot === true
     this.#allowedBrainRoots = options.allowedBrainRoots ?? []
+    this.#enableNativeImageGeneration = options.enableNativeImageGeneration === true
+    this.#workspaceCwd = options.workspaceCwd
     this.#usage = new TurnUsageAccounting(options.usage)
     this.#callbacks = options
   }
@@ -218,10 +230,27 @@ export class PromptTurn {
       this.#callbacks.onBridgePermission?.(handoff.name)
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
+    const nativeImageGen =
+      !this.#oneShot && allowance
+        ? matchNativeImageGeneration(request, {
+            sessionId: this.sessionId,
+            enabled: this.#enableNativeImageGeneration,
+            ...(this.#workspaceCwd !== undefined ? { cwd: this.#workspaceCwd } : {}),
+            allowedBrainRoots: this.#allowedBrainRoots,
+          })
+        : undefined
+    if (nativeImageGen && allowance) {
+      if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }
+      this.#permissionIds.add(request.toolCall.toolCallId)
+      this.#hasGeneratedImage = true
+      this.#callbacks.onNativeImageGenerationPermission?.(nativeImageGen)
+      return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
+    }
     const offloadedMediaPath = allowance
       ? matchOffloadedMediaRead(request, {
           sessionId: this.sessionId,
           hasDeliveredImage: this.#hasDeliveredImage,
+          hasGeneratedImage: this.#hasGeneratedImage,
           allowedBrainRoots: this.#allowedBrainRoots,
         })
       : undefined

@@ -34,6 +34,8 @@ export interface AntigravityHostConfig {
   idleRecycleMs?: number
   /** 在对话输入框旁显示 Antigravity 额度药丸；关闭后同时停止药丸的后台定时轮询。 */
   showComposerQuota?: boolean
+  /** 允许模型调用 agy 内置 Nano Banana（`generate_image`）生图（默认关闭；开启后经 PreToolUse 严格校验路径边界，需 agy >= 1.5.27）。 */
+  enableNativeImageGeneration?: boolean
 }
 
 export const LIVE_SETTING_KEYS = [
@@ -44,6 +46,7 @@ export const LIVE_SETTING_KEYS = [
   'cancelGraceMs',
   'idleRecycleMs',
   'showComposerQuota',
+  'enableNativeImageGeneration',
 ] as const
 
 export type LiveSettingKey = (typeof LIVE_SETTING_KEYS)[number]
@@ -89,6 +92,9 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
     get showComposerQuota() {
       return readSetting(config.showComposerQuota)
     },
+    get enableNativeImageGeneration() {
+      return readSetting(config.enableNativeImageGeneration)
+    },
   }
 }
 
@@ -121,4 +127,8 @@ export const Config = Schema.object({
     .default(true)
     .volatile()
     .description('在对话输入框旁显示 Antigravity 额度药丸；关闭后同时停止药丸的后台定时轮询'),
+  enableNativeImageGeneration: Schema.boolean()
+    .default(false)
+    .volatile()
+    .description('允许模型调用 agy 内置 Nano Banana（generate_image）生图；关闭时完全剔除并拒绝（需 agy >= 1.5.27）'),
 })

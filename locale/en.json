@@ -94,6 +94,8 @@
     "advanced.resumeSessions.desc": "Reattach ACP sessions via session/resume after restart or idle recycle.",
     "advanced.showComposerQuota.label": "Show quota pill beside composer (showComposerQuota)",
     "advanced.showComposerQuota.desc": "Hides the Antigravity quota pill next to the composer and stops its 5-minute background polling.",
+    "advanced.enableNativeImageGeneration.label": "Enable built-in Nano Banana image generation (enableNativeImageGeneration)",
+    "advanced.enableNativeImageGeneration.desc": "Allows calling agy's native generate_image tool with strict path guards; disabled by default (requires agy >= 1.5.27).",
     "advanced.idleRecycleMs.label": "Idle recycle timeout (ms)",
     "advanced.idleRecycleMs.desc": "Default 900000 (15 min), range 0–3600000; 0 disables recycling.",
     "advanced.cancelGraceMs.label": "Cancel grace period (ms)",

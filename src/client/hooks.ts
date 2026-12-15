@@ -460,6 +460,9 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
     if (advDraft.showComposerQuota !== advBaseline.showComposerQuota) {
       ops.push({ op: 'set', path: ['showComposerQuota'], value: advDraft.showComposerQuota })
     }
+    if (advDraft.enableNativeImageGeneration !== advBaseline.enableNativeImageGeneration) {
+      ops.push({ op: 'set', path: ['enableNativeImageGeneration'], value: advDraft.enableNativeImageGeneration })
+    }
     if (advDraft.idleRecycleMs.trim() !== advBaseline.idleRecycleMs.trim()) {
       ops.push({ op: 'set', path: ['idleRecycleMs'], value: idleParsed })
     }
@@ -473,6 +476,7 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
       agyCliPath: advDraft.agyCliPath.trim(),
       resumeSessions: advDraft.resumeSessions,
       showComposerQuota: advDraft.showComposerQuota,
+      enableNativeImageGeneration: advDraft.enableNativeImageGeneration,
       idleRecycleMs: String(idleParsed),
       cancelGraceMs: String(graceParsed),
     }

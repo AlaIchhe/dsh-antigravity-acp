@@ -2,7 +2,7 @@
  * `AcpRuntimeManager` 离线并发、事务回滚、退位回收与低完整性诊断单元测试。
  * 全程使用受控 fake `SubprocessRuntime` 与真实临时运行目录，不触碰真实 `agy` 或凭据。
  */
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -562,6 +562,47 @@ describe('AcpRuntimeManager', () => {
         code: AGY_BINARY_ERROR.LOW_INTEGRITY,
       })
       expect(spawned).toBe(false)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('Issue #25: retires shared ACP runtime and refreshes managed agent.md when enableNativeImageGeneration toggles', async () => {
+    const { dir, fakeBin } = makeFakeBinary()
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-rt-genimg-'))
+    tempDirs.push(cacheDir)
+    const harness = createFakeSubprocessHarness()
+    let enableNativeImageGeneration = false
+
+    const manager = new AcpRuntimeManager({
+      subprocess: harness.subprocess,
+      readConfig: () => ({ agyCliPath: fakeBin, enableNativeImageGeneration }),
+      resolveAccount: () => systemAccount('acc-genimg', dir, 1),
+      cacheDir,
+      disableIsolatedCliSettings: true,
+      checkLowIntegrity: async () => false,
+    })
+
+    try {
+      const p0 = manager.getLink({})
+      const proc0 = await harness.waitForSpawn(0)
+      await proc0.initRequested
+      proc0.replyInitialize()
+      const link0 = await p0
+      const agentMdPath = join(cacheDir, 'managed-agent', '.agents', 'agents', 'dsh-bridge', 'agent.md')
+      expect(readFileSync(agentMdPath, 'utf8')).not.toContain('- generate_image')
+
+      enableNativeImageGeneration = true
+      await manager.retireIfRuntimeConfigChanged()
+      expect(proc0.terminated).toBe(true)
+
+      const p1 = manager.getLink({})
+      const proc1 = await harness.waitForSpawn(1)
+      await proc1.initRequested
+      proc1.replyInitialize()
+      const link1 = await p1
+      expect(link1).not.toBe(link0)
+      expect(readFileSync(agentMdPath, 'utf8')).toContain('- generate_image')
     } finally {
       await manager.dispose()
     }

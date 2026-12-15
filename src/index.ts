@@ -185,6 +185,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       idleRecycleMs: config.idleRecycleMs,
       promptTimeoutMs: config.promptTimeoutMs,
       bridgeParkSettleMs: config.bridgeParkSettleMs,
+      enableNativeImageGeneration: config.enableNativeImageGeneration,
     }),
     canReadImages: () => attachmentStore !== undefined,
     readImage: (ref, signal) => {
@@ -219,8 +220,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       catalog.clearCliModels()
       notifyCatalogChanged()
     }
-    if (paths.some((path) => path[0] === 'proxyUrl')) {
-      void runtime.retireIfProxyChanged().catch(() => undefined)
+    if (paths.some((path) => path[0] === 'proxyUrl' || path[0] === 'enableNativeImageGeneration')) {
+      void runtime.retireIfRuntimeConfigChanged().catch(() => undefined)
     }
     if (paths.some((path) => path[0] === 'idleRecycleMs')) {
       adapter.refreshIdleTimer()

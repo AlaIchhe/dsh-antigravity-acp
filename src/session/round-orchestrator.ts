@@ -47,6 +47,7 @@ import type { SessionUsageMemory } from './usage-accounting.js'
 type GenerateOptions = LlmGenerateOptions<string>
 
 export interface RoundOrchestratorDeps {
+  readonly cwd: string
   readonly bridge: McpToolBridge
   readonly catalog: CatalogStore
   readonly coordinator: SessionCoordinator
@@ -59,6 +60,7 @@ export interface RoundOrchestratorDeps {
     idleRecycleMs?: number
     promptTimeoutMs?: number
     bridgeParkSettleMs?: number
+    enableNativeImageGeneration?: boolean
   }
   readonly resolveAccount?: () => LifecycleAccountRef | undefined
   readonly isSeededSession?: (dshSessionId: string) => boolean
@@ -411,6 +413,7 @@ export class RoundOrchestrator {
     this.#deps.registry.retainLinkStream(link)
     const continuation = new ContinuationState(options)
     let active: ActiveConversation | undefined
+    const nativeImageGenEnabled = chatKey !== undefined && settings.enableNativeImageGeneration === true
     const turn = new PromptTurn(sessionId, {
       link,
       bridge: this.#deps.bridge,
@@ -419,6 +422,8 @@ export class RoundOrchestrator {
       parkSettleMs: settings.bridgeParkSettleMs ?? 50,
       oneShot: chatKey === undefined,
       allowedBrainRoots: allowedBrainRootsForAccount(account),
+      enableNativeImageGeneration: nativeImageGenEnabled,
+      workspaceCwd: this.#deps.cwd,
       usage: {
         // 复用/恢复/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
         initialContextTokens:
@@ -547,7 +552,12 @@ export class RoundOrchestrator {
         this.#deps.log?.info(`antigravity-acp: 私有 MCP 桥放行 tool=${tool}（审批与执行由 DSH 负责）`)
       },
       onOffloadedMediaPermission: () => {
-        this.#deps.log?.info(`antigravity-acp: 放行原生只读 read_file 查看本会话 offload 图片 session=${sessionId}`)
+        this.#deps.log?.info(`antigravity-acp: 放行原生只读 read_file 查看本会话媒体图片 session=${sessionId}`)
+      },
+      onNativeImageGenerationPermission: (info) => {
+        this.#deps.log?.info(
+          `antigravity-acp: 放行原生 Nano Banana 生图 generate_image name=${info.imageName} refs=${info.referenceCount} session=${sessionId}`,
+        )
       },
       onArgumentIssues: (info) => {
         this.#deps.log?.warn(
@@ -597,6 +607,7 @@ export class RoundOrchestrator {
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
           ...imageOpts,
+          enableNativeImageGeneration: nativeImageGenEnabled,
           onBudget: (report) => {
             this.#deps.log?.warn(
               `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +

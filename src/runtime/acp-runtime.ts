@@ -72,12 +72,14 @@ interface ManagedRuntime {
   readonly accountId: string
   readonly accountRevision: number
   readonly proxyKey: string
+  readonly nativeImageGen: boolean
 }
 
 interface InflightLaunch {
   readonly accountId: string
   readonly accountRevision: number
   readonly proxyKey: string
+  readonly nativeImageGen: boolean
   readonly abort: AbortController
   readonly promise: Promise<ManagedRuntime>
   waiters: number
@@ -169,21 +171,23 @@ export class AcpRuntimeManager implements AsyncDisposable {
 
     const account = this.#options.resolveAccount()
     const proxyKey = this.#currentProxyKey()
+    const nativeImageGen = this.#currentNativeImageGen()
 
-    // 1. 当前链路与账号、代理均一致且存活：直接复用并补齐调用方回调。
+    // 1. 当前链路与账号、代理及托管工具配置均一致且存活：直接复用并补齐调用方回调。
     if (
       this.#current &&
       !this.#current.link.closed &&
       this.#current.accountId === account.id &&
       this.#current.accountRevision === account.revision &&
-      this.#current.proxyKey === proxyKey
+      this.#current.proxyKey === proxyKey &&
+      this.#current.nativeImageGen === nativeImageGen
     ) {
       this.#current.link.setHandlers(handlers)
       return this.#current.link
     }
 
-    // 2. 已有同一 `(accountId, revision, proxyKey)` 的在途启动：共享等待，单方取消不误伤他人。
-    const existingInflight = this.#findInflight(account.id, account.revision, proxyKey)
+    // 2. 已有同一 `(accountId, revision, proxyKey, nativeImageGen)` 的在途启动：共享等待，单方取消不误伤他人。
+    const existingInflight = this.#findInflight(account.id, account.revision, proxyKey, nativeImageGen)
     if (existingInflight) {
       const managed = await this.#awaitInflight(existingInflight, signal)
       if (this.#disposed) {
@@ -194,7 +198,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
       return managed.link
     }
 
-    // 3. 若已有旧链路（已断连、属于旧账号或代理已变更）：先移入 retired（空闲立即回收，在途则等排空）。
+    // 3. 若已有旧链路（已断连、属于旧账号或运行配置已变更）：先移入 retired（空闲立即回收，在途则等排空）。
     if (this.#current) {
       this.#retireCurrent()
     }
@@ -205,13 +209,14 @@ export class AcpRuntimeManager implements AsyncDisposable {
       accountId: account.id,
       accountRevision: account.revision,
       proxyKey,
+      nativeImageGen,
       abort,
       waiters: 0,
       settled: false,
       handedOff: false,
       promise: Promise.resolve(undefined as unknown as ManagedRuntime),
     }
-    const promise = this.#launch(handlers, account, proxyKey, abort.signal).then(
+    const promise = this.#launch(handlers, account, proxyKey, nativeImageGen, abort.signal).then(
       async (managed) => {
         inflight.settled = true
         if (this.#disposed || abort.signal.aborted) {
@@ -223,6 +228,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
         }
         const latest = this.#options.resolveAccount()
         const latestProxyKey = this.#currentProxyKey()
+        const latestNativeImageGen = this.#currentNativeImageGen()
         if (this.#disposed) {
           await this.#recycleManaged(managed).catch(() => undefined)
           throw LlmError.fromFailure({ message: 'Antigravity ACP 插件已卸载', code: AGY_LINK_ERROR.LINK_CLOSED })
@@ -230,12 +236,13 @@ export class AcpRuntimeManager implements AsyncDisposable {
         if (
           latest.id === managed.accountId &&
           latest.revision === managed.accountRevision &&
-          latestProxyKey === managed.proxyKey
+          latestProxyKey === managed.proxyKey &&
+          latestNativeImageGen === managed.nativeImageGen
         ) {
           if (this.#current && this.#current !== managed) this.#retireCurrent()
           this.#current = managed
         } else {
-          // 启动期间账号或代理又切换了：先登记为 retired，让本次调用方用完后自然排空回收。
+          // 启动期间账号或运行配置又切换了：先登记为 retired，让本次调用方用完后自然排空回收。
           this.#retired.set(managed.link, managed)
           if (inflight.waiters === 0) void this.drainRetired()
         }
@@ -316,14 +323,20 @@ export class AcpRuntimeManager implements AsyncDisposable {
     }
   }
 
-  /** 热修改 `proxyUrl` 后调用：将携带旧代理环境变量的共享进程优雅排空，新回合按新代理冷启动。 */
-  async retireIfProxyChanged(): Promise<void> {
+  /** 热修改 `proxyUrl` 或托管工具开关后调用：将旧配置的共享进程优雅排空，新回合按新配置冷启动。 */
+  async retireIfRuntimeConfigChanged(): Promise<void> {
     if (!this.#current) return
     const proxyKey = this.#currentProxyKey()
-    if (this.#current.proxyKey !== proxyKey) {
+    const nativeImageGen = this.#currentNativeImageGen()
+    if (this.#current.proxyKey !== proxyKey || this.#current.nativeImageGen !== nativeImageGen) {
       this.#retireCurrent(false)
       await this.drainRetired()
     }
+  }
+
+  /** 热修改 `proxyUrl` 后调用（兼容别名，等价于 `retireIfRuntimeConfigChanged`）。 */
+  async retireIfProxyChanged(): Promise<void> {
+    await this.retireIfRuntimeConfigChanged()
   }
 
   /**
@@ -427,14 +440,20 @@ export class AcpRuntimeManager implements AsyncDisposable {
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
 
-  #findInflight(accountId: string, accountRevision: number, proxyKey: string): InflightLaunch | undefined {
+  #findInflight(
+    accountId: string,
+    accountRevision: number,
+    proxyKey: string,
+    nativeImageGen: boolean,
+  ): InflightLaunch | undefined {
     for (const entry of this.#inflights) {
       if (
         !entry.settled &&
         !entry.abort.signal.aborted &&
         entry.accountId === accountId &&
         entry.accountRevision === accountRevision &&
-        entry.proxyKey === proxyKey
+        entry.proxyKey === proxyKey &&
+        entry.nativeImageGen === nativeImageGen
       ) {
         return entry
       }
@@ -504,6 +523,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
     handlers: AgentLinkHandlers,
     account: ResolvedAccount,
     proxyKey: string,
+    nativeImageGen: boolean,
     launchSignal: AbortSignal,
   ): Promise<ManagedRuntime> {
     const config = this.#options.readConfig()
@@ -546,7 +566,9 @@ export class AcpRuntimeManager implements AsyncDisposable {
       let managedAgent: { readonly rootDir: string; readonly agentName: string } | undefined
       if (!this.#options.disableManagedAgent) {
         try {
-          managedAgent = await ensureManagedCustomAgent(this.#options.cacheDir)
+          managedAgent = await ensureManagedCustomAgent(this.#options.cacheDir, undefined, undefined, {
+            enableNativeImageGeneration: nativeImageGen,
+          })
         } catch (error) {
           const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
           throw LlmError.fromFailure({
@@ -638,6 +660,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
         accountId: account.id,
         accountRevision: account.revision,
         proxyKey,
+        nativeImageGen,
       }
     } catch (error) {
       await tx.rollback(this.#options.log)
@@ -657,6 +680,10 @@ export class AcpRuntimeManager implements AsyncDisposable {
 
   #currentProxyKey(): string {
     return (this.#options.readConfig().proxyUrl ?? '').trim()
+  }
+
+  #currentNativeImageGen(): boolean {
+    return this.#options.readConfig().enableNativeImageGeneration === true
   }
 
   #resolveProxyOrThrow(config: AntigravityHostConfig) {

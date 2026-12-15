@@ -389,16 +389,31 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(readFileSync(managed.agentFile, 'utf8')).toBe(MANAGED_CUSTOM_AGENT_MARKDOWN)
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('excludeDefaultComponents: true')
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- read_file')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).not.toContain('- generate_image')
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- ../../hooks.json')
     expect(JSON.parse(readFileSync(managed.hooksFile, 'utf8'))).toMatchObject({
       'dsh-read-gate': {
-        PreToolUse: [{ matcher: 'read_file|view_file' }, { matcher: 'manage_task|list_resources|read_resource' }],
+        PreToolUse: [
+          { matcher: 'read_file|view_file|generate_image' },
+          { matcher: 'manage_task|list_resources|read_resource' },
+        ],
       },
     })
     expect(readFileSync(managed.hookScriptFile, 'utf8')).toContain('force_ask')
     expect(readFileSync(managed.denyHookScriptFile, 'utf8')).toContain('"decision":"deny"')
     const managedAgain = await ensureManagedCustomAgent(dir)
     expect(managedAgain).toEqual(managed)
+
+    // Issue #25：开启 enableNativeImageGeneration 时在 agent.md 中按需暴露 generate_image，关闭时重新剔除
+    const genImgCache = join(dir, 'genimg-cache')
+    const managedGenImg = await ensureManagedCustomAgent(genImgCache, undefined, undefined, {
+      enableNativeImageGeneration: true,
+    })
+    expect(readFileSync(managedGenImg.agentFile, 'utf8')).toContain('- read_file\n  - generate_image')
+    const managedGenImgOff = await ensureManagedCustomAgent(genImgCache, undefined, undefined, {
+      enableNativeImageGeneration: false,
+    })
+    expect(readFileSync(managedGenImgOff.agentFile, 'utf8')).toBe(MANAGED_CUSTOM_AGENT_MARKDOWN)
 
     // ensureManagedCustomAgent 透传 platform 至 buildManagedHooksJson
     const winCache = join(dir, 'win-cache')

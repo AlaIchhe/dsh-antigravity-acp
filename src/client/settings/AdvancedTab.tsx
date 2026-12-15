@@ -24,6 +24,7 @@ export interface AdvancedSettingsDraft {
   agyCliPath: string
   resumeSessions: boolean
   showComposerQuota: boolean
+  enableNativeImageGeneration: boolean
   idleRecycleMs: string
   cancelGraceMs: string
 }
@@ -42,6 +43,7 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
     resumeSessions: value?.resumeSessions !== false,
     showComposerQuota: value?.showComposerQuota !== false,
+    enableNativeImageGeneration: value?.enableNativeImageGeneration === true,
     idleRecycleMs: idleRaw,
     cancelGraceMs: graceRaw,
   }
@@ -53,6 +55,7 @@ export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettin
     a.agyCliPath.trim() === b.agyCliPath.trim() &&
     a.resumeSessions === b.resumeSessions &&
     a.showComposerQuota === b.showComposerQuota &&
+    a.enableNativeImageGeneration === b.enableNativeImageGeneration &&
     a.idleRecycleMs.trim() === b.idleRecycleMs.trim() &&
     a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
   )
@@ -223,6 +226,18 @@ export function AdvancedTab({
               checked={draft.showComposerQuota}
               disabled={disabled}
               onChange={(checked) => onChange({ ...draft, showComposerQuota: checked })}
+            />
+          }
+        />
+        <SettingsRow
+          title={t('advanced.enableNativeImageGeneration.label')}
+          disabled={disabled}
+          control={
+            <Switch
+              aria-label={t('advanced.enableNativeImageGeneration.label')}
+              checked={draft.enableNativeImageGeneration}
+              disabled={disabled}
+              onChange={(checked) => onChange({ ...draft, enableNativeImageGeneration: checked })}
             />
           }
         />

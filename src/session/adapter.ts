@@ -75,6 +75,7 @@ export interface AntigravityAdapterOptions {
     idleRecycleMs?: number
     promptTimeoutMs?: number
     bridgeParkSettleMs?: number
+    enableNativeImageGeneration?: boolean
   }
   readImage?: ImageReader
   canReadImages?: () => boolean
@@ -154,6 +155,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       log: options.log,
     })
     this.#orchestrator = new RoundOrchestrator({
+      cwd: this.#cwd,
       bridge: this.#bridge,
       catalog: this.#catalog,
       coordinator: this.#coordinator,

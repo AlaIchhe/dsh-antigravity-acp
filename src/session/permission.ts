@@ -6,7 +6,13 @@ import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { isRecord } from '../core/guards.js'
 
-export { hasUnsafePathSyntax, matchOffloadedMediaRead, stripFileScheme } from './media-path-guard.js'
+export {
+  hasUnsafePathSyntax,
+  matchNativeImageGeneration,
+  matchOffloadedMediaRead,
+  type NativeImageGenerationMatch,
+  stripFileScheme,
+} from './media-path-guard.js'
 
 const TOOL_KINDS = new Set([
   'read',

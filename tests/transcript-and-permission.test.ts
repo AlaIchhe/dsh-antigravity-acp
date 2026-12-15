@@ -13,6 +13,7 @@ import {
   extractAutoReviewMeta,
   hasUnsafePathSyntax,
   isBridgeMcpToolCallUpdate,
+  matchNativeImageGeneration,
   matchOffloadedMediaRead,
   parsePermissionHandoff,
   stripFileScheme,
@@ -21,12 +22,14 @@ import {
   buildCompactionDeltaPrompt,
   buildFullPrompt,
   buildMidTurnHostContent,
+  buildToolPolicyText,
   buildToolResultContent,
   COMPACTION_SCOPE_OPEN,
   CURRENT_REQUEST_OPEN,
   HISTORY_OPEN,
   isDirectUserRequest,
   MID_TURN_EVENTS_OPEN,
+  NATIVE_IMAGE_GEN_POLICY_LINE,
   OFFLOADED_MEDIA_HINT_TEXT,
 } from '../src/session/transcript.js'
 
@@ -330,5 +333,148 @@ describe('media-path-guard (Issue #13 offloaded image whitelist)', () => {
         allowedBrainRoots: [brainRoot],
       }),
     ).toBeUndefined()
+  })
+
+  it('Issue #25: matchNativeImageGeneration enforces opt-in flag, safe ImageName, valid AspectRatio, and strict ImagePaths boundaries', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'agy-img-ws-'))
+    const brainRoot = mkdtempSync(join(tmpdir(), 'agy-img-brain-'))
+    const outside = mkdtempSync(join(tmpdir(), 'agy-img-out-'))
+    tempDirs.push(workspace, brainRoot, outside)
+
+    const wsRefImg = join(workspace, 'assets', 'ref.png')
+    mkdirSync(join(workspace, 'assets'), { recursive: true })
+    writeFileSync(wsRefImg, 'png')
+
+    const wsTextFile = join(workspace, 'secret.txt')
+    writeFileSync(wsTextFile, 'nope')
+
+    const sessionBrainDir = join(brainRoot, 'sess-1')
+    mkdirSync(sessionBrainDir, { recursive: true })
+    const generatedImg = join(sessionBrainDir, 'hero_banner_12345.jpg')
+    writeFileSync(generatedImg, 'jpg')
+
+    const otherSessionDir = join(brainRoot, 'sess-other')
+    mkdirSync(otherSessionDir, { recursive: true })
+    const otherSessionImg = join(otherSessionDir, 'leak.png')
+    writeFileSync(otherSessionImg, 'png')
+
+    const outsideImg = join(outside, 'private.png')
+    writeFileSync(outsideImg, 'png')
+    const symlinkEscape = join(workspace, 'assets', 'escape.png')
+    symlinkSync(outsideImg, symlinkEscape)
+
+    const genReq = (rawInput: Record<string, unknown>, overrides?: Partial<RequestPermissionRequest['toolCall']>) =>
+      makePermRequest({
+        toolCall: {
+          toolCallId: 'tc-gen-1',
+          name: 'generate_image',
+          kind: 'other',
+          rawInput,
+          ...overrides,
+        },
+      })
+
+    const enabledCtx = {
+      sessionId: 'sess-1',
+      enabled: true,
+      cwd: workspace,
+      allowedBrainRoots: [brainRoot],
+    }
+
+    // 1. 默认关闭时严格拒绝
+    expect(
+      matchNativeImageGeneration(genReq({ Prompt: 'a blue square', ImageName: 'blue_sq', AspectRatio: '1:1' }), {
+        ...enabledCtx,
+        enabled: false,
+      }),
+    ).toBeUndefined()
+
+    // 2. 合法文生图 + 合法参考图（工作区内 & 当前会话 brain 目录内）均放行
+    expect(
+      matchNativeImageGeneration(
+        genReq({
+          Prompt: 'a blue square icon',
+          ImageName: 'blue_sq',
+          AspectRatio: '16:9',
+          ImagePaths: [wsRefImg, `file://${generatedImg}`],
+        }),
+        enabledCtx,
+      ),
+    ).toEqual({ imageName: 'blue_sq', referenceCount: 2 })
+
+    // 3. 安全防御矩阵：空 Prompt、路径穿越 ImageName、非法比例、越界参考图、符号链接逃逸、非图片文件、>3 张参考图、别名冲突均拒绝
+    const badInputs: Record<string, unknown>[] = [
+      { Prompt: '   ', ImageName: 'blue_sq' },
+      { Prompt: 'ok', ImageName: '../escape' },
+      { Prompt: 'ok', ImageName: 'dir/blue_sq' },
+      { Prompt: 'ok', ImageName: 'blue_sq.' },
+      { Prompt: 'ok', ImageName: 'blue_sq', AspectRatio: '21:9' },
+      { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: [outsideImg] },
+      { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: [otherSessionImg] },
+      { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: [symlinkEscape] },
+      { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: [wsTextFile] },
+      { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: [wsRefImg, wsRefImg, wsRefImg, wsRefImg] },
+      { Prompt: 'ok', prompt: 'dup', ImageName: 'blue_sq' },
+      { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: [wsRefImg], image_paths: [outsideImg] },
+    ]
+    for (const rawInput of badInputs) {
+      expect(matchNativeImageGeneration(genReq(rawInput), enabledCtx)).toBeUndefined()
+    }
+
+    // 4. 本回合批准过 generate_image 后，read_file 允许只读当前会话 brain/<sessionId>/<safe>.jpg，仍拒绝跨会话/越界
+    const readGeneratedReq = makePermRequest({
+      toolCall: {
+        toolCallId: 'tc-read-gen',
+        name: 'read_file',
+        kind: 'read',
+        rawInput: { Path: generatedImg },
+      },
+    })
+    expect(
+      matchOffloadedMediaRead(readGeneratedReq, {
+        sessionId: 'sess-1',
+        hasDeliveredImage: false,
+        hasGeneratedImage: false,
+        allowedBrainRoots: [brainRoot],
+      }),
+    ).toBeUndefined()
+    expect(
+      matchOffloadedMediaRead(readGeneratedReq, {
+        sessionId: 'sess-1',
+        hasDeliveredImage: false,
+        hasGeneratedImage: true,
+        allowedBrainRoots: [brainRoot],
+      }),
+    ).toBe(generatedImg)
+    expect(
+      matchOffloadedMediaRead(
+        makePermRequest({
+          toolCall: {
+            toolCallId: 'tc-read-other-sess',
+            name: 'read_file',
+            kind: 'read',
+            rawInput: { Path: otherSessionImg },
+          },
+        }),
+        {
+          sessionId: 'sess-1',
+          hasDeliveredImage: false,
+          hasGeneratedImage: true,
+          allowedBrainRoots: [brainRoot],
+        },
+      ),
+    ).toBeUndefined()
+
+    // 5. <dsh-tool-policy> 随开关动态增减 Nano Banana 策略说明
+    expect(buildToolPolicyText({ enableNativeImageGeneration: false })).not.toContain(NATIVE_IMAGE_GEN_POLICY_LINE)
+    expect(buildToolPolicyText({ enableNativeImageGeneration: true })).toContain(NATIVE_IMAGE_GEN_POLICY_LINE)
+    const promptOn = await buildFullPrompt(
+      'SYS',
+      [{ role: 'user', content: [{ type: 'text', text: 'draw a cat' }] } as RequestMessage],
+      [],
+      { supported: false, enableNativeImageGeneration: true },
+    )
+    const headerTexts = promptOn.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    expect(headerTexts).toContain('generate_image')
   })
 })
