@@ -31,6 +31,36 @@ export function messageSourceKind(message: RequestMessage): string | undefined {
   return source && typeof source.kind === 'string' ? source.kind : undefined
 }
 
+export function messageSourceForm(message: RequestMessage): string | undefined {
+  const source = (message as { readonly source?: { readonly form?: unknown } }).source
+  return source && typeof source.form === 'string' ? source.form : undefined
+}
+
+/**
+ * 允许被宿主/生态插件原地退休（经空 `system/message` 替换投影为 `null`）而不触发冷重放的
+ * `role === 'user'` 瞬态上下文形态（见 DSH `ContextForm`）。
+ *
+ * 刻意不放行 `'recall'`（如 `dsh-world` 离开世界工作区时撤回记忆块，应继续触发 `reset-fresh`
+ * 重建干净上下文）、`'instructions'`、`'relay'` 或未声明 `form` 的消息。
+ */
+const RETIRABLE_USER_CONTEXT_FORMS = new Set(['notice', 'snapshot'])
+
+/**
+ * 判断消息是否为允许被宿主/插件原地退休而不破坏热复用的注入上下文：
+ * - 全部 `role === 'developer'` 注入消息（如 `dsh-mnemon` 快照 / 工具目录增量）；
+ * - `role === 'user'` 且非真实用户或子智能体驱动请求（`!isTurnDriverRequest(message)`）、
+ *   非压缩检查点（`compact-checkpoint`）、且 `source.form` 明确声明为 `'notice'` / `'snapshot'`
+ *   的瞬态上下文（如 `dsh-world` 自动联想与闹钟快照、宿主 `runtime-context` 等）。
+ */
+export function isRetirableInjectedMessage(message: RequestMessage): boolean {
+  if (message.role === 'developer') return true
+  if (message.role !== 'user') return false
+  if (isTurnDriverRequest(message)) return false
+  if (messageSourceKind(message) === 'compact-checkpoint') return false
+  const form = messageSourceForm(message)
+  return form !== undefined && RETIRABLE_USER_CONTEXT_FORMS.has(form)
+}
+
 export function messageValue(message: RequestMessage): unknown {
   return message.role === 'tool'
     ? {
@@ -288,12 +318,12 @@ export function prefixMatches(messages: readonly RequestMessage[], sentCount: nu
   )
 }
 
-/** 提取排除 `role === 'developer'` 后的对话主干消息（`system / user / assistant / tool`）。 */
+/** 提取排除可退役注入消息（`developer` 及 `user` 瞬态 `notice`/`snapshot`）后的对话主干消息。 */
 export function coreMessages(messages: readonly RequestMessage[]): RequestMessage[] {
-  return messages.filter((message) => message.role !== 'developer')
+  return messages.filter((message) => !isRetirableInjectedMessage(message))
 }
 
-/** 计算对话主干（排除 `role === 'developer'`）的前缀哈希。 */
+/** 计算对话主干（排除可退役注入消息）的前缀哈希。 */
 export function corePrefixHash(messages: readonly RequestMessage[], count?: number): string {
   const core = coreMessages(messages)
   return prefixHash(core, count ?? core.length)
@@ -309,16 +339,16 @@ export function coreSkeletonPrefixHash(messages: readonly RequestMessage[], coun
   return hash.digest('hex')
 }
 
-/** 单条 `developer` 消息的稳定短指纹（128 bit hex），用于检测纯退休 vs 原地改写/中插。 */
+/** 单条可退役注入消息的稳定短指纹（128 bit hex），用于检测纯退休 vs 原地改写/中插。 */
 export function developerDigest(message: RequestMessage): string {
   return createHash('sha256').update(messageFingerprint(message)).digest('hex').slice(0, 32)
 }
 
-/** 按顺序提取已发送消息序列中全部 `role === 'developer'` 消息的指纹。 */
+/** 按顺序提取已发送消息序列中全部可退役注入消息（`developer` 及 `user` 瞬态 `notice`/`snapshot`）的指纹。 */
 export function developerMessageDigests(messages: readonly RequestMessage[]): string[] {
   const digests: string[] = []
   for (const message of messages) {
-    if (message.role === 'developer') digests.push(developerDigest(message))
+    if (isRetirableInjectedMessage(message)) digests.push(developerDigest(message))
   }
   return digests
 }
@@ -340,7 +370,7 @@ function resolveCoreOffset(
   const coreIndices: number[] = []
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]!
-    if (message.role !== 'developer') {
+    if (!isRetirableInjectedMessage(message)) {
       currentCore.push(message)
       coreIndices.push(index)
     }
@@ -352,21 +382,21 @@ function resolveCoreOffset(
   const known = sentDeveloperDigests ?? []
   let knownCursor = 0
 
-  // 校验历史主干区间 [0 .. lastCoreIdx] 内的 developer 消息必须是原已发序列的严格有序子序列
+  // 校验历史主干区间 [0 .. lastCoreIdx] 内的可退役注入消息必须是原已发序列的严格有序子序列
   for (let index = 0; index <= lastCoreIdx; index += 1) {
     const message = messages[index]!
-    if (message.role !== 'developer') continue
+    if (!isRetirableInjectedMessage(message)) continue
     const digest = developerDigest(message)
     const found = known.indexOf(digest, knownCursor)
     if (found < 0) return undefined
     knownCursor = found + 1
   }
 
-  // 越过紧邻历史主干末尾、上轮已发送且尚未退休的 developer 消息
+  // 越过紧邻历史主干末尾、上轮已发送且尚未退休的可退役注入消息
   let deltaStartIndex = lastCoreIdx + 1
   while (deltaStartIndex < messages.length) {
     const message = messages[deltaStartIndex]!
-    if (message.role !== 'developer') break
+    if (!isRetirableInjectedMessage(message)) break
     const digest = developerDigest(message)
     const found = known.indexOf(digest, knownCursor)
     if (found < 0) break
@@ -378,13 +408,13 @@ function resolveCoreOffset(
 }
 
 /**
- * 尝试在「宿主/插件批量退休历史 `developer` 注入消息（如 `dsh-mnemon` 快照退休）」后原位对齐游标。
+ * 尝试在「宿主/插件批量退休历史可退役注入消息（如 `developer` 快照或 `user` 瞬态 `notice`/`snapshot`）」后原位对齐游标。
  *
  * 只有当以下条件全部满足时才返回对齐后的 `deltaStartIndex`，否则返回 `undefined`：
- * 1. 非 `developer` 主干消息的前 `coreSentCount` 条与 `coreSentHash` 100% 一致；
- * 2. 历史主干区间内的 `developer` 消息是 `sentDeveloperDigests` 的严格有序子序列
+ * 1. 对话主干消息的前 `coreSentCount` 条与 `coreSentHash` 100% 一致；
+ * 2. 历史主干区间内的可退役注入消息是 `sentDeveloperDigests` 的严格有序子序列
  *    （即仅发生了纯退休删除，没有原地改写旧内容，也没有在历史中间插入新内容）；
- * 3. 若历史主干末尾紧邻着上轮已发过且未退休的 `developer` 消息，游标自动越过它们，
+ * 3. 若历史主干末尾紧邻着上轮已发过且未退休的可退役注入消息，游标自动越过它们，
  *    精准停在上一轮 assistant 输出（或新增量）之前。
  */
 export function resolveDeveloperRetirementOffset(
@@ -442,13 +472,13 @@ export function resolveAlignedPrefixOffset(
         msgIdx += 1
         continue
       }
-      if (sentMsg.role === 'developer') {
+      if (isRetirableInjectedMessage(sentMsg)) {
         sentIdx += 1
         continue
       }
       return undefined
     }
-    while (sentIdx < record.sentMessages.length && record.sentMessages[sentIdx]!.role === 'developer') {
+    while (sentIdx < record.sentMessages.length && isRetirableInjectedMessage(record.sentMessages[sentIdx]!)) {
       sentIdx += 1
     }
     if (sentIdx < record.sentMessages.length) return undefined
@@ -480,7 +510,7 @@ export function resolveAlignedPrefixOffset(
 
 /**
  * 校验 `prefix` 是否是内存已发送历史 `sentMessages` 的严格有序真前缀（允许 `system` 刷新、
- * `developer` 退休、工具结果中段裁剪与图片 offload）。
+ * 可退役注入消息退休、工具结果中段裁剪与图片 offload）。
  * 用于阶段 2 压缩保留近期尾巴（截断点可落在多步工具回合中间的 `tool/result` 上）时精确验证归属。
  */
 export function isVerifiedSentPrefix(
@@ -498,7 +528,7 @@ export function isVerifiedSentPrefix(
       sentIdx += 1
       continue
     }
-    if (sentMsg.role === 'developer') {
+    if (isRetirableInjectedMessage(sentMsg)) {
       sentIdx += 1
       continue
     }
@@ -723,8 +753,9 @@ export class ContinuationState {
     const prefix = options.messages.slice(0, batch.tailStartIndex)
 
     // 双指针校验前缀：允许宿主在工具等待期间原地刷新 `role === 'system'`、
-    // 退休已发送的历史 `role === 'developer'` 注入消息、对历史 `tool/result` 做标准中段裁剪
-    // 以及对历史图片做 `image/offload`；任何内容篡改、缺失或历史中间新插内容仍严格拒绝。
+    // 退休已发送的历史可退役注入消息（`developer` 及 `user` 瞬态 `notice`/`snapshot`）、
+    // 对历史 `tool/result` 做标准中段裁剪以及对历史图片做 `image/offload`；
+    // 任何内容篡改、缺失或历史中间新插内容仍严格拒绝。
     let histIdx = 0
     let prefIdx = 0
     while (histIdx < this.#history.length && prefIdx < prefix.length) {
@@ -739,13 +770,13 @@ export class ContinuationState {
         prefIdx += 1
         continue
       }
-      if (entry.role === 'developer') {
+      if (isRetirableInjectedMessage(entry.message)) {
         histIdx += 1
         continue
       }
       return undefined
     }
-    while (histIdx < this.#history.length && this.#history[histIdx]!.role === 'developer') {
+    while (histIdx < this.#history.length && isRetirableInjectedMessage(this.#history[histIdx]!.message)) {
       histIdx += 1
     }
     if (histIdx < this.#history.length) return undefined

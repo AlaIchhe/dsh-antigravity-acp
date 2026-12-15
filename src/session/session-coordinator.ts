@@ -591,7 +591,7 @@ export class SessionCoordinator {
         }
         if (check.deltaStartIndex !== undefined) {
           log?.info(
-            `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${live.sentCount} → ${check.deltaStartIndex}），` +
+            `antigravity-acp: 检测到历史注入消息已退休（offset ${live.sentCount} → ${check.deltaStartIndex}），` +
               '已按主干原位对齐复用原 ACP 会话（免冷重放）',
           )
         }
@@ -678,7 +678,7 @@ export class SessionCoordinator {
     }
     if (check.deltaStartIndex !== undefined) {
       log?.info(
-        `antigravity-acp: 检测到历史 developer 注入消息已退休（offset ${entry.sentCount} → ${check.deltaStartIndex}），` +
+        `antigravity-acp: 检测到历史注入消息已退休（offset ${entry.sentCount} → ${check.deltaStartIndex}），` +
           '将按主干原位对齐 session/resume（免冷重放）',
       )
     }

@@ -36,6 +36,8 @@ import {
   developerMessageDigests,
   historyMessageMatches,
   incrementalMessages,
+  isRetirableInjectedMessage,
+  isVerifiedSentPrefix,
   outputHash,
   prefixHash,
   ROUTE_FINGERPRINT_VERSION,
@@ -2873,5 +2875,244 @@ describe('session continuity, persistence, fork & compaction', () => {
 
     await adapter2.dispose()
     await store2.close()
+  })
+
+  it('Issue #26: tolerates retirement of transient user notice/snapshot injections across reuse, resume, continuation, and compaction fork while keeping recall/user strict', async () => {
+    const sys = createSystemMessage('SYS')
+    const dev = createDeveloperMessage({
+      content: [{ type: 'text', text: 'dev-snapshot' }],
+      source: { kind: 'tool-registry' } as never,
+    })
+    const autoRecallNotice = createUserMessage({
+      content: [{ type: 'text', text: '[dsh-world auto-recall preview]' }],
+      source: { kind: 'dsh-world-auto-recall', form: 'notice', summary: 'auto recall', worldId: 'default' } as never,
+    })
+    const alarmNotice = createUserMessage({
+      content: [{ type: 'text', text: '[dsh-world alarm state]' }],
+      source: { kind: 'dsh-world-alarm-state', form: 'notice', summary: 'alarm state' } as never,
+    })
+    const runtimeSnapshot = createUserMessage({
+      content: [{ type: 'text', text: '[runtime context snapshot]' }],
+      source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'env', text: 'ok' }] } as never,
+    })
+    const worldHistoryRecall = createUserMessage({
+      content: [{ type: 'text', text: '[dsh-world recalled memory block]' }],
+      source: { kind: 'dsh-world-history', form: 'recall' } as never,
+    })
+    const instructionsMsg = createUserMessage({
+      content: [{ type: 'text', text: '[skill instructions]' }],
+      source: { kind: 'skill-invocation', name: 'office', form: 'instructions' } as never,
+    })
+    const plainPluginMsg = createUserMessage({
+      content: [{ type: 'text', text: '[opaque plugin context without form]' }],
+      source: { kind: 'custom-plugin' } as never,
+    })
+    const directUser = createUserMessage({
+      content: [{ type: 'text', text: '之前聊过的方案继续' }],
+      source: { kind: 'user' },
+    })
+    const scheduleWithNoticeForm = createUserMessage({
+      content: [{ type: 'text', text: 'cron trigger' }],
+      source: { kind: 'schedule', form: 'notice', summary: 'scheduled run' } as never,
+    })
+    const agentRelay = createUserMessage({
+      content: [{ type: 'text', text: 'task from lead' }],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: 'lead' } as never,
+    })
+    const compactCheckpoint = createUserMessage({
+      content: [{ type: 'text', text: 'compaction summary' }],
+      source: { kind: 'compact-checkpoint', form: 'notice' } as never,
+    })
+
+    // 1. 精确判定矩阵：仅放行 developer 与非驱动源的 user(notice/snapshot)；严格拒绝 recall / instructions / 无 form / 驱动请求 / compact-checkpoint
+    expect(isRetirableInjectedMessage(dev)).toBe(true)
+    expect(isRetirableInjectedMessage(autoRecallNotice)).toBe(true)
+    expect(isRetirableInjectedMessage(alarmNotice)).toBe(true)
+    expect(isRetirableInjectedMessage(runtimeSnapshot)).toBe(true)
+    expect(isRetirableInjectedMessage(worldHistoryRecall)).toBe(false)
+    expect(isRetirableInjectedMessage(instructionsMsg)).toBe(false)
+    expect(isRetirableInjectedMessage(plainPluginMsg)).toBe(false)
+    expect(isRetirableInjectedMessage(directUser)).toBe(false)
+    expect(isRetirableInjectedMessage(scheduleWithNoticeForm)).toBe(false)
+    expect(isRetirableInjectedMessage(agentRelay)).toBe(false)
+    expect(isRetirableInjectedMessage(compactCheckpoint)).toBe(false)
+    expect(isRetirableInjectedMessage(sys)).toBe(false)
+
+    // 2. 轮间热复用（内存）+ 跨进程 session/resume（落盘 sessions.json）：退役 dsh-world notice 与 runtime snapshot 后原位对齐，不触发 reset-fresh
+    const dir = mkdtempSync(join(tmpdir(), 'agy-issue26-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const coord = new SessionCoordinator('/work', store)
+    const base = { provider: 'antigravity-acp', model: 'gemini-4-neon', system: 'SYS' }
+    const u1 = directUser
+    const a1 = createAssistantMessage({
+      content: [{ type: 'text', text: '收到，继续处理' }],
+      source: { provider: base.provider, model: base.model },
+    })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: '下一轮问题' }], source: { kind: 'user' } })
+    const sentRound1 = [sys, runtimeSnapshot, autoRecallNotice, u1, alarmNotice]
+
+    const link = { closed: false } as never
+    const live = coord.registerNew({
+      key: 'sess-issue26::chat',
+      link,
+      sessionId: 'acp-issue26-1',
+      systemViaMeta: false,
+      options: { ...base, messages: sentRound1 },
+      accountId: 'primary',
+      accountRevision: 1,
+    })
+    coord.advance(live, { ...base, messages: sentRound1 }, a1.content, true, 'delivered')
+    await store.flush()
+
+    // 下一轮：dsh-world 通过空 system/message 原地退役 autoRecallNotice 与 alarmNotice，runtimeSnapshot 也被退役，并追加 u2
+    const nextTurnRetiredAll = [sys, u1, a1, u2]
+    const reuseDecision = await coord.decide({
+      key: 'sess-issue26::chat',
+      options: { ...base, messages: nextTurnRetiredAll },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(reuseDecision.kind).toBe('reuse')
+    if (reuseDecision.kind === 'reuse') {
+      expect(reuseDecision.deltaStartIndex).toBe(2)
+      expect(incrementalMessages(nextTurnRetiredAll, reuseDecision.deltaStartIndex!)).toEqual([u2])
+    }
+
+    // 跨进程重启后从磁盘 sessions.json 恢复同样直接走 resume，而非 reset-fresh 冷重放
+    const reloadedCoord = new SessionCoordinator('/work', createFileSessionStore(dir))
+    const resumeDecision = await reloadedCoord.decide({
+      key: 'sess-issue26::chat',
+      options: { ...base, messages: nextTurnRetiredAll },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(resumeDecision.kind).toBe('resume')
+    if (resumeDecision.kind === 'resume') {
+      expect(resumeDecision.deltaStartIndex).toBe(2)
+      expect(resumeDecision.entry.sentDeveloperDigests).toEqual(developerMessageDigests(sentRound1))
+    }
+
+    // 边界：末尾未退役的 alarmNotice 后紧跟新一轮到达的新 notice（即使文本相似），游标只越过旧的那条
+    const newAlarmNotice = createUserMessage({
+      content: [{ type: 'text', text: '[dsh-world alarm state]' }],
+      source: { kind: 'dsh-world-alarm-state', form: 'notice', summary: 'alarm state' } as never,
+    })
+    const partialRetiredWithNewNotice = [sys, u1, alarmNotice, a1, newAlarmNotice, u2]
+    const resumePartial = await reloadedCoord.decide({
+      key: 'sess-issue26::chat',
+      options: { ...base, messages: partialRetiredWithNewNotice },
+      hasPriorHistory: true,
+      resumeEnabled: true,
+      hasValidBridgeScope: () => true,
+      currentAccountId: 'primary',
+      currentAccountRevision: 1,
+    })
+    expect(resumePartial.kind).toBe('resume')
+    if (resumePartial.kind === 'resume') {
+      expect(resumePartial.deltaStartIndex).toBe(3)
+      expect(incrementalMessages(partialRetiredWithNewNotice, resumePartial.deltaStartIndex!)).toEqual([
+        newAlarmNotice,
+        u2,
+      ])
+    }
+
+    // 3. 安全防御边界：原地篡改旧 notice 或历史中间插入新 notice → 必须拒绝复用并安全降级 reset-fresh
+    const tamperedNotice = {
+      ...autoRecallNotice,
+      content: [{ type: 'text', text: '[TAMPERED auto-recall]' }],
+    } as RequestMessage
+    expect(
+      evaluateRecordContinuity(live, { ...base, messages: [sys, tamperedNotice, u1, a1, u2] }, '/work', 'primary'),
+    ).toMatchObject({ ok: false, kind: 'reset-fresh' })
+    expect(
+      evaluateRecordContinuity(live, { ...base, messages: [sys, newAlarmNotice, u1, a1, u2] }, '/work', 'primary'),
+    ).toMatchObject({ ok: false, kind: 'reset-fresh' })
+
+    // 4. 安全隔离边界：form: 'recall'（dsh-world 离开世界工作区撤回记忆块）退役必须触发 reset-fresh，不得静默复用
+    const sentWithRecall = [sys, worldHistoryRecall, u1]
+    const recallRecord = {
+      sessionId: 'acp-issue26-recall',
+      cwd: '/work',
+      sentCount: sentWithRecall.length,
+      sentHash: prefixHash(sentWithRecall),
+      coreSentCount: coreMessages(sentWithRecall).length,
+      coreSentHash: corePrefixHash(sentWithRecall),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentWithRecall),
+      sentDeveloperDigests: developerMessageDigests(sentWithRecall),
+      sentMessages: sentWithRecall,
+      outputHash: outputHash(a1.content),
+      route: routeFingerprint(base),
+      routeBase: routeBaseFingerprint(base),
+      routeSystem: routeSystemFingerprint(base),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      accountId: 'primary',
+    }
+    expect(
+      evaluateRecordContinuity(recallRecord, { ...base, messages: [sys, u1, a1, u2] }, '/work', 'primary'),
+    ).toMatchObject({ ok: false, kind: 'reset-fresh' })
+
+    // 5. 步间工具续轮 ContinuationState：工具等待期间退役历史 user(notice/snapshot)，仍接受续轮
+    const tcId = ToolCallId('call-issue26-1')
+    const tcBlock: ToolCallBlock = { type: 'tool-call', id: tcId, name: 'read', arguments: '{"file_path":"/a"}' }
+    const aCall = createAssistantMessage({
+      content: [tcBlock],
+      source: { provider: base.provider, model: base.model },
+    })
+    const tr = createToolResultMessage({
+      callId: tcId,
+      content: [{ type: 'text', text: 'file content' }],
+      isError: false,
+    })
+    const cont = new ContinuationState({ ...base, messages: [sys, runtimeSnapshot, autoRecallNotice, u1] })
+    cont.emitted(tcBlock)
+    expect(cont.accepts({ ...base, messages: [sys, u1, aCall, tr] }, 1)).toBe(true)
+
+    // 6. 阶段 2 压缩真前缀校验 isVerifiedSentPrefix：退役历史 user(notice) 后仍精确验证通过
+    expect(isVerifiedSentPrefix([sys, u1, aCall], [sys, runtimeSnapshot, autoRecallNotice, u1, aCall, tr])).toBe(true)
+
+    // 7. 组合场景：跨进程 resume 同时遇到 user(notice) 退役 + tool/result 中段裁剪（走 coreSkeletonHash）
+    const longToolText = `${'HEAD_'.repeat(300)}${'MIDDLE_'.repeat(300)}${'TAIL_'.repeat(300)}`
+    const trLong = createToolResultMessage({
+      callId: tcId,
+      content: [{ type: 'text', text: longToolText }],
+      isError: false,
+    })
+    const trLongPruned = {
+      ...trLong,
+      content: [{ type: 'text', text: `${'HEAD_'.repeat(300)}${DSH_TOOL_RESULT_PRUNE_MARKER}${'TAIL_'.repeat(300)}` }],
+    } as RequestMessage
+    const sentCombo = [sys, autoRecallNotice, u1, aCall, trLong]
+    const comboDiskRecord = {
+      sessionId: 'acp-issue26-combo',
+      cwd: '/work',
+      sentCount: sentCombo.length,
+      sentHash: prefixHash(sentCombo),
+      coreSentCount: coreMessages(sentCombo).length,
+      coreSentHash: corePrefixHash(sentCombo),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentCombo),
+      sentDeveloperDigests: developerMessageDigests(sentCombo),
+      outputHash: outputHash(a1.content),
+      route: routeFingerprint(base),
+      routeBase: routeBaseFingerprint(base),
+      routeSystem: routeSystemFingerprint(base),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      accountId: 'primary',
+    }
+    const comboCheck = evaluateRecordContinuity(
+      comboDiskRecord,
+      { ...base, messages: [sys, u1, aCall, trLongPruned, a1, u2] },
+      '/work',
+      'primary',
+    )
+    expect(comboCheck).toEqual({ ok: true, needsConfigUpdate: false, deltaStartIndex: 4 })
+
+    await store.close()
   })
 })
