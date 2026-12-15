@@ -123,9 +123,12 @@ async function waitForRemoteFace(ctx: ClientContextLike, timeoutMs = FACE_WAIT_M
 }
 
 export async function mountAntigravityRemote(ctx: ClientContextLike): Promise<() => void | Promise<void>> {
-  const mount = ctx.remote?.$mount
-  if (typeof mount !== 'function') return () => undefined
-  const dispose = await mount.call(ctx.remote, {
+  if (typeof ctx.remote?.$mount !== 'function') return () => undefined
+  // Call through the traceable remote proxy directly. Extracting the method
+  // and using `.call(ctx.remote, ...)` loses Cordis's shadow context, so the
+  // gateway reads `typert` from this plugin's context (which does not inject
+  // it). See mountContribution in @deepseek-ai/dsh-api-gateway.
+  const dispose = await ctx.remote.$mount({
     package: PACKAGE_NAME,
     descriptors: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
   })
