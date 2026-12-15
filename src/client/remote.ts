@@ -104,11 +104,12 @@ const STREAM_RECONNECT_MS = 3_000
 
 function readRemoteFace(ctx: ClientContextLike): AntigravityRawRemoteFace | undefined {
   const viaGet = ctx.get?.(`remote.${REMOTE_SERVICE_NAME}`) as AntigravityRawRemoteFace | undefined
-  if (viaGet && typeof viaGet.readQuota === 'function') return viaGet
-  const viaRemote = (ctx.remote as Record<string, unknown> | undefined)?.[REMOTE_SERVICE_NAME] as
-    | AntigravityRawRemoteFace
-    | undefined
-  return viaRemote && typeof viaRemote.readQuota === 'function' ? viaRemote : undefined
+  // Do not fall back to `ctx.remote[REMOTE_SERVICE_NAME]` here.  Cordis treats
+  // undeclared nested service properties as a hard access error ("without
+  // inject"), which is exactly what the settings page hit while the Typert
+  // namespace was still being mounted.  `ctx.get()` is the non-throwing lookup
+  // path and also works for a namespace registered after client startup.
+  return viaGet && typeof viaGet.readQuota === 'function' ? viaGet : undefined
 }
 
 async function waitForRemoteFace(ctx: ClientContextLike, timeoutMs = FACE_WAIT_MS): Promise<AntigravityRawRemoteFace> {
