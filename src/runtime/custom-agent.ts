@@ -24,6 +24,12 @@ import { resolveCacheDir } from './binary.js'
 
 export const MANAGED_CUSTOM_AGENT_NAME = 'dsh-bridge'
 export const MANAGED_CUSTOM_AGENT_DIRNAME = 'managed-agent'
+/**
+ * 托管 `PreToolUse` hook 超时上限（秒）。
+ * `agy 1.5.25+` 起用户/工作区 `PreToolUse` hook 超时或异常将 fail-open 放行，
+ * 放宽至 15 秒可在高负载/冷启动/杀软扫描抖动下避免误放行，正常执行仍为几十毫秒即返回。
+ */
+export const MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC = 15
 
 export interface ManagedCustomAgentOptions {
   /** 是否在 `dsh-bridge` 中按需暴露原生 `generate_image`（Nano Banana）工具；默认 `false`。 */
@@ -87,7 +93,7 @@ export function buildManagedHooksJson(
             {
               type: 'command',
               command: `${quotedNode} ./hooks/force-ask.mjs`,
-              timeout: 5,
+              timeout: MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC,
             },
           ],
         },
@@ -97,7 +103,7 @@ export function buildManagedHooksJson(
             {
               type: 'command',
               command: `${quotedNode} ./hooks/deny-native.mjs`,
-              timeout: 5,
+              timeout: MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC,
             },
           ],
         },

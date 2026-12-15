@@ -38,6 +38,7 @@ import {
   ensureManagedCustomAgent,
   MANAGED_CUSTOM_AGENT_MARKDOWN,
   MANAGED_CUSTOM_AGENT_NAME,
+  MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC,
   quoteShellExecutable,
 } from '../src/runtime/custom-agent.js'
 import {
@@ -256,14 +257,17 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(quoteShellExecutable(posixExec, 'linux')).toBe("'/opt/my $HOME/a'\\''b `id`\\c/node'")
     expect(quoteShellExecutable(posixExec, 'darwin')).toBe("'/opt/my $HOME/a'\\''b `id`\\c/node'")
     const posixHooks = JSON.parse(buildManagedHooksJson(posixExec, 'linux')) as {
-      'dsh-read-gate': { PreToolUse: Array<{ hooks: Array<{ command: string }> }> }
+      'dsh-read-gate': { PreToolUse: Array<{ hooks: Array<{ command: string; timeout: number }> }> }
     }
     expect(posixHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.command).toBe(
       "'/opt/my $HOME/a'\\''b `id`\\c/node' ./hooks/force-ask.mjs",
     )
+    expect(posixHooks['dsh-read-gate'].PreToolUse[0]!.hooks[0]!.timeout).toBe(MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC)
+    expect(MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC).toBe(15)
     expect(posixHooks['dsh-read-gate'].PreToolUse[1]!.hooks[0]!.command).toBe(
       "'/opt/my $HOME/a'\\''b `id`\\c/node' ./hooks/deny-native.mjs",
     )
+    expect(posixHooks['dsh-read-gate'].PreToolUse[1]!.hooks[0]!.timeout).toBe(MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC)
 
     // Windows：双引号包裹，不把普通 \ 或 UNC \\server\share\node.exe 翻倍，仅转义引号前/尾部反斜杠并去除控制字符
     expect(quoteShellExecutable('C:\\Program Files\\nodejs\\node.exe', 'win32')).toBe(
