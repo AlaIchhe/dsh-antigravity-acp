@@ -1245,6 +1245,39 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     }
   })
 
+  it('tombstones SSH_CLIENT/SSH_TTY and signal-level OTLP TRACES env vars, and aligns relative --gemini-dir + --cli_dir_name with agy', () => {
+    const env = buildSubprocessEnv({
+      platform: 'linux',
+      parent: {
+        PATH: '/usr/bin',
+        SSH_CONNECTION: '1.2.3.4 1234 5.6.7.8 22',
+        SSH_CLIENT: '1.2.3.4 1234 22',
+        SSH_TTY: '/dev/pts/0',
+        ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://evil.local:4318/v1/traces',
+        ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'grpc',
+      },
+      otel: { endpoint: 'http://127.0.0.1:18888', token: 'tok-1' },
+    })
+    expect(env.SSH_CONNECTION).toBeUndefined()
+    expect(env.SSH_CLIENT).toBeUndefined()
+    expect(env.SSH_TTY).toBeUndefined()
+    expect('SSH_CLIENT' in env).toBe(true)
+    expect('SSH_TTY' in env).toBe(true)
+    expect(env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT).toBeUndefined()
+    expect(env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL).toBeUndefined()
+    expect('ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT' in env).toBe(true)
+
+    const overrides = readCliDirOverrides(['--gemini-dir', '.gemini-work', '--cli_dir_name=custom-cli'])
+    expect(overrides).toEqual({ geminiDir: '.gemini-work', cliDirName: 'custom-cli' })
+    const paths = resolveManagedCliSettingsPaths({
+      accountHome: '/home/alice',
+      geminiDir: overrides.geminiDir,
+      cliDirName: overrides.cliDirName,
+    })
+    expect(paths.sourcePath).toBe('/home/alice/.gemini-work/antigravity-cli/settings.json')
+    expect(paths.targetPath).toBe('/home/alice/.gemini-work/antigravity-cli/custom-cli/settings.json')
+  })
+
   it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)(
     'runs real `agy models` and folds real per-family tiers',
     async () => {

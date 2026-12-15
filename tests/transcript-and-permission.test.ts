@@ -226,7 +226,15 @@ describe('permission handoff & diagnostics', () => {
           kind: 'execute',
           title: 'Run secret command',
           rawInput: { command: 'echo top-secret' },
-          _meta: { antigravity: { autoReview: { decision: 'escalate', trigger: 'shell', escalated: true } } },
+          _meta: {
+            antigravity: {
+              autoReview: {
+                decision: 'escalated',
+                mode: 'auto',
+                trigger: { type: 'shell', detail: 'destructive command' },
+              },
+            },
+          },
         },
       }),
       { sessionId: 'sess-1', serverName: 'dsh-tools', toolNames: ['bash'] },
@@ -237,7 +245,11 @@ describe('permission handoff & diagnostics', () => {
       kind: 'execute',
       titlePresent: true,
       metaPresent: true,
-      autoReview: { decision: 'escalate', trigger: 'shell', escalated: true },
+      autoReview: {
+        decision: 'escalated',
+        mode: 'auto',
+        trigger: { type: 'shell', detail: 'destructive command' },
+      },
       inputShape: 'object',
       options: ['allow_once', 'reject_once'],
     })

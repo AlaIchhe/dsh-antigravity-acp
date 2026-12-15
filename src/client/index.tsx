@@ -1,34 +1,35 @@
 /**
  * Web Client 插件入口（经 rolldown 打包成单文件 `dist/client.js`）。
  *
- * 全面适配 `dsh-provider-ui@1.0.1`：
+ * 全面适配 `dsh-provider-ui@1.1.0`：
  * - 通过 `registerProviderSettings` 完成双槽位注册（`settings.section` + `plugins.bundle.config`，
- *   使用 DSH 0.3.0 `slots.register(options, component)` 契约）与 `UiProvider` 自动桥接；
+ *   遵循联合类型 `DshSettingsPageProps` 与内部 `ctx.inject(['slots', 'theme', 'uiResponsive'])` 生命周期契约）；
  * - 通过 `registerComposerQuotaSlot` 自动桥接 `DocumentPortal` / `DocumentViewport` / `Theme` / `Mobile`；
  * - `remote.antigravity` 绝不写进 `inject`，采用共享 `startConflictRetry` 挂载并启动 `watchEvents` 实时流。
  */
 import {
+  type Disposer,
   type DshClientContext,
   type DshComposerSlotProps,
-  type DshPluginConfigViewProps,
+  type DshSettingsPageProps,
   type DshSettingsSectionIconProps,
-  type DshSettingsSectionProps,
   type DshSlotRegistry,
   registerComposerQuotaSlot,
   registerProviderSettings,
 } from 'dsh-provider-ui'
 import { startConflictRetry } from '../shared/retry.js'
 import { PACKAGE_NAME } from '../shared/rpc-contract.js'
-import { type ClientLocaleServiceLike, registerClientLocales } from './i18n.js'
+import { type ClientLocaleServiceLike, registerClientLocales, resolveProviderUiMessages } from './i18n.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from './quota-view.js'
 import { type ClientContextLike, createAntigravityClientApi, mountAntigravityRemote } from './remote.js'
 import { AntigravitySettingsCard } from './settings/SettingsCard.js'
 
-interface ClientCordisContext extends ClientContextLike {
+interface ClientCordisContext extends ClientContextLike, DshClientContext {
   slots: DshSlotRegistry
   modelDirectories?: { directoryFor(sessionId: string): { store: ModelDirectoryStoreLike } }
   effect(fn: () => (() => void | Promise<void>) | void, label?: string): void
-  inject(deps: readonly string[], fn: (scope: ClientCordisContext) => void): void
+  inject(deps: string[], fn: (scope: ClientCordisContext) => Disposer): { dispose: Disposer }
+  inject(deps: string[], fn: (scope: ClientCordisContext) => void): { dispose: Disposer }
 }
 
 const CLIENT_MOUNT_RETRY_MS = 100
@@ -45,7 +46,7 @@ function AntigravityNavIcon({ size }: DshSettingsSectionIconProps) {
 
 const clientPlugin = {
   name: PACKAGE_NAME,
-  inject: ['slots', 'remote', 'remote.settings'],
+  inject: ['slots', 'remote', 'remote.settings', 'theme', 'uiResponsive'],
   apply(ctx: ClientCordisContext): void {
     const getLocale = (): ClientLocaleServiceLike | undefined =>
       ctx.get?.('locale') as ClientLocaleServiceLike | undefined
@@ -70,7 +71,7 @@ const clientPlugin = {
 
     ctx.effect(() => api.startEventStream(), 'antigravity-acp: watch host events')
 
-    function BoundSettingsPage(_props: DshSettingsSectionProps & Partial<DshPluginConfigViewProps>) {
+    function BoundSettingsPage(_props: DshSettingsPageProps) {
       return <AntigravitySettingsCard remote={ctx.remote} api={api} locale={getLocale()} />
     }
     BoundSettingsPage.displayName = 'AntigravityBoundSettingsPage'
@@ -78,13 +79,14 @@ const clientPlugin = {
     ctx.effect(
       () =>
         registerProviderSettings(
-          ctx as unknown as DshClientContext,
+          ctx,
           {
             id: 'antigravity-acp',
             order: 42,
             label: () => 'Antigravity ACP',
             icon: AntigravityNavIcon,
             bundleKey: PACKAGE_NAME,
+            messages: () => resolveProviderUiMessages(getLocale()),
           },
           BoundSettingsPage,
         ),
@@ -102,10 +104,11 @@ const clientPlugin = {
       scope.effect(
         () =>
           registerComposerQuotaSlot(
-            scope as unknown as DshClientContext,
+            scope,
             {
               id: 'antigravity-quota',
               order: 1002,
+              messages: () => resolveProviderUiMessages(getLocale()),
             },
             renderQuotaPill,
           ),

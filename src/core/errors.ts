@@ -1,77 +1,79 @@
 /**
- * 统一错误码注册表与结构化错误基类。
+ * 全仓唯一权威错误码注册表与 DSH `LlmError` 边界转换器。
  *
- * 集中收敛全仓 link / bridge / adapter / turn / routing / runtime 错误码，
- * 消除散落的裸字符串字面量与重复常量定义，全链路保留 `cause`。
+ * - link / bridge / adapter / turn / routing 各层均从此文件导入并重导出，杜绝双轨分裂；
+ * - `toLlmError()` 确保越过 `LlmAdapter` 边界的 `AgentLinkError` / 内部错误经 `LlmError.fromFailure`
+ *   无损保留 `code` 与 `cause`，不被 DSH `normalizeLlmFailure` 抹平为 `'UNKNOWN'`。
  */
-import { isRecord } from '../shared/guards.js'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import { errorMessage, isRecord } from '../shared/guards.js'
 
+/** 协议层错误码（`AgentLink` 抛出）。 */
 export const AGY_LINK_ERROR = {
-  PROTOCOL_VIOLATION: 'AGY_PROTOCOL_VIOLATION',
-  LINK_CLOSED: 'AGY_LINK_CLOSED',
+  /** 子进程启动失败或 stdio 形状不符合预期。 */
+  LAUNCH_FAILED: 'AGY_LAUNCH_FAILED',
+  /** initialize 握手超时。 */
   HANDSHAKE_TIMEOUT: 'AGY_HANDSHAKE_TIMEOUT',
+  /** 普通请求等待响应超时。 */
   REQUEST_TIMEOUT: 'AGY_REQUEST_TIMEOUT',
-  REQUEST_ABORTED: 'AGY_REQUEST_ABORTED',
-  PROMPT_TIMEOUT: 'AGY_PROMPT_TIMEOUT',
-  SESSION_NOT_FOUND: 'AGY_SESSION_NOT_FOUND',
+  /** 链接已关闭后再发起请求，或链接对端断开。 */
+  LINK_CLOSED: 'AGY_LINK_CLOSED',
+  /** 收到无法路由/结构非法的消息。 */
+  PROTOCOL_VIOLATION: 'AGY_PROTOCOL_VIOLATION',
+  /** 对端以 JSON-RPC error 显式拒绝。 */
   AGENT_REFUSED: 'AGY_AGENT_REFUSED',
-  AGENT_ERROR: 'AGY_AGENT_ERROR',
+  /** 未完成 initialize 就调用会话方法。 */
+  NOT_INITIALIZED: 'AGY_NOT_INITIALIZED',
+  INCOMPATIBLE_PROTOCOL: 'AGY_INCOMPATIBLE_PROTOCOL',
+  UNSUPPORTED_CAPABILITY: 'AGY_UNSUPPORTED_CAPABILITY',
 } as const
 
 export type AgyLinkErrorCode = (typeof AGY_LINK_ERROR)[keyof typeof AGY_LINK_ERROR]
 
+/** 私有 loopback MCP 桥错误码。 */
 export const AGY_BRIDGE_ERROR = {
-  BRIDGE_CLOSED: 'AGY_BRIDGE_CLOSED',
-  INVALID_CALL_ID: 'AGY_INVALID_CALL_ID',
-  SCOPE_MISSING: 'AGY_SCOPE_MISSING',
-  CALL_NOT_FOUND: 'AGY_CALL_NOT_FOUND',
-  TOOL_CALL_TIMEOUT: 'AGY_TOOL_CALL_TIMEOUT',
+  NOT_LISTENING: 'AGY_BRIDGE_NOT_LISTENING',
+  UNAUTHORIZED: 'AGY_BRIDGE_UNAUTHORIZED',
+  UNKNOWN_TOOL: 'AGY_BRIDGE_UNKNOWN_TOOL',
+  CLOSED: 'AGY_BRIDGE_CLOSED',
+  UNKNOWN_SESSION: 'AGY_BRIDGE_UNKNOWN_SESSION',
+  INVALID_ARGUMENTS: 'AGY_BRIDGE_INVALID_ARGUMENTS',
 } as const
 
 export type AgyBridgeErrorCode = (typeof AGY_BRIDGE_ERROR)[keyof typeof AGY_BRIDGE_ERROR]
 
+/** 会话适配层错误码。 */
 export const AGY_ADAPTER_ERROR = {
   SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
-  IMAGE_UNAVAILABLE: 'AGY_IMAGE_UNAVAILABLE',
 } as const
 
 export type AgyAdapterErrorCode = (typeof AGY_ADAPTER_ERROR)[keyof typeof AGY_ADAPTER_ERROR]
 
+/** 单回合执行与上游伪正文通告错误码。 */
 export const AGY_TURN_ERROR = {
-  PROMPT_TIMEOUT: AGY_LINK_ERROR.PROMPT_TIMEOUT,
+  NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
+  /** 与 DSH `@deepseek-ai/dsh-llm` 内置 `ABORTED` 故障码对齐。 */
   ABORTED: 'ABORTED',
   REFUSED: AGY_LINK_ERROR.AGENT_REFUSED,
-  STOP_REASON: 'AGY_STOP_REASON',
-  PERMISSION_DENIED: 'AGY_PERMISSION_DENIED',
-  MODEL_NOT_FOUND: 'AGY_MODEL_NOT_FOUND',
-  RESOURCE_EXHAUSTED: 'AGY_RESOURCE_EXHAUSTED',
-  QUOTA_EXHAUSTED: 'QUOTA',
   NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
-  UNSUPPORTED_CONTENT: 'UNSUPPORTED_CONTENT',
-  UNEXPECTED: 'AGY_UNEXPECTED',
+  EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
+  UPSTREAM_ERROR_NOTICE: 'AGY_UPSTREAM_ERROR_NOTICE',
+  /** 与 DSH `@deepseek-ai/dsh-llm` 的 `QUOTA_EXCEEDED_CODE` 对齐（不在默认重试集合中，且立即触发 `agent/error` disarm `/goal`）。 */
+  QUOTA: 'QUOTA',
 } as const
 
 export type AgyTurnErrorCode = (typeof AGY_TURN_ERROR)[keyof typeof AGY_TURN_ERROR]
 
+export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
+
+/** 模型与思考档位路由错误码。 */
 export const AGY_ROUTING_ERROR = {
-  EFFORT_UNSUPPORTED: 'AGY_EFFORT_UNSUPPORTED',
-  MODEL_SELECTION_FAILED: 'AGY_MODEL_SELECTION_FAILED',
+  NO_MODEL_SELECTOR: 'AGY_NO_MODEL_SELECTOR',
   MODEL_SELECTION_MISMATCH: 'AGY_MODEL_SELECTION_MISMATCH',
+  EFFORT_UNSUPPORTED: 'AGY_EFFORT_UNSUPPORTED',
 } as const
 
 export type AgyRoutingErrorCode = (typeof AGY_ROUTING_ERROR)[keyof typeof AGY_ROUTING_ERROR]
-
-export const AGY_RUNTIME_ERROR = {
-  PROXY_INVALID: 'AGY_PROXY_INVALID',
-  BINARY_MISSING: 'AGY_BINARY_MISSING',
-  BINARY_INVALID: 'AGY_BINARY_INVALID',
-  CLI_AUTH_REQUIRED: 'AGY_CLI_AUTH_REQUIRED',
-  CLI_FAILED: 'AGY_CLI_FAILED',
-  CLI_INSTALL_FAILED: 'AGY_CLI_INSTALL_FAILED',
-  CLI_SETTINGS_ISOLATION_FAILED: 'AGY_CLI_SETTINGS_ISOLATION_FAILED',
-} as const
-
-export type AgyRuntimeErrorCode = (typeof AGY_RUNTIME_ERROR)[keyof typeof AGY_RUNTIME_ERROR]
 
 export class AgyError<TCode extends string = string> extends Error {
   readonly code: TCode
@@ -98,4 +100,17 @@ export function readErrorCode(error: unknown): string | undefined {
     return failure.code
   }
   return undefined
+}
+
+/**
+ * 将越过 `LlmAdapter` 边界的任意错误规整为 DSH `LlmError`：
+ * - 已是 `LlmError` 时原样返回；
+ * - 携带机器码（如 `AgentLinkError.code`、`AgyError.code`）时通过 `LlmError.fromFailure`
+ *   保留其 `code` 与 `cause`，防止 DSH `normalizeLlmFailure` 将其降级为 `'UNKNOWN'`。
+ */
+export function toLlmError(error: unknown, fallbackCode: string = AGY_TURN_UNEXPECTED): LlmError {
+  if (error instanceof LlmError) return error
+  const code = readErrorCode(error) ?? fallbackCode
+  const message = errorMessage(error) || code
+  return LlmError.fromFailure({ code, message }, { cause: error })
 }

@@ -16,6 +16,17 @@
     "settings.saveAdvanced": "Save advanced settings",
     "settings.discard": "Discard changes",
     "settings.readonly": "Settings are read-only or the plugin config entry was not found.",
+    "settings.invalidAdvanced": "Fix invalid settings before saving, or discard changes.",
+
+    "ui.copy": "Copy",
+    "ui.confirm": "Confirm",
+    "ui.save": "Save",
+    "ui.unsavedChanges": "Unsaved changes",
+    "ui.noMatches": "No matches",
+    "ui.clear": "Clear",
+    "ui.enabled": "Enabled",
+    "ui.stale": "Stale",
+    "ui.unavailable": "Unavailable",
 
     "accounts.newAliasPlaceholder": "New account label (optional)",
     "accounts.newAliasLabel": "New account label",

@@ -4,7 +4,7 @@
 import { errorMessage } from './guards.js'
 
 export function isAlreadyRegisteredError(error: unknown): boolean {
-  return /already registered/i.test(errorMessage(error))
+  return /already registered|already mounted|conflicts with an existing remote namespace/i.test(errorMessage(error))
 }
 
 export interface ConflictRetryOptions<THandle> {

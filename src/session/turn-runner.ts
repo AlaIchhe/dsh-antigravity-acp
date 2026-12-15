@@ -555,7 +555,6 @@ export class PromptTurn {
           if (
             autoReview &&
             !isBridgeMcpToolCallUpdate(update, BRIDGE_MCP_SERVER_NAME) &&
-            autoReview.escalated !== true &&
             !/(escalat|ask|deny|reject)/i.test(autoReview.decision ?? '')
           ) {
             const toolName =

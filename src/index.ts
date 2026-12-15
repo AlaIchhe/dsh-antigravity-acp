@@ -114,11 +114,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     cacheDir,
     readHiddenModels: () => config.hiddenModels,
     canReadImages: () => attachmentStore !== undefined,
-    loadCliModels: async () => {
+    loadCliModels: async (_force, signal) => {
       const cliPath = findCli()
       if (!cliPath) return []
       const account = accounts.active()
-      return fetchAgyModels(cliRun, cliPath, account.dir)
+      return fetchAgyModels(cliRun, cliPath, account.dir, signal)
     },
     onCatalogChanged: notifyCatalogChanged,
     log,

@@ -14,13 +14,10 @@ import type {
   SessionConfigSelectOption,
 } from '@agentclientprotocol/sdk'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import { AGY_ROUTING_ERROR } from '../core/errors.js'
 import type { AgentLink } from '../protocol/agent-link.js'
 
-export const AGY_ROUTING_ERROR = {
-  NO_MODEL_SELECTOR: 'AGY_NO_MODEL_SELECTOR',
-  MODEL_SELECTION_MISMATCH: 'AGY_MODEL_SELECTION_MISMATCH',
-  EFFORT_UNSUPPORTED: 'AGY_EFFORT_UNSUPPORTED',
-} as const
+export { AGY_ROUTING_ERROR }
 
 export interface ModelSelector {
   configId: string
@@ -135,16 +132,20 @@ export async function applySessionSelection(input: {
       { sessionId: input.sessionId, configId: modelSelector.configId, value: input.model },
       { signal: input.signal },
     )
-    if (resp.configOptions?.length) {
-      latestOptions = resp.configOptions
-      input.onConfigOptions?.(latestOptions)
-      const confirmed = findModelSelector(latestOptions)?.currentValue
-      if (confirmed !== undefined && confirmed !== input.model) {
-        throw LlmError.fromFailure({
-          message: `ACP agent 未确认所选模型（请求=${input.model}，实际=${confirmed}）`,
-          code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
-        })
-      }
+    if (!Array.isArray(resp.configOptions) || resp.configOptions.length === 0) {
+      throw LlmError.fromFailure({
+        message: `ACP agent 未返回有效的 configOptions 以确认所选模型（请求=${input.model}）`,
+        code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
+      })
+    }
+    latestOptions = resp.configOptions
+    input.onConfigOptions?.(latestOptions)
+    const confirmed = findModelSelector(latestOptions)?.currentValue
+    if (confirmed !== input.model) {
+      throw LlmError.fromFailure({
+        message: `ACP agent 未确认所选模型（请求=${input.model}，实际=${confirmed ?? '未声明'}）`,
+        code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
+      })
     }
   }
 
@@ -170,16 +171,20 @@ export async function applySessionSelection(input: {
         { sessionId: input.sessionId, configId: thoughtSelector.configId, value: requestedEffort },
         { signal: input.signal },
       )
-      if (resp.configOptions?.length) {
-        latestOptions = resp.configOptions
-        input.onConfigOptions?.(latestOptions)
-        const confirmed = findThoughtLevelSelector(latestOptions)?.currentValue
-        if (confirmed !== undefined && confirmed !== requestedEffort) {
-          throw LlmError.fromFailure({
-            message: `ACP agent 未确认所选思考档位（请求=${requestedEffort}，实际=${confirmed}）`,
-            code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
-          })
-        }
+      if (!Array.isArray(resp.configOptions) || resp.configOptions.length === 0) {
+        throw LlmError.fromFailure({
+          message: `ACP agent 未返回有效的 configOptions 以确认思考档位（请求=${requestedEffort}）`,
+          code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+        })
+      }
+      latestOptions = resp.configOptions
+      input.onConfigOptions?.(latestOptions)
+      const confirmed = findThoughtLevelSelector(latestOptions)?.currentValue
+      if (confirmed !== requestedEffort) {
+        throw LlmError.fromFailure({
+          message: `ACP agent 未确认所选思考档位（请求=${requestedEffort}，实际=${confirmed ?? '未声明'}）`,
+          code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+        })
       }
     }
   }

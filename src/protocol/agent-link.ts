@@ -248,7 +248,7 @@ export class AgentLink implements AsyncDisposable {
         await this.#write({
           jsonrpc: '2.0',
           id: request.id,
-          error: { code: -32000, message: cause instanceof Error ? cause.message : String(cause) },
+          error: { code: -32603, message: cause instanceof Error ? cause.message : String(cause) },
         }).catch(() => undefined)
       }
       return
@@ -531,8 +531,7 @@ export class AgentLink implements AsyncDisposable {
   supportsResumeSession(): boolean {
     const caps = this.#initializeResponse?.agentCapabilities
     if (!isRecord(caps) || !isRecord(caps.sessionCapabilities)) return false
-    const resume = caps.sessionCapabilities.resume
-    return resume !== undefined && resume !== null
+    return isRecord(caps.sessionCapabilities.resume)
   }
 
   /** 轻量恢复已有会话（仅当 agent 声明 `sessionCapabilities.resume` 时可用）。 */
@@ -557,8 +556,7 @@ export class AgentLink implements AsyncDisposable {
   supportsForkSession(): boolean {
     const caps = this.#initializeResponse?.agentCapabilities
     if (!isRecord(caps) || !isRecord(caps.sessionCapabilities)) return false
-    const fork = caps.sessionCapabilities.fork
-    return fork !== undefined && fork !== null
+    return isRecord(caps.sessionCapabilities.fork)
   }
 
   /** 分叉已有会话（仅当 agent 声明 `sessionCapabilities.fork` 时可用）。 */

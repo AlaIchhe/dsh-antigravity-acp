@@ -28,10 +28,28 @@ const bundle = await rolldown({
   },
 })
 
+const banner = [
+  '/* Generated from src/client/index.tsx via scripts/build-client.mjs */',
+  'window.__ModuleLoader__.load({',
+  `  id: ${JSON.stringify(pkg.name)},`,
+  '  factory: (require) => {',
+  '    const exports = {};',
+  '    const module = { exports };',
+].join('\n')
+
+const footer = [
+  '    return module.exports && module.exports.__esModule ? module.exports.default : module.exports;',
+  '  },',
+  '});',
+].join('\n')
+
 const { output } = await bundle.generate({
+  entryFileNames: 'client.js',
   format: 'cjs',
   exports: 'auto',
   sourcemap: true,
+  banner,
+  footer,
 })
 await bundle.close()
 
@@ -45,23 +63,9 @@ for (const match of chunk.code.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g))
   }
 }
 
-const wrapped = [
-  '/* Generated from src/client/index.tsx via scripts/build-client.mjs */',
-  'window.__ModuleLoader__.load({',
-  `  id: ${JSON.stringify(pkg.name)},`,
-  '  factory: (require) => {',
-  '    const exports = {};',
-  '    const module = { exports };',
-  chunk.code,
-  '    return module.exports && module.exports.__esModule ? module.exports.default : module.exports;',
-  '  },',
-  '});',
-  '',
-].join('\n')
-
 mkdirSync(dirname(outFile), { recursive: true })
-writeFileSync(outFile, wrapped, 'utf8')
+writeFileSync(outFile, chunk.code, 'utf8')
 if (chunk.map) {
   writeFileSync(mapFile, chunk.map.toString(), 'utf8')
 }
-console.log(`Built ${outFile} (${Buffer.byteLength(wrapped, 'utf8')} bytes)`)
+console.log(`Built ${outFile} (${Buffer.byteLength(chunk.code, 'utf8')} bytes)`)

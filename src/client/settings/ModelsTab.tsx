@@ -1,5 +1,5 @@
 /**
- * 设置页「模型」标签（适配 `dsh-provider-ui@1.0.1` `ModelList`）。
+ * 设置页「模型」标签（适配 `dsh-provider-ui@1.1.0` `ModelList`）。
  */
 
 import type { ModelItem } from 'dsh-provider-ui'
@@ -56,7 +56,6 @@ export function ModelsTab({
         id: row.id,
         name: row.name,
         group: meta.name,
-        description: row.id,
         tags: row.inCatalog ? undefined : [{ label: t('models.notInCatalog'), tone: 'warn' }],
         disabled,
       })
@@ -67,7 +66,7 @@ export function ModelsTab({
 
   return (
     <Stack gap="10px">
-      <span className="dpui-muted">{t('models.hint')}</span>
+      <span className="dp2-field-description">{t('models.hint')}</span>
       {allHidden ? <Notice kind="warn">{t('models.allHiddenWarn')}</Notice> : null}
       <ModelList
         models={items}
@@ -83,7 +82,7 @@ export function ModelsTab({
         refreshingLabel={t('models.refreshing')}
         enableAllLabel={t('models.selectAll')}
         disableAllLabel={t('models.selectNone')}
-        emptyState={<span className="dpui-muted">{t('models.empty')}</span>}
+        emptyState={<span className="dp2-field-description">{t('models.empty')}</span>}
       />
     </Stack>
   )

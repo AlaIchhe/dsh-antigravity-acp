@@ -735,7 +735,9 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
             toolCallId: `native-bypass-${newCalls}`,
             name: 'read_file',
             _meta: {
-              antigravity: { autoReview: { decision: 'auto_approved', trigger: 'workspace_read', escalated: false } },
+              antigravity: {
+                autoReview: { decision: 'approved', mode: 'auto', trigger: { type: 'workspace_read' } },
+              },
             },
           },
         } as never)

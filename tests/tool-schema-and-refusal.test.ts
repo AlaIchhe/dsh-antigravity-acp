@@ -743,21 +743,24 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(unauthCalls).toHaveLength(1)
   })
 
-  it('force-routes MCP tools exceeding 64-char full name limit or invalid chars to dsh_call_tool even under tiny budgets', () => {
+  it('force-routes MCP tools exceeding 64-char full name limit or invalid chars (including dots) to dsh_call_tool even under tiny budgets', () => {
     const longName = 'mcp__jadx__get_main_application_classes_names' // 45 chars > 41
     const illegalName = 'bad tool/name'
+    const dottedName = 'namespace.tool'
     expect(longName.length).toBeGreaterThan(MCP_TOOL_MAX_SHORT_NAME_LEN)
     expect(requiresRouterForNameSafety(longName)).toBe(true)
     expect(requiresRouterForNameSafety(illegalName)).toBe(true)
+    expect(requiresRouterForNameSafety(dottedName)).toBe(true)
     expect(requiresRouterForNameSafety('bash')).toBe(false)
 
     const tools: ToolSchema[] = [
       { name: 'bash', description: 'run bash', parameters: { type: 'object', properties: {} } },
       { name: longName, description: 'jadx long tool', parameters: { type: 'object', properties: {} } },
       { name: illegalName, description: 'weird tool', parameters: { type: 'object', properties: {} } },
+      { name: dottedName, description: 'dotted tool', parameters: { type: 'object', properties: {} } },
     ]
     const plan = planExposedTools(tools)
-    expect(plan.routedNames).toEqual([longName, illegalName])
+    expect(plan.routedNames).toEqual([longName, illegalName, dottedName])
     expect(plan.exposed.map((t) => t.name)).toEqual(['bash', BRIDGE_ROUTER_TOOL_NAME])
   })
 
@@ -996,9 +999,11 @@ describe('agy verification URL unescaping & refusal classification', () => {
   it('extracts autoReview & tier metadata and recognizes Vertex 404 & HTTP 403 account/billing notices', () => {
     expect(
       extractAutoReviewMeta({
-        antigravity: { autoReview: { decision: 'auto_approved', trigger: 'workspace_read', escalated: false } },
+        antigravity: {
+          autoReview: { decision: 'approved', mode: 'auto', trigger: { type: 'workspace_read' } },
+        },
       }),
-    ).toEqual({ decision: 'auto_approved', trigger: 'workspace_read', escalated: false })
+    ).toEqual({ decision: 'approved', mode: 'auto', trigger: { type: 'workspace_read' } })
     expect(
       extractAntigravityTierName({
         antigravity: { tier: { name: 'Google AI Pro', id: 'g1-pro-tier' } },

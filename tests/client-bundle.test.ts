@@ -4,7 +4,7 @@
  * 验证：
  * 1. `dist/client.js` 注册到 `window.__ModuleLoader__.load`，不含任何 Node 原生模块导入；
  * 2. 客户端导出严格符合 DSH Typert Gateway 的 13 个方法 arity 与深层严格 codec 契约；
- * 3. `dsh-provider-ui@1.0.1` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
+ * 3. `dsh-provider-ui@1.1.0` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
  *    严格校验 DSH 0.3.0 `slots.register(options, component)` 签名）
  *    与 `conversation.input.right` 额度药丸自动桥接 `UiProvider`（portal/viewport/theme selector/mobile）；
  * 4. 客户端 `$mount` 遇 HMR `already registered` 冲突自动退避重试，遇致命错误不崩溃。
@@ -68,6 +68,12 @@ function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code
       get removeEventListener() {
         return globalThis.window?.removeEventListener?.bind(globalThis.window)
       },
+      get MutationObserver() {
+        return globalThis.MutationObserver
+      },
+      get ResizeObserver() {
+        return (globalThis as Record<string, unknown>).ResizeObserver
+      },
     },
     get document() {
       return globalThis.document
@@ -118,13 +124,14 @@ function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code
   return { id: loadedId, plugin: factory(requireShim) as LoadedClientPlugin, code }
 }
 
-describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => {
+describe('dist/client.js bundle contract & dsh-provider-ui v1.1.0 smoke', () => {
   it('registers under package name, forbids Node builtins, and declares valid DSH client inject list', () => {
     const { id, plugin, code } = loadBuiltClientPlugin()
     expect(id).toBe(PACKAGE_NAME)
     expect(plugin.name).toBe(PACKAGE_NAME)
-    expect(plugin.inject).toEqual(['slots', 'remote', 'remote.settings'])
+    expect(plugin.inject).toEqual(['slots', 'remote', 'remote.settings', 'theme', 'uiResponsive'])
     expect(plugin.inject).not.toContain('remote.antigravity')
+    expect(code.trimEnd().endsWith('//# sourceMappingURL=client.js.map')).toBe(true)
 
     const builtins = new Set(
       builtinModules.flatMap((name) => (name.startsWith('node:') ? [name, name.slice(5)] : [name, `node:${name}`])),
@@ -138,6 +145,8 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => 
     const { plugin } = loadBuiltClientPlugin()
     const slots: RegisteredSlotEntry[] = []
     const effects: Array<() => void | Promise<void>> = []
+    const injectedDeps: string[][] = []
+    let disposedSlots = 0
     let mountedSpec: { package: string; descriptors: unknown[] } | undefined
 
     const quotaSnapshot = {
@@ -172,19 +181,24 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => 
           expect(typeof options).toBe('object')
           expect(typeof options.name).toBe('string')
           slots.push({ slot: String(options.name), component, options })
-          return () => undefined
+          return () => {
+            disposedSlots += 1
+          }
         },
         inject(_slot: string, fn: () => () => void) {
           return fn()
         },
       },
       modelDirectories: {
-        directoryFor: () => ({
-          store: {
-            getState: () => ({ selected: { provider: PROVIDER_ID, model: 'gemini-4-neon' } }),
-            subscribe: () => () => undefined,
-          },
-        }),
+        directoryFor: () => {
+          const snapshot = { current: { provider: PROVIDER_ID, model: 'gemini-4-neon' } }
+          return {
+            store: {
+              getSnapshot: () => snapshot,
+              subscribe: () => () => undefined,
+            },
+          }
+        },
       },
       remote: {
         async $mount(spec: { package: string; descriptors: unknown[] }) {
@@ -208,8 +222,14 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => 
         const cleanup = fn()
         if (typeof cleanup === 'function') effects.push(cleanup)
       },
-      inject(_deps: readonly string[], fn: (scope: unknown) => void) {
-        fn(ctx)
+      inject(deps: readonly string[], fn: (scope: unknown) => unknown) {
+        injectedDeps.push([...deps])
+        const cleanup = fn(ctx)
+        return {
+          dispose: () => {
+            if (typeof cleanup === 'function') cleanup()
+          },
+        }
       },
     }
 
@@ -218,6 +238,7 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => 
 
     expect(mountedSpec?.package).toBe(PACKAGE_NAME)
     expect(mountedSpec?.descriptors).toHaveLength(ANTIGRAVITY_REMOTE_INVOCATIONS.length)
+    expect(injectedDeps).toContainEqual(['slots', 'theme', 'uiResponsive'])
 
     const slotNames = slots.map((s) => s.slot)
     expect(slotNames).toContain('settings.section')
@@ -226,33 +247,43 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => 
     expect(slotNames).toContain('conversation.input.right')
 
     const SettingsComponent = slots.find((s) => s.slot === 'settings.section')!.component
+    const BundleConfigComponent = slots.find((s) => s.slot === 'plugins.bundle.config')!.component
     const PillComponent = slots.find((s) => s.slot === 'conversation.input.right')!.component
     const IconComponent = slots.find((s) => s.slot === 'settings.section.icon')!.component
 
     let portalHookCalled = 0
     let viewportHookCalled = 0
     let themeSelectorCalled = 0
+    let mobileHookCalled = 0
+    const standardSlotProps = {
+      useDocumentPortal: () => {
+        portalHookCalled += 1
+        return ({ children }: { children?: React.ReactNode }) => React.createElement(React.Fragment, null, children)
+      },
+      useDocumentViewport: () => {
+        viewportHookCalled += 1
+        return { width: 1280, height: 800, left: 0, top: 0 }
+      },
+      useTheme: <S>(selector: (snapshot: { active: { colorScheme: 'light' | 'dark' } }) => S): S => {
+        themeSelectorCalled += 1
+        return selector({ active: { colorScheme: 'dark' } })
+      },
+      useMobile: () => {
+        mobileHookCalled += 1
+        return false
+      },
+      useMediaQuery: () => false,
+    }
+
     const mounted = await mountInDom(
       React.createElement(
         'div',
         null,
         React.createElement(IconComponent, { size: 16, active: true }),
-        React.createElement(PillComponent, {
-          sessionId: 'sess-1',
-          useDocumentPortal: () => {
-            portalHookCalled += 1
-            return ({ children }: { children?: React.ReactNode }) => React.createElement(React.Fragment, null, children)
-          },
-          useDocumentViewport: () => {
-            viewportHookCalled += 1
-            return { width: 1280, height: 800, left: 0, top: 0 }
-          },
-          useTheme: <S>(selector: (snapshot: { active?: { colorScheme?: 'light' | 'dark' } }) => S): S => {
-            themeSelectorCalled += 1
-            return selector({ active: { colorScheme: 'dark' } })
-          },
-        }),
-        React.createElement(SettingsComponent, null),
+        React.createElement(PillComponent, { sessionId: 'sess-1', ...standardSlotProps }),
+        React.createElement(SettingsComponent, { close: () => undefined, ...standardSlotProps }),
+        React.createElement(BundleConfigComponent, { view: 'page', ...standardSlotProps }),
+        React.createElement(BundleConfigComponent, { view: 'summary', ...standardSlotProps }),
       ),
     )
     try {
@@ -260,13 +291,18 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => 
       expect(portalHookCalled).toBeGreaterThan(0)
       expect(viewportHookCalled).toBeGreaterThan(0)
       expect(themeSelectorCalled).toBeGreaterThan(0)
+      expect(mobileHookCalled).toBeGreaterThan(0)
       expect(mounted.container.textContent).toContain('75%')
       expect(mounted.container.textContent).toContain('System')
       expect(mounted.container.querySelector('svg')).not.toBeNull()
+      // SettingsPage 1.1.0 uses <div role="heading" aria-level="2"> instead of <h2>
+      expect(mounted.container.querySelector('[role="heading"][aria-level="2"]')).not.toBeNull()
+      expect(mounted.container.querySelector('[data-variant="embedded"]')).not.toBeNull()
     } finally {
       await mounted.unmount()
       for (const cleanup of effects.reverse()) await cleanup()
     }
+    expect(disposedSlots).toBe(4)
   })
 
   it('retries $mount when HMR previous instance still owns the package namespace', async () => {
@@ -283,7 +319,10 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => 
       remote: {
         async $mount() {
           attempts += 1
-          if (attempts < 2) throw new Error('already registered')
+          if (attempts === 1) throw new Error('client api: unary method antigravity.listAccounts is already mounted')
+          if (attempts === 2) {
+            throw new Error('client api: namespace "antigravity" conflicts with an existing Remote namespace')
+          }
           return () => {
             unmounted += 1
           }
@@ -295,12 +334,12 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.0.1 smoke', () => 
         const cleanup = fn()
         if (typeof cleanup === 'function') effects.push(cleanup)
       },
-      inject: () => undefined,
+      inject: () => ({ dispose: () => undefined }),
     }
 
     plugin.apply(ctx)
-    await new Promise((r) => setTimeout(r, 180))
-    expect(attempts).toBe(2)
+    await new Promise((r) => setTimeout(r, 320))
+    expect(attempts).toBe(3)
 
     for (const cleanup of effects.reverse()) await cleanup()
     expect(unmounted).toBe(1)

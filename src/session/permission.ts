@@ -75,10 +75,17 @@ function shape(value: unknown): string {
   return typeof value
 }
 
+/** 对齐 `agy 1.5.30` `messages.AutoReviewTrigger` 真实 wire 结构体（`{ type, detail? }`）。 */
+export interface AutoReviewTriggerDiagnostic {
+  readonly type: string
+  readonly detail?: string
+}
+
+/** 对齐 `agy 1.5.30` `messages.AutoReview` 真实 wire 结构体（`{ decision, mode, trigger? }`）。 */
 export interface AutoReviewDiagnostic {
   readonly decision?: string
-  readonly trigger?: string
-  readonly escalated?: boolean
+  readonly mode?: string
+  readonly trigger?: AutoReviewTriggerDiagnostic
 }
 
 /**
@@ -91,14 +98,21 @@ export function extractAutoReviewMeta(meta: unknown): AutoReviewDiagnostic | und
   if (!review) return undefined
   const decision =
     typeof review.decision === 'string' && review.decision.trim() ? review.decision.trim().slice(0, 64) : undefined
-  const trigger =
-    typeof review.trigger === 'string' && review.trigger.trim() ? review.trigger.trim().slice(0, 80) : undefined
-  const escalated = typeof review.escalated === 'boolean' ? review.escalated : undefined
-  if (decision === undefined && trigger === undefined && escalated === undefined) return undefined
+  const mode = typeof review.mode === 'string' && review.mode.trim() ? review.mode.trim().slice(0, 64) : undefined
+  let trigger: AutoReviewTriggerDiagnostic | undefined
+  if (isRecord(review.trigger) && typeof review.trigger.type === 'string' && review.trigger.type.trim()) {
+    const type = review.trigger.type.trim().slice(0, 64)
+    const detail =
+      typeof review.trigger.detail === 'string' && review.trigger.detail.trim()
+        ? review.trigger.detail.trim().slice(0, 80)
+        : undefined
+    trigger = detail === undefined ? { type } : { type, detail }
+  }
+  if (decision === undefined && mode === undefined && trigger === undefined) return undefined
   return {
     ...(decision === undefined ? {} : { decision }),
+    ...(mode === undefined ? {} : { mode }),
     ...(trigger === undefined ? {} : { trigger }),
-    ...(escalated === undefined ? {} : { escalated }),
   }
 }
 

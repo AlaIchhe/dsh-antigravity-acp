@@ -10,9 +10,8 @@
  *   3. 主家族词元匹配组名/描述（`family-fallback`，无独立组时透明回退至所属主家族组）
  *   4. 未命中返回 `undefined`。
  */
+import { TIER_SUFFIX_RE } from './model-families.js'
 import type { QuotaBucket, QuotaSnapshot } from './rpc-contract.js'
-
-const TIER_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i
 
 /** 拆词时忽略的泛化修饰词（避免 `pro` / `preview` 等词误匹配无关额度组）。 */
 const GENERIC_MODEL_TOKENS = new Set([

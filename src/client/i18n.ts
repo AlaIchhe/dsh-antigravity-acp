@@ -2,6 +2,7 @@
  * Web Client 国际化支持：直接以 `locale/zh.json` 与 `locale/en.json` 为唯一词典来源，
  * 接入宿主 `ctx.get('locale')` 服务；宿主未提供 locale 服务时默认回退中文。
  */
+import type { UiMessages } from 'dsh-provider-ui'
 import React from 'react'
 import enLocale from '../../locale/en.json' with { type: 'json' }
 import zhLocale from '../../locale/zh.json' with { type: 'json' }
@@ -48,6 +49,49 @@ export function registerClientLocales(locale: ClientLocaleServiceLike | undefine
   return () => {
     for (const dispose of disposers) dispose()
   }
+}
+
+export function buildProviderUiMessages(t: TranslateFn): UiMessages {
+  return {
+    showSecret: t('accounts.showToken'),
+    hideSecret: t('accounts.hideToken'),
+    copy: t('ui.copy'),
+    copied: t('accounts.copied'),
+    copyFailed: t('accounts.copyFailed'),
+    confirm: t('ui.confirm'),
+    close: t('quota.close'),
+    save: t('ui.save'),
+    discard: t('settings.discard'),
+    saving: t('settings.saving'),
+    unsavedChanges: t('ui.unsavedChanges'),
+    refresh: t('quota.refresh'),
+    refreshing: t('accounts.refreshing'),
+    searchModels: t('models.searchPlaceholder'),
+    noModels: t('models.empty'),
+    noMatches: t('ui.noMatches'),
+    clear: t('ui.clear'),
+    enableAll: t('models.selectAll'),
+    disableAll: t('models.selectNone'),
+    enabled: t('ui.enabled'),
+    stale: t('ui.stale'),
+    unavailable: t('ui.unavailable'),
+    disabled: t('quota.disabled'),
+  }
+}
+
+export function resolveProviderUiMessages(locale?: ClientLocaleServiceLike): UiMessages {
+  const active = locale?.getSnapshot()?.active ?? 'zh'
+  const lang = active.toLowerCase().startsWith('en') ? 'en' : 'zh'
+  const fallback = createStaticTranslator(lang)
+  const bound = locale?.bind(CLIENT_LOCALE_NS)
+  const t: TranslateFn = (key, params) => {
+    if (bound) {
+      const translated = bound(key, params)
+      if (translated && translated !== key) return formatTemplate(translated, params)
+    }
+    return fallback(key, params)
+  }
+  return buildProviderUiMessages(t)
 }
 
 function resolveLangFromSnapshot(snapshotKey: string): 'zh' | 'en' {

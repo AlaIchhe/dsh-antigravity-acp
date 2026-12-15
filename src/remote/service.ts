@@ -146,6 +146,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
   private readonly _entries = new Map<string, QuotaCacheEntry>()
   private readonly _storageLock: StorageDirLock
   private readonly _eventListeners = new Set<(event: AntigravityEvent) => void>()
+  private readonly _disposeController = new AbortController()
   private _installInflight: Promise<InstallCliResult> | undefined
   private readonly _options: AntigravityRemoteOptions
 
@@ -162,6 +163,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
     })
     ctx.effect(() => () => {
       unsub()
+      this._disposeController.abort()
       this._eventListeners.clear()
     })
   }
@@ -189,7 +191,10 @@ export class AntigravityRemoteService extends TypertRemoteService {
   /* ── 实时事件流 RPC（Typert mode: 'stream'） ─────────────────────── */
 
   async *watchEvents(signal?: AbortSignal): AsyncGenerator<AntigravityEvent, void, void> {
-    if (signal?.aborted) return
+    const lifecycleSignal = signal
+      ? AbortSignal.any([signal, this._disposeController.signal])
+      : this._disposeController.signal
+    if (lifecycleSignal.aborted) return
     const queue: AntigravityEvent[] = []
     let wake: (() => void) | undefined
 
@@ -208,9 +213,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
     }
 
     this._eventListeners.add(push)
-    signal?.addEventListener('abort', onAbort, { once: true })
+    lifecycleSignal.addEventListener('abort', onAbort, { once: true })
     try {
-      while (!signal?.aborted) {
+      while (!lifecycleSignal.aborted) {
         if (queue.length > 0) {
           const next = queue.shift()
           if (next) yield next
@@ -221,7 +226,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
         })
       }
     } finally {
-      signal?.removeEventListener('abort', onAbort)
+      lifecycleSignal.removeEventListener('abort', onAbort)
       this._eventListeners.delete(push)
     }
   }

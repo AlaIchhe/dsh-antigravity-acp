@@ -21,7 +21,8 @@ export const MCP_TOOL_MAX_FULL_NAME_LEN = 64
 /** 私有桥最坏前缀 `mcp_dsh-tools_<8位hex>_` 占 23 字符，剩余短名安全上限 41 字符。 */
 export const MCP_BRIDGE_MAX_PREFIX_LEN = 23
 export const MCP_TOOL_MAX_SHORT_NAME_LEN = MCP_TOOL_MAX_FULL_NAME_LEN - MCP_BRIDGE_MAX_PREFIX_LEN
-const MCP_DIRECT_TOOL_NAME_RE = /^[A-Za-z0-9_.-]+$/
+/** 对齐 `agy 1.5.30` `shared.ValidateToolName`（`^[a-zA-Z0-9_-]{1,64}$`，禁止 `.`）。 */
+const MCP_DIRECT_TOOL_NAME_RE = /^[A-Za-z0-9_-]+$/
 
 /** 判断工具短名加上最坏前缀后是否超长（>64 字符）或含非法字符，须强制收口至 `dsh_call_tool`。 */
 export function requiresRouterForNameSafety(name: string): boolean {

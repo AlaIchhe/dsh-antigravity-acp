@@ -4,6 +4,22 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.1.0 · 2026-12-15（全量架构重构、契约审查修复与适配 `dsh-provider-ui@1.1.0`）
+
+- **架构重构与工具链现代化**（`c2e4cf5` 及后续收口）：
+  - 全仓解耦重组：`src/core/` 收口为唯一权威错误码注册表（`errors.ts` + `toLlmError`）、取消原语（`abort.ts`）与守卫（`guards.ts`）；`src/storage/` 收口原子写入（`atomic-fs.ts`）与目录读写锁（`dir-lock.ts`）；`src/session/`、`src/bridge/`、`src/runtime/`、`src/accounts/` 按职责拆分为薄外观 + 领域编排模块；`CatalogStore` 重构为单一 Per-Model 状态 Map（保持 `catalog.json` v3 兼容）。
+  - 新增 Typert 流式事件通道 `watchEvents`（`mode: 'stream'`），实现账号/登录/额度变更实时广播，并在插件卸载/HMR 时通过实例级 `AbortController` 立即终止所有活跃流避免客户端假活。
+  - 引入 Biome 2.6 + Rolldown 1.2 + GitHub Actions CI（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)），客户端打包改用 Rolldown 原生 `banner`/`footer` + `entryFileNames: 'client.js'` 输出精确对齐的 `dist/client.js.map`。
+  - CLI 安装器（[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)）升级为边下载边算 SHA-512 边解压落盘的流式低内存管线，并以「60s 无进展空闲超时 + 15 分钟总上限」双看门狗替代硬整包超时，确保 320+ MiB 官方安装包在慢网/代理下稳定下载且挂死即熔断。
+- **Web Client 全面升级并适配 `dsh-provider-ui@1.1.0`**（[package.json](../package.json)、[src/client/index.tsx](../src/client/index.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)、[src/client/i18n.ts](../src/client/i18n.ts)、[src/client/settings/](../src/client/settings/)）：
+  - 对齐 `dsh-provider-ui@1.1.0` 严格槽位契约：`BoundSettingsPage` 采用联合类型 `DshSettingsPageProps`，`ClientCordisContext` 直接继承 `DshClientContext` 并补齐 `theme` + `uiResponsive` 注入声明；`AdvancedTab` 越界提示接入 `SettingsRow.noteTone="warn"`。
+  - 修复 `ModelDirectoryStoreLike` 回归为真实 DSH `SnapshotStore` 的 `getSnapshot().current`；将 14 处已移除的 v0 `.dpui-*` 类名迁移至 `.dp2-field-label` / `.dp2-field-description`；接入全量 `UiProvider.messages` 中英文覆写；修复 `ComposerQuotaPill` 全禁用态锁死弹窗与 `DirtyBar` 无效草稿锁死「放弃修改」按钮的问题。
+- **DSH 宿主与上游 `agy 1.5.30` 真实契约对齐**：
+  - `LlmAdapter.stream()` 出口经 `toLlmError` 包装逃逸错误防止机器码被抹平为 `UNKNOWN`；`resolveModel`/`prepareCall`/`CatalogStore` 透传 `AbortSignal`；`CatalogStore.#ensureCacheLoaded()` 过滤空 `name` 与残缺 `thoughtLevel.options` 避免触发 DSH `INVALID_CATALOG` / `INVALID_MODEL_REASONING`。
+  - `retry.ts` 同步匹配浏览器侧真实 `ClientRemoteService` 冲突报错（`already mounted` / `conflicts with an existing Remote namespace`）；`transcript.ts` / `session-reuse.ts` 兼容 `retry`、`session-auto-resume` 及纯子智能体会话 `agent-message`/`team-message`。
+  - 按 `agy 1.5.30` 真实结构体修正 `extractAutoReviewMeta`（`{ decision, mode, trigger?: { type, detail? } }`）、收紧 MCP 直出工具名正则禁止 `.`（对齐 `shared.ValidateToolName`）、恢复 `session/set_config_option` 必填 `configOptions` 确认校验、修正 `onRequestPermission` 异常错误码为 `-32603`、补全 `SSH_CLIENT`/`SSH_TTY`/`ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_*` 环境变量墓碑、对齐相对 `--gemini-dir` 按 `$HOME` 解析与 `--cli_dir_name` 联动、修正 `agy login --status` 邮箱尾点正则。
+- **验证**：`npm run check` 全绿零警告（`biome check` 113 文件 0 错 0 警、`tsc` 双配置 0 错、`dist/client.js` 构建与 sourcemap 校验通过、`vitest` 21/21 套件 275 passed）。
+
 ## 2.0.2 · 2026-12-13（修复 DSH 原地裁剪与步间阶段 2 压缩误触发 150 KB 冷重放截断）
 
 - **修复：全链路精确识别 DSH 工具结果中段裁剪（`dsh-compaction-tool-result-pruner`）与图片卸载（`image/offload`），不再误杀在途或复用中的 ACP 会话**（[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-store.ts](../src/session/session-store.ts)）：

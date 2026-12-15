@@ -130,6 +130,8 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): NodeJS.P
     env.ANTIGRAVITY_APP_DATA_DIR = undefined
     env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = undefined
     env.SSH_CONNECTION = undefined
+    env.SSH_CLIENT = undefined
+    env.SSH_TTY = undefined
   }
 
   if (options.forceFileTokenStorage) {
@@ -153,6 +155,13 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): NodeJS.P
     env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_INSECURE = 'true'
     env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_COMPRESSION = 'none'
     env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS = `${authHeader}=${options.otel.token}`
+    // 清理可能存在于父进程环境的高优先级信号级 TRACES 变量，避免覆盖通用级 loopback 配置。
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = undefined
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL = undefined
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_INSECURE = undefined
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_HEADERS = undefined
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_TIMEOUT = undefined
+    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_COMPRESSION = undefined
   }
 
   const proxyEnv = (options.proxy ? buildProxyEnv(options.proxy) : undefined) ?? ambientProxyEnv(parent)

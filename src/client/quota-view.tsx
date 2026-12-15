@@ -1,12 +1,20 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.0.1`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.1.0`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
  *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`。
  */
 
-import { ComposerQuotaPill, KeyValueRow, Notice, QuotaProgressBar, resolveQuotaTone, Stack } from 'dsh-provider-ui'
+import {
+  ComposerQuotaPill,
+  KeyValueRow,
+  Notice,
+  QuotaProgressBar,
+  resolveQuotaTone,
+  Stack,
+  UiProvider,
+} from 'dsh-provider-ui'
 import React from 'react'
 import {
   type GroupedQuotaEntry,
@@ -16,7 +24,13 @@ import {
 } from '../shared/model-groups.js'
 import { PROVIDER_ID, type QuotaBucket, type QuotaSnapshot } from '../shared/rpc-contract.js'
 import { mergeQuotaUpdate, useComposerQuotaVisibility, useQuotaSnapshot } from './hooks.js'
-import { type ClientLocaleServiceLike, createStaticTranslator, type TranslateFn, useClientTranslator } from './i18n.js'
+import {
+  buildProviderUiMessages,
+  type ClientLocaleServiceLike,
+  createStaticTranslator,
+  type TranslateFn,
+  useClientTranslator,
+} from './i18n.js'
 import type { AntigravityClientApi, ClientContextLike } from './remote.js'
 
 const POLL_INTERVAL_MS = 300_000
@@ -107,7 +121,7 @@ function QuotaErrorNotice({ error, t }: { error: NonNullable<QuotaSnapshot['erro
 
 export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | null | undefined; t?: TranslateFn }) {
   if (!data) {
-    return <span className="dpui-muted">{t('quota.loadingQuota')}</span>
+    return <span className="dp2-field-description">{t('quota.loadingQuota')}</span>
   }
   const groups = groupedQuotas(data, t)
   if (data.status === 'error' && groups.length === 0) {
@@ -115,17 +129,17 @@ export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | nu
     return <Notice kind="error">{t('quota.readFailed')}</Notice>
   }
   if (groups.length === 0) {
-    return <span className="dpui-muted">{t('quota.noData')}</span>
+    return <span className="dp2-field-description">{t('quota.noData')}</span>
   }
   return (
     <Stack gap="10px">
       {data.status === 'error' && data.error ? <QuotaErrorNotice error={data.error} t={t} /> : null}
       {groups.map((group) => (
         <Stack key={group.key} gap="4px">
-          <strong className="dpui-field-label">{group.name}</strong>
-          {group.description ? <span className="dpui-field-desc">{group.description}</span> : null}
+          <strong className="dp2-field-label">{group.name}</strong>
+          {group.description ? <span className="dp2-field-description">{group.description}</span> : null}
           {group.buckets.length === 0 ? (
-            <span className="dpui-field-desc">{t('quota.noBuckets')}</span>
+            <span className="dp2-field-description">{t('quota.noBuckets')}</span>
           ) : (
             group.buckets.map((bucket) => {
               const pct = bucketPercentage(bucket)
@@ -160,25 +174,33 @@ export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | nu
   )
 }
 
+/** 对齐 DSH `dsh-client-ui-model-selection` 的 `SnapshotStore<ModelDirectoryState>` 契约。 */
+export interface ModelDirectorySnapshotLike {
+  readonly current?: { readonly provider?: string; readonly model?: string } | null
+}
+
 export interface ModelDirectoryStoreLike {
-  getState(): { selected?: { provider?: string; model?: string } }
+  getSnapshot(): ModelDirectorySnapshotLike | undefined
   subscribe(listener: () => void): () => void
 }
 
+const NOOP_SUBSCRIBE = () => () => undefined
+const EMPTY_DIRECTORY_SNAPSHOT: ModelDirectorySnapshotLike | undefined = undefined
+
 function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string; model?: string } {
-  const [selected, setSelected] = React.useState<{ provider?: string; model?: string }>(
-    () => store?.getState()?.selected ?? {},
+  const subscribe = React.useCallback(
+    (onStoreChange: () => void) => (store ? store.subscribe(onStoreChange) : NOOP_SUBSCRIBE()),
+    [store],
   )
-  React.useEffect(() => {
-    if (!store) return
-    const sync = (): void => {
-      const next = store.getState()?.selected ?? {}
-      setSelected((prev) => (prev.provider === next.provider && prev.model === next.model ? prev : next))
-    }
-    sync()
-    return store.subscribe(sync)
+  const getSelectionKey = React.useCallback(() => {
+    const current = store ? store.getSnapshot()?.current : EMPTY_DIRECTORY_SNAPSHOT?.current
+    return `${current?.provider ?? ''}\0${current?.model ?? ''}`
   }, [store])
-  return selected
+  const selectionKey = React.useSyncExternalStore(subscribe, getSelectionKey, getSelectionKey)
+  const sep = selectionKey.indexOf('\0')
+  const provider = sep > 0 ? selectionKey.slice(0, sep) : undefined
+  const model = sep >= 0 && sep + 1 < selectionKey.length ? selectionKey.slice(sep + 1) : undefined
+  return { provider, model }
 }
 
 export function AgYQuotaPill({
@@ -193,6 +215,7 @@ export function AgYQuotaPill({
   locale?: ClientLocaleServiceLike
 }) {
   const t = useClientTranslator(locale)
+  const uiMessages = React.useMemo(() => buildProviderUiMessages(t), [t])
   const { provider, model } = useSelectedModel(store)
   const isAcp = provider === PROVIDER_ID
   const pillEnabled = useComposerQuotaVisibility(remote, api, isAcp)
@@ -214,7 +237,6 @@ export function AgYQuotaPill({
   const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
   const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
   const failed = data?.status === 'error'
-  const allDisabled = buckets.length > 0 && buckets.every((b) => b.disabled)
   const familyName =
     group?.name ??
     (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
@@ -247,24 +269,25 @@ export function AgYQuotaPill({
     : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${formatBucketValue(b, t)}`).join(' · ')}` : ''}`
 
   return (
-    <ComposerQuotaPill
-      className="antigravity-usage-pill"
-      label={`${familyName} · ${value}`}
-      title={data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('quota.popoverTitle')}
-      ariaLabel={ariaLabel}
-      percent={worst ?? (worstCount !== undefined ? (worstCount === 0 ? 0 : 100) : null)}
-      tone={tone}
-      stale={failed && groups.length > 0}
-      unavailable={failed && groups.length === 0}
-      disabled={allDisabled}
-      onRefresh={() => {
-        void refresh(true)
-      }}
-      refreshing={refreshing}
-      refreshLabel={refreshing ? t('accounts.refreshing') : t('quota.refresh')}
-      closeLabel={t('quota.close')}
-    >
-      <QuotaDetails data={data} t={t} />
-    </ComposerQuotaPill>
+    <UiProvider messages={uiMessages}>
+      <ComposerQuotaPill
+        className="antigravity-usage-pill"
+        label={`${familyName} · ${value}`}
+        title={data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('quota.popoverTitle')}
+        ariaLabel={ariaLabel}
+        percent={worst ?? (worstCount !== undefined ? (worstCount === 0 ? 0 : 100) : null)}
+        tone={tone}
+        stale={failed && groups.length > 0}
+        unavailable={failed && groups.length === 0}
+        onRefresh={() => {
+          void refresh(true)
+        }}
+        refreshing={refreshing}
+        refreshLabel={t('quota.refresh')}
+        closeLabel={t('quota.close')}
+      >
+        <QuotaDetails data={data} t={t} />
+      </ComposerQuotaPill>
+    </UiProvider>
   )
 }

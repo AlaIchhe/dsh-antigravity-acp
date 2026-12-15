@@ -1,5 +1,5 @@
 /**
- * 设置页「连接与高级」标签（适配 `dsh-provider-ui@1.0.1` `SettingsGroup` + `SettingsRow` + `Switch`）。
+ * 设置页「连接与高级」标签（适配 `dsh-provider-ui@1.1.0` `SettingsGroup` + `SettingsRow` + `Switch`）。
  */
 
 import {
@@ -168,7 +168,7 @@ export function AdvancedTab({
 
   return (
     <Stack gap="16px">
-      <span className="dpui-muted">{t('advanced.hint')}</span>
+      <span className="dp2-field-description">{t('advanced.hint')}</span>
 
       <SettingsGroup title={t('advanced.group.connection')}>
         <SettingsRow
@@ -238,6 +238,7 @@ export function AdvancedTab({
           title={t('advanced.idleRecycleMs.label')}
           description={t('advanced.idleRecycleMs.desc')}
           note={!idleValid ? t('advanced.invalidRange') : undefined}
+          noteTone="warn"
           disabled={disabled}
           control={
             <TextInput
@@ -257,6 +258,7 @@ export function AdvancedTab({
           title={t('advanced.cancelGraceMs.label')}
           description={t('advanced.cancelGraceMs.desc')}
           note={!graceValid ? t('advanced.invalidRange') : undefined}
+          noteTone="warn"
           disabled={disabled}
           control={
             <TextInput
@@ -279,7 +281,7 @@ export function AdvancedTab({
           <SettingsRow title={t('advanced.storage.title')} description={t('advanced.storage.desc')} layout="block">
             <Stack gap="8px">
               {storageBusy === 'loading' && !storage ? (
-                <span className="dpui-muted">{t('advanced.storage.loading')}</span>
+                <span className="dp2-field-description">{t('advanced.storage.loading')}</span>
               ) : storage?.status === 'error' ? (
                 <Notice kind="error">{storage.message || t('advanced.storage.readFailed')}</Notice>
               ) : storage ? (

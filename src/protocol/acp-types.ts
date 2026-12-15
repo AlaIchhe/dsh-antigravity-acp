@@ -68,34 +68,10 @@ export type {
   SetSessionModeResponse,
   Stream,
 }
-export { PROTOCOL_VERSION }
 
-/** 本包原创协议层错误码（AGY_* 前缀命名体系）。 */
-export const AGY_LINK_ERROR = {
-  /** 子进程启动失败或 stdio 形状不符合预期。 */
-  LAUNCH_FAILED: 'AGY_LAUNCH_FAILED',
-  /** initialize 握手超时。 */
-  HANDSHAKE_TIMEOUT: 'AGY_HANDSHAKE_TIMEOUT',
-  /** 普通请求等待响应超时。 */
-  REQUEST_TIMEOUT: 'AGY_REQUEST_TIMEOUT',
-  /** 链接已关闭后再发起请求，或链接对端断开。 */
-  LINK_CLOSED: 'AGY_LINK_CLOSED',
-  /**
-   * 收到无法路由/结构非法的消息。
-   *
-   * 单帧畸形只丢弃并通过 `onProtocolViolation` 留痕，不再以此码关闭链路；
-   * 保留该码供诊断与既有调用方识别语义。
-   */
-  PROTOCOL_VIOLATION: 'AGY_PROTOCOL_VIOLATION',
-  /** 对端以 JSON-RPC error 显式拒绝。 */
-  AGENT_REFUSED: 'AGY_AGENT_REFUSED',
-  /** 未完成 initialize 就调用会话方法。 */
-  NOT_INITIALIZED: 'AGY_NOT_INITIALIZED',
-  INCOMPATIBLE_PROTOCOL: 'AGY_INCOMPATIBLE_PROTOCOL',
-  UNSUPPORTED_CAPABILITY: 'AGY_UNSUPPORTED_CAPABILITY',
-} as const
+import { AGY_LINK_ERROR, type AgyLinkErrorCode } from '../core/errors.js'
 
-export type AgyLinkErrorCode = (typeof AGY_LINK_ERROR)[keyof typeof AGY_LINK_ERROR]
+export { AGY_LINK_ERROR, type AgyLinkErrorCode, PROTOCOL_VERSION }
 
 /** ACP / JSON-RPC 标准资源不存在错误码（`agy 1.5.20+` 对失效或跨应用会话返回 `-32002`）。 */
 export const ACP_JSONRPC_RESOURCE_NOT_FOUND = -32002
@@ -156,7 +132,7 @@ export interface AgentLinkHandlers {
     request: RequestPermissionRequest,
   ): Promise<RequestPermissionResponse> | RequestPermissionResponse
   /**
-   * 其余 agent→client 方法（`fs/*`、`terminal/*`、`session/create_elicitation` 等，
+   * 其余 agent→client 方法（`fs/*`、`terminal/*`、`elicitation/create` 等，
    * 即 clientCapabilities 未声明支持的原生能力）的入站观测点。没有注册该回调时按原样回
    * method-not-found；注册后先回调再照旧回错误响应，便于上层在同一次交互里记录
    * 「非预期原生活动」并终止回合。

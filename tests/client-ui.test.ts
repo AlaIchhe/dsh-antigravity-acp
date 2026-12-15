@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.0.0`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.1.0`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -21,10 +21,10 @@ import {
 import { clickElement, mountInDom, setInputValue } from './helpers/dom-env.js'
 
 function createModelStore(initial: { provider?: string; model?: string }) {
-  let state = { selected: initial }
+  let state = { current: initial }
   const listeners = new Set<() => void>()
   const store: ModelDirectoryStoreLike & { set(next: { provider?: string; model?: string }): void } = {
-    getState: () => state,
+    getSnapshot: () => state,
     subscribe: (fn) => {
       listeners.add(fn)
       return () => {
@@ -32,7 +32,7 @@ function createModelStore(initial: { provider?: string; model?: string }) {
       }
     },
     set(next) {
-      state = { selected: next }
+      state = { current: next }
       for (const fn of listeners) fn()
     },
   }
@@ -130,7 +130,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.0.1)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.0)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -235,7 +235,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.0.1)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.0.1 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.1.0 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',
@@ -416,6 +416,75 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.0.1)', () => {
       expect(secretInput).not.toBeNull()
     } finally {
       await mounted.unmount()
+    }
+  })
+
+  it('keeps AgYQuotaPill clickable when all buckets are disabled and keeps DirtyBar discard clickable on invalid draft', async () => {
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const settings = createFakeSettingsRemote({ showComposerQuota: true, idleRecycleMs: 900000 })
+    const face = {
+      readQuota: async () =>
+        makeQuota({
+          groups: [
+            {
+              id: 'gemini',
+              name: 'Gemini',
+              models: ['gemini-4-neon'],
+              buckets: [{ name: '5h', window: '5h', disabled: true }],
+            },
+          ],
+        }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      listAccounts: async () => makeAccounts(),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+    }
+    const api = createAntigravityClientApi({
+      remote: settings.remote,
+      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+    })
+
+    const pillMounted = await mountInDom(
+      React.createElement(UiProvider, null, React.createElement(AgYQuotaPill, { store, api, remote: settings.remote })),
+    )
+    try {
+      await pillMounted.flush(40)
+      const pillButton = pillMounted.container.querySelector<HTMLButtonElement>('button.antigravity-usage-pill')
+      expect(pillButton).not.toBeNull()
+      expect(pillButton?.disabled).toBe(false)
+    } finally {
+      await pillMounted.unmount()
+    }
+
+    const cardMounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote: settings.remote, api }),
+      ),
+    )
+    try {
+      await cardMounted.flush(40)
+      const advTab =
+        [...cardMounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('连接与高级')) ?? null
+      await clickElement(advTab)
+      await cardMounted.flush(20)
+      const idleInput = cardMounted.container.querySelector<HTMLInputElement>('input[aria-label*="空闲回收时长"]')
+      expect(idleInput).not.toBeNull()
+      await setInputValue(idleInput, '999999999')
+      await cardMounted.flush(20)
+      const warnNote = cardMounted.container.querySelector('.dp2-settings-row-note[data-tone="warn"]')
+      expect(warnNote).not.toBeNull()
+      const discardBtn =
+        [...cardMounted.container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+          b.textContent?.includes('放弃修改'),
+        ) ?? null
+      expect(discardBtn).not.toBeNull()
+      expect(discardBtn?.disabled).toBe(false)
+      await clickElement(discardBtn)
+      await cardMounted.flush(20)
+      expect(idleInput?.value).toBe('900000')
+    } finally {
+      await cardMounted.unmount()
     }
   })
 })

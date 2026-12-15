@@ -1,7 +1,7 @@
 /**
  * CatalogStore（单一 Map 模型仓库）与 model-router（ACP 1.5+ 配置选择确认）单元测试。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
@@ -146,10 +146,70 @@ describe('CatalogStore unified single-Map architecture', () => {
     const models = await store.listAllModels()
     expect(models.map((m) => m.id)).toEqual(['gemini-4-neon'])
   })
+
+  it('drops malformed disk cache entries (empty model name or invalid thoughtLevel options) and honors AbortSignal in resolveModel', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-cat-bad-'))
+    tempDirs.push(dir)
+    writeFileSync(
+      join(dir, 'catalog.json'),
+      JSON.stringify({
+        format: 3,
+        models: [
+          { id: 'bad-empty-name', name: '   ' },
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        ],
+        thoughtLevel: {
+          configId: 'thought_level',
+          currentValue: 'high',
+          options: [
+            { value: '', name: 'EmptyId' },
+            { value: 'bad-desc', name: 'BadDesc', description: 123 },
+            { value: 'high', name: 'High' },
+          ],
+        },
+        modelThoughtLevels: {
+          'gemini-4-neon': {
+            configId: 'thought_level',
+            currentValue: 'bad-id',
+            options: [{ value: '', name: '' }],
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const store = new CatalogStore({ cacheDir: dir })
+    const all = await store.listAllModels()
+    expect(all.map((m) => m.id)).toEqual(['gemini-4-neon'])
+    const resolved = await store.resolveModel('antigravity-acp', 'gemini-4-neon')
+    expect(resolved.name).toBe('Gemini 4 Neon')
+    expect(resolved.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['high'])
+
+    // resolveModel 必须及时响应 AbortSignal 并取消底层 loadCliModels
+    let childAborted = false
+    const slowStore = new CatalogStore({
+      loadCliModels: (_force, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              childAborted = true
+              reject(new Error('aborted'))
+            },
+            { once: true },
+          )
+        }),
+    })
+    const ac = new AbortController()
+    const pending = slowStore.resolveModel('antigravity-acp', 'gemini-4-neon', ac.signal)
+    setTimeout(() => ac.abort(new Error('user cancelled')), 20)
+    await expect(pending).rejects.toSatisfy((err: unknown) => err instanceof LlmError && err.code === 'ABORTED')
+    expect(childAborted).toBe(true)
+  })
 })
 
 describe('model-router selection confirmation & default mode enforcement', () => {
-  it('succeeds when setConfigOption returns {} (empty response) without falsely flagging stale pre-request options', async () => {
+  it('rejects empty setConfigOption response with MODEL_SELECTION_MISMATCH per ACP SDK contract', async () => {
     const initial = makeConfigOptions(
       'gemini-3-flash',
       [
@@ -158,26 +218,21 @@ describe('model-router selection confirmation & default mode enforcement', () =>
       ],
       { currentValue: 'medium', values: ['low', 'medium', 'high'] },
     )
-    const calls: Array<{ configId: string; value: string }> = []
     const link = {
-      async setConfigOption(req: { configId: string; value: string }) {
-        calls.push({ configId: req.configId, value: req.value })
+      async setConfigOption() {
         return {}
       },
     } as unknown as AgentLink
 
-    const res = await applySessionSelection({
-      link,
-      sessionId: 's-1',
-      configOptions: initial,
-      model: 'gemini-4-neon',
-      effort: 'high',
-    })
-    expect(calls).toEqual([
-      { configId: 'model', value: 'gemini-4-neon' },
-      { configId: 'thought_level', value: 'high' },
-    ])
-    expect(res).toBe(initial)
+    await expect(
+      applySessionSelection({
+        link,
+        sessionId: 's-1',
+        configOptions: initial,
+        model: 'gemini-4-neon',
+        effort: 'high',
+      }),
+    ).rejects.toMatchObject({ code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH })
   })
 
   it('throws MODEL_SELECTION_MISMATCH on echoed model mismatch and EFFORT_UNSUPPORTED on echoed thought_level mismatch', async () => {

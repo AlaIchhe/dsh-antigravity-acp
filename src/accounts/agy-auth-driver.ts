@@ -18,7 +18,7 @@ import { redactSensitiveText } from '../runtime/redact.js'
 import { emailFromAgyLog, ensureAccountSubdirs, isolationArgsForAccount } from './isolation.js'
 
 const OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s"'<>]+/
-const LOGIN_STATUS_EMAIL_RE = /Signed in as\s+([^\s()]+@[^\s()]+)/i
+const LOGIN_STATUS_EMAIL_RE = /Signed in as\s+([^\s()]+@[^\s()]*[^\s().])/i
 const LOGIN_STATUS_UNSUPPORTED_RE = /unknown (?:command|subcommand)|flags provided but not defined|Usage of agy/i
 const MAX_LOGIN_OUTPUT_BYTES = 64 * 1024
 const MAX_LOG_READ_BYTES = 1024 * 1024

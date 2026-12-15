@@ -8,6 +8,7 @@ import type { McpServer as AcpMcpServer, SessionConfigOption } from '@agentclien
 import { LlmError, type GenerateOptions as LlmGenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { McpToolBridge } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
+import { AGY_ADAPTER_ERROR } from '../core/errors.js'
 import { isRecord } from '../core/guards.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { AGY_LINK_ERROR, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
@@ -28,9 +29,7 @@ type GenerateOptions = LlmGenerateOptions<string>
 
 const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 60_000
 
-export const AGY_ADAPTER_ERROR = {
-  SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
-} as const
+export { AGY_ADAPTER_ERROR }
 
 export interface LifecycleLog {
   info(message: string): void

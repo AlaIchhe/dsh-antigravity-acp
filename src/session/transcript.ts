@@ -33,7 +33,19 @@ export const CURRENT_REQUEST_CLOSE = '</dsh-current-request>'
 export const COMPACTION_SCOPE_OPEN = '<dsh-compaction-scope>'
 export const COMPACTION_SCOPE_CLOSE = '</dsh-compaction-scope>'
 
-const DIRECT_REQUEST_SOURCE_KINDS = new Set(['user', 'goal', 'schedule', 'im', 'webhook'])
+/** 开启新一轮且绝非步间宿主通知的直接请求来源（对齐 DSH `MessageSourceMap`）。 */
+const DIRECT_REQUEST_SOURCE_KINDS = new Set([
+  'user',
+  'goal',
+  'schedule',
+  'im',
+  'webhook',
+  'retry',
+  'session-auto-resume',
+])
+
+/** 子智能体/团队中继任务消息来源：在无直接用户消息的纯子会话中充当主请求，但在主会话工具续轮期间仍视为宿主通知。 */
+const AGENT_RELAY_SOURCE_KINDS = new Set(['agent-message', 'team-message'])
 
 export const TOOL_POLICY_TEXT = [
   '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
@@ -66,6 +78,15 @@ export function isDirectUserRequest(message: RequestMessage): boolean {
   if (rawSource === undefined) return true
   if (!isRecord(rawSource)) return false
   return typeof rawSource.kind === 'string' && DIRECT_REQUEST_SOURCE_KINDS.has(rawSource.kind)
+}
+
+/** 判断用户侧消息是否为子智能体/团队中继驱动源。 */
+export function isTurnDriverRequest(message: RequestMessage): boolean {
+  if (isDirectUserRequest(message)) return true
+  if (message.role !== 'user') return false
+  const rawSource = (message as { readonly source?: unknown }).source
+  if (!isRecord(rawSource)) return false
+  return typeof rawSource.kind === 'string' && AGENT_RELAY_SOURCE_KINDS.has(rawSource.kind)
 }
 
 export function hasPriorConversation(messages: readonly RequestMessage[]): boolean {
@@ -112,6 +133,11 @@ export function latestUserRequest(messages: readonly RequestMessage[]): RequestM
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (message && isDirectUserRequest(message)) return message
+  }
+  // 纯子智能体/团队会话中可能不存在直接用户消息，此时回退匹配最新的 agent-message / team-message。
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message && isTurnDriverRequest(message)) return message
   }
   return undefined
 }

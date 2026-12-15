@@ -46,8 +46,10 @@ export const AGY_CLI_DOWNLOAD_HOSTS: ReadonlySet<string> = new Set([
   'storage.googleapis.com',
 ])
 
-/** 默认网络请求超时（毫秒），与调用方 `signal` 通过 `AbortSignal.any` 组合。 */
+/** 默认 manifest 请求超时与大包流式下载无进展空闲超时（毫秒）。 */
 export const AGY_CLI_INSTALL_TIMEOUT_MS = 60_000
+/** 默认大包流式下载总超时上限（15 分钟，适配 320+ MiB 官方安装包在代理/慢网环境下持续传输）。 */
+export const AGY_CLI_DOWNLOAD_TIMEOUT_MS = 15 * 60_000
 
 export const AGY_CLI_INSTALL_ERROR = {
   UNSUPPORTED_PLATFORM: 'AGY_CLI_UNSUPPORTED_PLATFORM',
@@ -204,8 +206,10 @@ export interface AgyCliInstallOptions {
   /** 可选：为 true 时即使目标二进制已存在也强制下载并原子覆盖升级。 */
   force?: boolean
   signal?: AbortSignal
-  /** 网络超时（默认 {@link AGY_CLI_INSTALL_TIMEOUT_MS} = 60_000 ms）。 */
+  /** manifest 请求超时与大包下载空闲超时（默认 {@link AGY_CLI_INSTALL_TIMEOUT_MS} = 60_000 ms）。 */
   timeoutMs?: number
+  /** 大包下载总超时上限（默认 {@link AGY_CLI_DOWNLOAD_TIMEOUT_MS} = 900_000 ms）。 */
+  downloadTimeoutMs?: number
   /** 进度回调：`stage` 是给用户看的短句。 */
   onStage?: (stage: string) => void
   /** 已存在的二进制探测（默认读文件可执行性）。 */
@@ -538,6 +542,66 @@ function combineNetworkSignal(signal: AbortSignal | undefined, timeoutMs: number
   return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
 }
 
+interface DownloadWatchdog {
+  readonly signal: AbortSignal
+  touch(): void
+  dispose(): void
+}
+
+/**
+ * 为大体积二进制下载提供「空闲超时 + 总时长上限」双看门狗：
+ * - 响应头迟迟不返回或流式传输中途停顿超过 `idleTimeoutMs` 时立刻中止；
+ * - 只要字节持续流入就会重置空闲计时，避免 320+ MiB 安装包在代理/慢网下被 60s 硬超时误杀；
+ * - 仍受 `totalTimeoutMs` 总上限与外部 `callerSignal` 双重约束。
+ */
+function createDownloadWatchdog(
+  callerSignal: AbortSignal | undefined,
+  idleTimeoutMs: number,
+  totalTimeoutMs: number,
+): DownloadWatchdog {
+  const controller = new AbortController()
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let totalTimer: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+
+  const abortWith = (message: string): void => {
+    if (disposed || controller.signal.aborted) return
+    controller.abort(new DOMException(message, 'TimeoutError'))
+  }
+
+  const armIdle = (): void => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer)
+    if (disposed || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return
+    idleTimer = setTimeout(() => abortWith(`下载空闲超时（>${idleTimeoutMs}ms 无新数据）`), idleTimeoutMs)
+    idleTimer.unref?.()
+  }
+
+  if (Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0) {
+    totalTimer = setTimeout(() => abortWith(`下载总耗时超过上限（>${totalTimeoutMs}ms）`), totalTimeoutMs)
+    totalTimer.unref?.()
+  }
+  armIdle()
+
+  const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal
+  return {
+    signal,
+    touch() {
+      armIdle()
+    },
+    dispose() {
+      disposed = true
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer)
+        idleTimer = undefined
+      }
+      if (totalTimer !== undefined) {
+        clearTimeout(totalTimer)
+        totalTimer = undefined
+      }
+    },
+  }
+}
+
 /** 抓 manifest；HTTP 非 2xx、JSON 非法都归一成可读错误。 */
 async function fetchManifest(options: AgyCliInstallOptions, target: AgyCliTarget): Promise<AgyCliManifest> {
   const url = assertAgyCliUrl(`${AGY_CLI_MANIFEST_BASE}/manifests/${target.platform}.json`)
@@ -625,15 +689,43 @@ async function writeBufferFully(handle: FileHandle, data: Buffer): Promise<void>
   }
 }
 
-async function* readResponseChunks(response: Response, maxBytes: number): AsyncGenerator<Buffer> {
+async function* readResponseChunks(
+  response: Response,
+  maxBytes: number,
+  options?: { signal?: AbortSignal; onChunk?: () => void },
+): AsyncGenerator<Buffer> {
   if (response.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader()
+    const signal = options?.signal
+    const onAbort = (): void => {
+      void reader.cancel(signal?.reason).catch(() => undefined)
+    }
+    if (signal) {
+      if (signal.aborted) {
+        await reader.cancel(signal.reason).catch(() => undefined)
+        reader.releaseLock()
+        throw new AgyCliInstallError(
+          AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED,
+          `下载流读取失败：${signal.reason instanceof Error ? signal.reason.message : '已取消'}`,
+          { cause: signal.reason },
+        )
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
     let total = 0
     try {
       for (;;) {
         const { done, value } = await reader.read()
+        if (signal?.aborted) {
+          throw new AgyCliInstallError(
+            AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED,
+            `下载流读取失败：${signal.reason instanceof Error ? signal.reason.message : '已取消'}`,
+            { cause: signal.reason },
+          )
+        }
         if (done) break
         if (!value || value.byteLength === 0) continue
+        options?.onChunk?.()
         total += value.byteLength
         if (total > maxBytes) {
           await reader.cancel().catch(() => undefined)
@@ -650,6 +742,7 @@ async function* readResponseChunks(response: Response, maxBytes: number): AsyncG
         { cause: error },
       )
     } finally {
+      signal?.removeEventListener('abort', onAbort)
       reader.releaseLock()
     }
     return
@@ -700,11 +793,14 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
 
   options.onStage?.(`下载 ${manifest.version}…`)
   const downloadUrl = assertAgyCliUrl(manifest.url)
-  const downloadSignal = combineNetworkSignal(options.signal, options.timeoutMs ?? AGY_CLI_INSTALL_TIMEOUT_MS)
+  const idleTimeoutMs = options.timeoutMs ?? AGY_CLI_INSTALL_TIMEOUT_MS
+  const totalTimeoutMs = options.downloadTimeoutMs ?? Math.max(AGY_CLI_DOWNLOAD_TIMEOUT_MS, idleTimeoutMs)
+  const watchdog = createDownloadWatchdog(options.signal, idleTimeoutMs, totalTimeoutMs)
   let response: Response
   try {
-    response = await options.fetchImpl(downloadUrl, { signal: downloadSignal, redirect: 'error' } as RequestInit)
+    response = await options.fetchImpl(downloadUrl, { signal: watchdog.signal, redirect: 'error' } as RequestInit)
   } catch (error) {
+    watchdog.dispose()
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED,
       `下载失败：${error instanceof Error ? error.message : String(error)}`,
@@ -712,10 +808,13 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
     )
   }
   if (!response.ok) {
+    watchdog.dispose()
     throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `下载失败：HTTP ${response.status}`)
   }
+  watchdog.touch()
   const declared = Number.parseInt(response.headers.get('content-length') ?? '', 10)
   if (Number.isSafeInteger(declared) && declared > MAX_DOWNLOAD_BYTES) {
+    watchdog.dispose()
     await response.body?.cancel().catch(() => undefined)
     throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（${declared} 字节）`)
   }
@@ -789,7 +888,10 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       })
 
       try {
-        for await (const chunk of readResponseChunks(response, MAX_DOWNLOAD_BYTES)) {
+        for await (const chunk of readResponseChunks(response, MAX_DOWNLOAD_BYTES, {
+          signal: watchdog.signal,
+          onChunk: () => watchdog.touch(),
+        })) {
           hash.update(chunk)
           if (limitError) throw limitError
           if (!extractError && !gunzip.destroyed) {
@@ -836,7 +938,10 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       }
     } else {
       const out = await openTempFile()
-      for await (const chunk of readResponseChunks(response, MAX_DOWNLOAD_BYTES)) {
+      for await (const chunk of readResponseChunks(response, MAX_DOWNLOAD_BYTES, {
+        signal: watchdog.signal,
+        onChunk: () => watchdog.touch(),
+      })) {
         hash.update(chunk)
         await writeBufferFully(out, chunk)
       }
@@ -869,6 +974,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
 
     return { installed: true, path: destination, version: manifest.version }
   } finally {
+    watchdog.dispose()
     await closeTempHandle()
     if (ownsTemp) {
       await rm(temporary, { force: true }).catch(() => undefined)

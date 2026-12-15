@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { LlmModelInfo, LlmModelReasoningInfo, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { throwIfAborted, withAbort } from '../core/abort.js'
 import { isRecord } from '../core/guards.js'
 import { type CliModelEntry, effortRank, foldCliModelFamilies, TIER_LABELS } from '../shared/model-families.js'
 import { canonicalHiddenModels } from '../shared/model-groups.js'
@@ -72,7 +73,7 @@ export interface CatalogStoreOptions {
   cacheDir?: string
   readHiddenModels?: () => readonly string[] | undefined
   canReadImages?: () => boolean
-  loadCliModels?: (force?: boolean) => Promise<readonly CliModelEntry[]>
+  loadCliModels?: (force?: boolean, signal?: AbortSignal) => Promise<readonly CliModelEntry[]>
   onCatalogChanged?: () => void
   log?: { info?(message: string): void; warn(message: string, error?: unknown): void }
 }
@@ -107,6 +108,27 @@ export function defaultContextWindowFor(modelId: string): number {
 function keepDeclared(current: string | undefined, options: readonly { value: string }[]): string | undefined {
   if (current === undefined) return undefined
   return options.some((opt) => opt.value === current) ? current : undefined
+}
+
+/**
+ * 校验并清洗磁盘缓存中的 `thoughtLevel.options` 项，确保完全满足 DSH `LlmRuntime.normalizeModelInfo` 契约
+ * （非空 `value` / 非空 `name` / 可选字符串 `description`），防止损坏缓存触发 `INVALID_MODEL_REASONING`。
+ */
+function sanitizeCachedThoughtOptions(raw: unknown): ThoughtLevelSelector['options'] {
+  if (!Array.isArray(raw)) return []
+  const cleaned: Array<{ value: string; name: string; description?: string }> = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    if (typeof item.value !== 'string' || item.value.length === 0) continue
+    if (typeof item.name !== 'string' || item.name.length === 0) continue
+    if (item.description !== undefined && typeof item.description !== 'string') continue
+    cleaned.push({
+      value: item.value,
+      name: item.name,
+      ...(item.description === undefined ? {} : { description: item.description }),
+    })
+  }
+  return cleaned
 }
 
 function serializeThoughtLevel(selector: ThoughtLevelSelector): CachedThoughtLevel {
@@ -411,24 +433,26 @@ export class CatalogStore {
    *
    * 单飞 + 世代守卫：`clearCliModels()` 递增 `#cliEpoch` 并分离在途句柄，防止旧刷新脏写。
    */
-  async refreshCliModels(force = false): Promise<void> {
+  async refreshCliModels(force = false, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal, '模型目录刷新已取消')
     if (!this.#options.loadCliModels) return
     if (!force && this.#hasCliModels()) return
     let inflight = this.#cliRefreshing
     // 若当前在途是非强制刷新，显式 force=true 必须等其结束后独立发起强制刷新，
     // 避免降级并入 force=false 而跳过退役模型收敛。
     if (inflight && force && !this.#cliRefreshForced) {
-      await inflight
+      await withAbort(inflight, signal, '模型目录刷新已取消')
       inflight = this.#cliRefreshing
     }
     if (!inflight) {
       const epoch = this.#cliEpoch
       this.#cliRefreshForced = force
+      const cliAbort = new AbortController()
       let run!: Promise<void>
       run = (async () => {
         let changed = false
         try {
-          changed = await this.#loadCliModels(force, epoch)
+          changed = await this.#loadCliModels(force, epoch, cliAbort.signal)
         } finally {
           if (this.#cliRefreshing === run) {
             this.#cliRefreshing = undefined
@@ -437,17 +461,29 @@ export class CatalogStore {
         }
         if (changed && epoch === this.#cliEpoch) this.#options.onCatalogChanged?.()
       })()
+      void run.catch(() => undefined)
       this.#cliRefreshing = run
       inflight = run
+      if (signal) {
+        try {
+          await withAbort(inflight, signal, '模型目录刷新已取消')
+        } catch (error) {
+          if (signal.aborted && this.#cliRefreshing === run) {
+            cliAbort.abort(signal.reason)
+          }
+          throw error
+        }
+        return
+      }
     }
-    await inflight
+    await withAbort(inflight, signal, '模型目录刷新已取消')
   }
 
-  async #loadCliModels(force: boolean, epoch: number): Promise<boolean> {
+  async #loadCliModels(force: boolean, epoch: number, signal?: AbortSignal): Promise<boolean> {
     const loadCliModels = this.#options.loadCliModels
     if (!loadCliModels) return false
     try {
-      const rows = await loadCliModels(force)
+      const rows = await loadCliModels(force, signal)
       if (epoch !== this.#cliEpoch) return false
       const next = new Map<string, { entry: CatalogModelEntry; tiers?: readonly string[] }>()
       for (const row of rows) {
@@ -561,12 +597,14 @@ export class CatalogStore {
     }))
   }
 
-  async resolveModel(provider: string, modelId: string): Promise<LlmResolvedModelInfo> {
-    await this.#ensureCacheLoaded()
+  async resolveModel(provider: string, modelId: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    throwIfAborted(signal, '模型信息解析已取消')
+    await withAbort(this.#ensureCacheLoaded(), signal, '模型信息解析已取消')
     const knownFromAcp = this.#entries.get(modelId)?.acpTiers !== undefined
     if (!knownFromAcp && !this.#hasCliModels() && !this.#hasCliTiers() && this.#options.loadCliModels) {
-      await this.refreshCliModels(false)
+      await this.refreshCliModels(false, signal)
     }
+    throwIfAborted(signal, '模型信息解析已取消')
     const state = this.#entries.get(modelId)
     const known = state?.acp ?? state?.cli
     const modalities = this.#inputModalities()
@@ -734,7 +772,15 @@ export class CatalogStore {
         if (Array.isArray(parsed.models)) {
           if (parsed.models.length > 0) this.#hasDiskCache = true
           for (const row of parsed.models) {
-            if (!isRecord(row) || typeof row.id !== 'string' || !row.id || typeof row.name !== 'string') continue
+            if (
+              !isRecord(row) ||
+              typeof row.id !== 'string' ||
+              !row.id ||
+              typeof row.name !== 'string' ||
+              row.name.trim().length === 0
+            ) {
+              continue
+            }
             const state = this.#getOrCreate(row.id)
             const diskWindow =
               typeof row.contextWindow === 'number' && row.contextWindow > 0 ? Math.trunc(row.contextWindow) : undefined
@@ -758,17 +804,19 @@ export class CatalogStore {
           !this.#thoughtLevel &&
           isRecord(parsed.thoughtLevel) &&
           typeof parsed.thoughtLevel.configId === 'string' &&
-          Array.isArray(parsed.thoughtLevel.options) &&
-          parsed.thoughtLevel.options.length > 0
+          parsed.thoughtLevel.configId.length > 0
         ) {
-          const currentValue = keepDeclared(
-            typeof parsed.thoughtLevel.currentValue === 'string' ? parsed.thoughtLevel.currentValue : undefined,
-            parsed.thoughtLevel.options,
-          )
-          this.#thoughtLevel = {
-            configId: parsed.thoughtLevel.configId,
-            options: parsed.thoughtLevel.options,
-            ...(currentValue === undefined ? {} : { currentValue }),
+          const validOptions = sanitizeCachedThoughtOptions(parsed.thoughtLevel.options)
+          if (validOptions.length > 0) {
+            const currentValue = keepDeclared(
+              typeof parsed.thoughtLevel.currentValue === 'string' ? parsed.thoughtLevel.currentValue : undefined,
+              validOptions,
+            )
+            this.#thoughtLevel = {
+              configId: parsed.thoughtLevel.configId,
+              options: validOptions,
+              ...(currentValue === undefined ? {} : { currentValue }),
+            }
           }
         }
         if (isRecord(parsed.modelThoughtLevels)) {
@@ -776,15 +824,16 @@ export class CatalogStore {
             if (!modelId || !isRecord(entry)) continue
             const existing = this.#entries.get(modelId)
             if (existing?.thoughtLevel !== undefined) continue
-            if (typeof entry.configId !== 'string' || !Array.isArray(entry.options) || entry.options.length === 0)
-              continue
+            if (typeof entry.configId !== 'string' || entry.configId.length === 0) continue
+            const validOptions = sanitizeCachedThoughtOptions(entry.options)
+            if (validOptions.length === 0) continue
             const currentValue = keepDeclared(
               typeof entry.currentValue === 'string' ? entry.currentValue : undefined,
-              entry.options,
+              validOptions,
             )
             this.#getOrCreate(modelId).thoughtLevel = {
               configId: entry.configId,
-              options: entry.options,
+              options: validOptions,
               ...(currentValue === undefined ? {} : { currentValue }),
             }
           }

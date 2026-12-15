@@ -17,7 +17,7 @@
  * `permissions` / `toolPermission`，**绝不修改用户原文件**。
  */
 import { readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { isRecord } from '../core/guards.js'
 import { writeAtomicIfChanged } from '../storage/atomic-fs.js'
 import { APP_DATA_DIR_NAME, appDataDirOf, geminiDirOf } from './agy-paths.js'
@@ -76,10 +76,14 @@ export function resolveManagedCliSettingsPaths(input: EnsureIsolatedCliSettingsI
   const customGeminiDir = input.geminiDir?.trim()
   const customAppDataDir = input.appDataDir?.trim()
   const appDataDirName = customAppDataDir ? assertSafeDirSegment(customAppDataDir, 'appDataDir') : APP_DATA_DIR_NAME
+  // 与 agy `main.resolveGeminiDir` 一致：相对 `--gemini-dir` 一律锚定到用户 `$HOME`（accountHome），而非进程 cwd。
+  const resolvedGeminiDir = customGeminiDir
+    ? isAbsolute(customGeminiDir)
+      ? customGeminiDir
+      : join(input.accountHome, customGeminiDir)
+    : geminiDirOf(input.accountHome)
   const appDataDir =
-    !customGeminiDir && !customAppDataDir
-      ? appDataDirOf(input.accountHome)
-      : join(customGeminiDir || geminiDirOf(input.accountHome), appDataDirName)
+    !customGeminiDir && !customAppDataDir ? appDataDirOf(input.accountHome) : join(resolvedGeminiDir, appDataDirName)
   return {
     sourcePath: join(appDataDir, 'settings.json'),
     targetPath: join(appDataDir, cliDirName, 'settings.json'),
@@ -155,10 +159,11 @@ export async function ensureIsolatedCliSettings(
 const CLI_DIR_FLAG_NAMES = {
   geminiDir: ['--gemini-dir', '--gemini_dir'],
   appDataDir: ['--app-data-dir', '--app_data_dir'],
+  cliDirName: ['--cli_dir_name', '--cli-dir-name'],
 } as const
 
 /**
- * 从 `extraArgs` 中解析 `--gemini-dir` / `--app-data-dir` 覆盖值（同时支持
+ * 从 `extraArgs` 中解析 `--gemini-dir` / `--app-data-dir` / `--cli_dir_name` 覆盖值（同时支持
  * `--flag value` 与 `--flag=value` 两种写法），使隔离副本与 `agy` 实际读取位置一致。
  *
  * 遇到 `--` 立即停止解析；消费 `--flag value` 后跳过 value 本身；取最后一次出现，
@@ -167,8 +172,9 @@ const CLI_DIR_FLAG_NAMES = {
 export function readCliDirOverrides(extraArgs: readonly string[] | undefined): {
   readonly geminiDir?: string
   readonly appDataDir?: string
+  readonly cliDirName?: string
 } {
-  const result: { geminiDir?: string; appDataDir?: string } = {}
+  const result: { geminiDir?: string; appDataDir?: string; cliDirName?: string } = {}
   const args = extraArgs ?? []
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]

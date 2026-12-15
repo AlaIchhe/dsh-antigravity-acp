@@ -688,6 +688,40 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     await accounts.dispose()
   })
 
+  it('terminates active watchEvents generators when the Cordis service context disposes (Host HMR)', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-hmr-'))
+    dirs.push(baseDir)
+    const accounts = new AccountsManager({ baseDir })
+    const rootCtx = new Context()
+    let svc!: AntigravityRemoteService
+    const fiber = rootCtx.plugin((scope) => {
+      svc = new AntigravityRemoteService(scope, {
+        accounts,
+        listModels: async () => ({ status: 'ok', models: [] }),
+        installCli: async () => ({ installed: true, message: 'ok' }),
+      })
+    })
+    await fiber
+
+    let ended = false
+    const consumer = (async () => {
+      for await (const _ev of svc.watchEvents()) {
+        // 等待宿主卸载触发结束
+      }
+      ended = true
+    })()
+
+    await new Promise((r) => setTimeout(r, 15))
+    expect(ended).toBe(false)
+    await fiber.dispose()
+    await Promise.race([
+      consumer,
+      new Promise<never>((_res, rej) => setTimeout(() => rej(new Error('watchEvents hung after dispose')), 500)),
+    ])
+    expect(ended).toBe(true)
+    await accounts.dispose()
+  })
+
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
     'drives official agy CLI quota (usage --json), real agy models, and caching without HTTP fallback',
     async () => {

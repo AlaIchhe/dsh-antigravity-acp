@@ -572,6 +572,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
             accountHome: account.home,
             ...(overrides.geminiDir ? { geminiDir: overrides.geminiDir } : {}),
             ...(overrides.appDataDir ? { appDataDir: overrides.appDataDir } : {}),
+            ...(overrides.cliDirName ? { cliDirName: overrides.cliDirName } : {}),
           })
           isolatedCliDir = { dirName: isolated.cliDirName }
           if (isolated.strippedKeys.length > 0) {

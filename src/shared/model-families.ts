@@ -13,7 +13,7 @@ export const TIER_LABELS: Readonly<Record<string, string>> = {
   max: 'Max',
 }
 
-const TIER_SUFFIX_RE = /-(none|low|medium|high|xhigh|max)$/i
+export const TIER_SUFFIX_RE = /-(none|low|medium|high|xhigh|max)$/i
 const TIER_LABEL_RE = /\s*\((None|Low|Medium|High|Extra High|XHigh|Max)\)\s*$/i
 const EXCLUDED_FAMILIES = new Set(['gpt-oss-120b'])
 

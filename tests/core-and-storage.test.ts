@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createDomAbortError, throwIfAborted, withAbort } from '../src/core/abort.js'
-import { AGY_BRIDGE_ERROR, BridgeError, readErrorCode } from '../src/core/errors.js'
+import { AGY_BRIDGE_ERROR, AGY_LINK_ERROR, BridgeError, readErrorCode, toLlmError } from '../src/core/errors.js'
 import { accountKeyOf, asNonNegativeInt, isRecord, timingSafeTokenEqual, utf8Bytes } from '../src/core/guards.js'
 import { isAlreadyRegisteredError, startConflictRetry } from '../src/shared/retry.js'
 import {
@@ -76,16 +76,36 @@ describe('core primitives & storage', () => {
     await expect(withAbort(lateReject, controller.signal, 'fast reject')).rejects.toThrow('fast reject')
   })
 
-  it('BridgeError and readErrorCode expose structured error codes', () => {
-    const err = new BridgeError(AGY_BRIDGE_ERROR.SCOPE_MISSING, 'missing scope')
-    expect(readErrorCode(err)).toBe(
-      'AGY_BRIDGE_SCOPE_MISSING'.replace('AGY_BRIDGE_SCOPE_MISSING', AGY_BRIDGE_ERROR.SCOPE_MISSING),
-    )
-    expect(readErrorCode(err)).toBe(AGY_BRIDGE_ERROR.SCOPE_MISSING)
+  it('BridgeError, readErrorCode, and toLlmError preserve structured error codes across DSH boundary', () => {
+    const err = new BridgeError(AGY_BRIDGE_ERROR.UNKNOWN_SESSION, 'missing session')
+    expect(readErrorCode(err)).toBe('AGY_BRIDGE_UNKNOWN_SESSION')
+
+    const wrapped = toLlmError(err)
+    expect(wrapped).toBeInstanceOf(LlmError)
+    expect(wrapped.code).toBe(AGY_BRIDGE_ERROR.UNKNOWN_SESSION)
+    expect(wrapped.failure.code).toBe(AGY_BRIDGE_ERROR.UNKNOWN_SESSION)
+    expect(wrapped.cause).toBe(err)
+
+    const existing = LlmError.fromFailure({ code: AGY_LINK_ERROR.REQUEST_TIMEOUT, message: 'timeout' })
+    expect(toLlmError(existing)).toBe(existing)
+
+    const bare = new Error('boom')
+    const wrappedBare = toLlmError(bare)
+    expect(wrappedBare).toBeInstanceOf(LlmError)
+    expect(wrappedBare.code).toBe('AGY_UNEXPECTED')
+    expect(wrappedBare.cause).toBe(bare)
   })
 
-  it('startConflictRetry retries already-registered errors and releases on dispose', async () => {
+  it('startConflictRetry retries Host and Client namespace conflicts and releases on dispose', async () => {
     expect(isAlreadyRegisteredError(new Error('Namespace already registered'))).toBe(true)
+    expect(
+      isAlreadyRegisteredError(new Error('client api: unary method antigravity.listAccounts is already mounted')),
+    ).toBe(true)
+    expect(
+      isAlreadyRegisteredError(
+        new Error('client api: namespace "antigravity" conflicts with an existing Remote namespace'),
+      ),
+    ).toBe(true)
     expect(isAlreadyRegisteredError(new Error('other error'))).toBe(false)
 
     let calls = 0

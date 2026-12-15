@@ -1,5 +1,5 @@
 /**
- * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.0.1` 原语 + `watchEvents` 实时同步）。
+ * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.1.0` 原语 + `watchEvents` 实时同步）。
  */
 
 import {
@@ -50,7 +50,7 @@ function AccountQuotaBlock({
   return (
     <Stack gap="6px">
       <Row between>
-        <span className="dpui-field-desc">
+        <span className="dp2-field-description">
           {data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('accounts.planQuota')}
         </span>
         <Button
@@ -64,7 +64,7 @@ function AccountQuotaBlock({
         </Button>
       </Row>
       {!account.ready && !data ? (
-        <span className="dpui-field-desc">{t('accounts.notReadyQuotaHint')}</span>
+        <span className="dp2-field-description">{t('accounts.notReadyQuotaHint')}</span>
       ) : (
         <QuotaDetails data={data} t={t} />
       )}
@@ -285,8 +285,8 @@ export function AccountsTab({
       {showRtImport ? (
         <Card aria-label={t('accounts.importRtTitle')}>
           <Stack gap="8px">
-            <strong className="dpui-field-label">{t('accounts.importRtTitle')}</strong>
-            <span className="dpui-field-desc">{t('accounts.importRtHint')}</span>
+            <strong className="dp2-field-label">{t('accounts.importRtTitle')}</strong>
+            <span className="dp2-field-description">{t('accounts.importRtHint')}</span>
             <Row gap="8px" wrap>
               <SecretInput
                 aria-label={t('accounts.importRtLabel')}
@@ -395,7 +395,7 @@ export function AccountsTab({
                 <Row between wrap>
                   <Row gap="8px" wrap>
                     <strong>{account.alias}</strong>
-                    {account.email ? <span className="dpui-muted">{account.email}</span> : null}
+                    {account.email ? <span className="dp2-field-description">{account.email}</span> : null}
                     {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
                     <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
                   </Row>

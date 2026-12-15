@@ -2,16 +2,10 @@
  * 私有 loopback MCP 桥公共常量、类型契约与鉴权辅助。
  */
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import { AGY_BRIDGE_ERROR, type AgyBridgeErrorCode } from '../core/errors.js'
 import { timingSafeTokenEqual } from '../core/guards.js'
 
-export const AGY_BRIDGE_ERROR = {
-  NOT_LISTENING: 'AGY_BRIDGE_NOT_LISTENING',
-  UNAUTHORIZED: 'AGY_BRIDGE_UNAUTHORIZED',
-  UNKNOWN_TOOL: 'AGY_BRIDGE_UNKNOWN_TOOL',
-  CLOSED: 'AGY_BRIDGE_CLOSED',
-  UNKNOWN_SESSION: 'AGY_BRIDGE_UNKNOWN_SESSION',
-  INVALID_ARGUMENTS: 'AGY_BRIDGE_INVALID_ARGUMENTS',
-} as const
+export { AGY_BRIDGE_ERROR, type AgyBridgeErrorCode }
 
 export const BRIDGE_MCP_SERVER_NAME = 'dsh-tools'
 export const BRIDGE_AUTH_HEADER = 'authorization'

@@ -21,6 +21,7 @@ import type {
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type { OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { McpToolBridge } from '../bridge/mcp-bridge.js'
+import { toLlmError } from '../core/errors.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
@@ -197,8 +198,8 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     return this.#catalog.listVisibleModels(provider)
   }
 
-  override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    return this.#catalog.resolveModel(provider, model)
+  override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    return this.#catalog.resolveModel(provider, model, signal)
   }
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
@@ -208,7 +209,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       this.#registry.notifyIdleIfUnused(link)
       this.#scheduleIdleTimer()
     }
-    const resolved = await this.resolveModel(provider, model)
+    const resolved = await this.resolveModel(provider, model, signal)
     return {
       model: resolved,
       stream: (options: GenerateOptions) => this.stream(options),
@@ -352,6 +353,8 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         if (chunk.type === 'finish') handedOff = true
         yield chunk
       }
+    } catch (error) {
+      throw toLlmError(error)
     } finally {
       if (!handedOff) {
         const active = this.#registry.getByKey(lockKey)

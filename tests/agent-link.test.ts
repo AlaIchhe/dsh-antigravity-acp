@@ -1186,4 +1186,44 @@ describe('AgentLink AsyncDisposable 与定时器清理加固', () => {
       expect(source, `${file} 不应依赖 ../bridge/`).not.toMatch(/['"]\.\.\/bridge\//)
     }
   })
+
+  it('onRequestPermission 处理器抛错时回传标准 JSON-RPC -32603 (internalError) 而非 -32000 (authRequired)', async () => {
+    const pair = fakePair()
+    const replies: Array<{ id?: unknown; error?: { code?: number; message?: string } }> = []
+    pumpAgent(pair, async (message, reply) => {
+      if (message.method === 'initialize') {
+        await reply({ jsonrpc: '2.0', id: message.id!, result: { protocolVersion: 1 } })
+        return
+      }
+      if ('error' in message) {
+        replies.push(message as { id?: unknown; error?: { code?: number; message?: string } })
+      }
+    })
+
+    const link = new AgentLink({
+      stream: pair.stream,
+      handlers: {
+        onRequestPermission: async () => {
+          throw new Error('handler crashed')
+        },
+      },
+    })
+    link.start()
+    try {
+      await link.initialize()
+      await pair.agentOut.write({
+        jsonrpc: '2.0',
+        id: 'perm-err-1',
+        method: 'session/request_permission',
+        params: { sessionId: 's-1', toolCall: { toolCallId: 'tc-1' }, options: [] },
+      })
+      await vi.waitFor(() => expect(replies).toHaveLength(1))
+      expect(replies[0]).toMatchObject({
+        id: 'perm-err-1',
+        error: { code: -32603, message: 'handler crashed' },
+      })
+    } finally {
+      await link.close()
+    }
+  })
 })

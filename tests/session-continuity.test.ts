@@ -2245,9 +2245,31 @@ describe('session continuity, persistence, fork & compaction', () => {
         async resumeSession() {
           throw new Error('should not resume resetPending entry')
         },
-        async setConfigOption() {
+        async setConfigOption({ configId, value }: { configId: string; value: string }) {
           if (failSetCfgNotFound) throw makeNotFoundError()
-          return {}
+          return {
+            configOptions: [
+              {
+                id: 'model',
+                category: 'model',
+                name: 'Model',
+                type: 'select',
+                currentValue: configId === 'model' ? value : 'gemini-4-neon',
+                options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+              },
+              {
+                id: 'thought_level',
+                category: 'thought_level',
+                name: 'Effort',
+                type: 'select',
+                currentValue: configId === 'thought_level' ? value : 'low',
+                options: [
+                  { value: 'low', name: 'Low' },
+                  { value: 'high', name: 'High' },
+                ],
+              },
+            ],
+          }
         },
         async prompt({ sessionId: s }: { sessionId: string }) {
           cfgHandlers?.onSessionUpdate?.({

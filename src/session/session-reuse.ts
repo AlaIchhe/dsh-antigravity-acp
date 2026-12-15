@@ -14,7 +14,7 @@ import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessag
 
 type GenerateOptions = LlmGenerateOptions<string>
 
-import { isDirectUserRequest } from './transcript.js'
+import { isDirectUserRequest, isTurnDriverRequest } from './transcript.js'
 
 export const ROUTE_FINGERPRINT_VERSION = 3
 
@@ -617,7 +617,10 @@ export function incrementalMessages(
     if (id !== '') seen.add(id)
     result.push(message)
   }
-  const latestUser = result.findLastIndex((message) => isDirectUserRequest(message))
+  let latestUser = result.findLastIndex((message) => isDirectUserRequest(message))
+  if (latestUser < 0 && !messages.some((message) => isDirectUserRequest(message))) {
+    latestUser = result.findLastIndex((message) => isTurnDriverRequest(message))
+  }
   if (latestUser >= 0 && latestUser < result.length - 1) result.push(...result.splice(latestUser, 1))
   return result
 }

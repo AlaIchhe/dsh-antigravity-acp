@@ -16,6 +16,17 @@
     "settings.saveAdvanced": "保存高级配置",
     "settings.discard": "放弃修改",
     "settings.readonly": "当前配置只读或未找到插件配置条目，无法在线保存。",
+    "settings.invalidAdvanced": "存在无效配置，请修正后再保存，或点击放弃修改回退。",
+
+    "ui.copy": "复制",
+    "ui.confirm": "确认",
+    "ui.save": "保存",
+    "ui.unsavedChanges": "有未保存的更改",
+    "ui.noMatches": "未找到匹配项",
+    "ui.clear": "清除",
+    "ui.enabled": "已启用",
+    "ui.stale": "缓存",
+    "ui.unavailable": "不可用",
 
     "accounts.newAliasPlaceholder": "新账号备注名（可选）",
     "accounts.newAliasLabel": "新账号备注名",

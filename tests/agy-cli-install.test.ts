@@ -371,6 +371,78 @@ describe('官方 CLI 一键安装', () => {
     }
   })
 
+  it('流式下载只要持续推进就不因短空闲超时误杀，但中途停顿超限会立即失败', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agy-install-watchdog-'))
+    try {
+      const payload = Buffer.from('#!/bin/sh\necho ok\n')
+      const digest = createHash('sha512').update(payload).digest('hex')
+      const manifestUrl = `${AGY_CLI_MANIFEST_BASE}/manifests/linux_amd64.json`
+      const binUrl = 'https://storage.googleapis.com/antigravity-releases/agy-slow'
+
+      // 1. 分 4 片每片间隔 35ms（总耗时 >140ms > timeoutMs=80ms），因每片都重置空闲计时器应成功安装
+      const slowChunks = [payload.subarray(0, 4), payload.subarray(4, 8), payload.subarray(8, 12), payload.subarray(12)]
+      const steadyFetch = (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === manifestUrl) {
+          return new Response(JSON.stringify({ version: '1.5.30', url: binUrl, sha512: digest }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            for (const part of slowChunks) {
+              await new Promise((r) => setTimeout(r, 35))
+              controller.enqueue(new Uint8Array(part))
+            }
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200 })
+      }) as typeof fetch
+
+      const ok = await installAgyCli({
+        targetDir: dir,
+        fetchImpl: steadyFetch,
+        target: { platform: 'linux_amd64', executable: 'agy' },
+        timeoutMs: 80,
+        downloadTimeoutMs: 2_000,
+      })
+      expect(ok.installed).toBe(true)
+
+      // 2. 流中途卡死无数据超过 idle timeoutMs=40ms -> 立即中止并抛 DOWNLOAD_FAILED
+      const stalledFetch = (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === manifestUrl) {
+          return new Response(JSON.stringify({ version: '1.5.30', url: binUrl, sha512: digest }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(payload.subarray(0, 4)))
+            // 故意挂起不再推送也不 close
+          },
+        })
+        return new Response(stream, { status: 200 })
+      }) as typeof fetch
+
+      await expect(
+        installAgyCli({
+          targetDir: dir,
+          fetchImpl: stalledFetch,
+          target: { platform: 'linux_amd64', executable: 'agy' },
+          force: true,
+          timeoutMs: 40,
+          downloadTimeoutMs: 2_000,
+        }),
+      ).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it.skipIf(!REAL_TESTS_ENABLED)(
     '实机拉取官方 release manifest 并通过地址白名单与 sha512 校验',
     async () => {

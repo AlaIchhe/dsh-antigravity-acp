@@ -5,20 +5,9 @@
  * 透出上游错误通告；本模块将其结构化映射为 DSH `LlmFailure`，避免误判为成功回复或令 `/goal` 空转。
  */
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
+import { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED } from '../core/errors.js'
 
-export const AGY_TURN_ERROR = {
-  NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
-  /** 与 DSH `@deepseek-ai/dsh-llm` 内置 `ABORTED` 故障码对齐。 */
-  ABORTED: 'ABORTED',
-  REFUSED: 'AGY_AGENT_REFUSED',
-  NO_PENDING_TOOL_CALL: 'AGY_NO_PENDING_TOOL_CALL',
-  EMPTY_RESPONSE: 'AGY_EMPTY_RESPONSE',
-  UPSTREAM_ERROR_NOTICE: 'AGY_UPSTREAM_ERROR_NOTICE',
-  /** 与 DSH `@deepseek-ai/dsh-llm` 的 `QUOTA_EXCEEDED_CODE` 对齐（不在默认重试集合中，且立即触发 `agent/error` disarm `/goal`）。 */
-  QUOTA: 'QUOTA',
-} as const
-
-export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
+export { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED }
 
 export function isModelNotFoundErrorText(text: string): boolean {
   return /unknown model key\s+\S+\s*:\s*model not found|Unknown model ID\b/i.test(text)
