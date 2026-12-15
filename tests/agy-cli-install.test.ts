@@ -379,7 +379,7 @@ describe('官方 CLI 一键安装', () => {
       const manifestUrl = `${AGY_CLI_MANIFEST_BASE}/manifests/linux_amd64.json`
       const binUrl = 'https://storage.googleapis.com/antigravity-releases/agy-slow'
 
-      // 1. 分 4 片每片间隔 35ms（总耗时 >140ms > timeoutMs=80ms），因每片都重置空闲计时器应成功安装
+      // 1. 分 4 片每片间隔 80ms（总耗时 >320ms > timeoutMs=240ms），因每片都重置空闲计时器应成功安装（留足 CI 调度余量）
       const slowChunks = [payload.subarray(0, 4), payload.subarray(4, 8), payload.subarray(8, 12), payload.subarray(12)]
       const steadyFetch = (async (input: RequestInfo | URL) => {
         const url = String(input)
@@ -392,7 +392,7 @@ describe('官方 CLI 一键安装', () => {
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
             for (const part of slowChunks) {
-              await new Promise((r) => setTimeout(r, 35))
+              await new Promise((r) => setTimeout(r, 80))
               controller.enqueue(new Uint8Array(part))
             }
             controller.close()
@@ -405,12 +405,12 @@ describe('官方 CLI 一键安装', () => {
         targetDir: dir,
         fetchImpl: steadyFetch,
         target: { platform: 'linux_amd64', executable: 'agy' },
-        timeoutMs: 80,
-        downloadTimeoutMs: 2_000,
+        timeoutMs: 240,
+        downloadTimeoutMs: 5_000,
       })
       expect(ok.installed).toBe(true)
 
-      // 2. 流中途卡死无数据超过 idle timeoutMs=40ms -> 立即中止并抛 DOWNLOAD_FAILED
+      // 2. 流中途卡死无数据超过 idle timeoutMs=80ms -> 立即中止并抛 DOWNLOAD_FAILED
       const stalledFetch = (async (input: RequestInfo | URL) => {
         const url = String(input)
         if (url === manifestUrl) {
@@ -434,8 +434,8 @@ describe('官方 CLI 一键安装', () => {
           fetchImpl: stalledFetch,
           target: { platform: 'linux_amd64', executable: 'agy' },
           force: true,
-          timeoutMs: 40,
-          downloadTimeoutMs: 2_000,
+          timeoutMs: 80,
+          downloadTimeoutMs: 5_000,
         }),
       ).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED })
     } finally {
