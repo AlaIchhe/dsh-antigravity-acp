@@ -4,6 +4,19 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.2.0 · 2026-12-15（原生 Nano Banana 生图开关、瞬态注入退役复用修复与 PreToolUse 超时加固）
+
+- **新功能：支持按需启用 `agy` 内置 Nano Banana（`generate_image`）生图能力**（closes #25，[src/settings.ts](../src/settings.ts)、[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/media-path-guard.ts](../src/session/media-path-guard.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[docs/claims.md](claims.md) #67）：
+  - 新增配置项 `enableNativeImageGeneration`（默认 `false`，支持热更新并在设置页「高级」Tab 暴露开关），变更时通过 `retireIfRuntimeConfigChanged` 优雅退位旧托管 ACP 进程，零中断切换。
+  - 开启后在托管 CustomAgent `dsh-bridge` 中显式暴露 `generate_image` 并在 `<dsh-tool-policy>` 中同步告知入参规范；三层 fail-closed 门禁始终生效：`hooks.json` 为 `read_file|view_file|generate_image` 挂载 `PreToolUse` (`force_ask`)，`matchNativeImageGeneration` 严格校验开关、`!oneShot`、`Prompt`、`ImageName` 安全文件名、7 种 `AspectRatio` 白名单及 `ImagePaths`（≤3 张、`realpath` containment 仅限当前工作区或本会话 `brain/<sessionId>/` 内图片）；同回合批准生图后仅解锁当前会话根目录生成图片的只读查看。
+- **修复：容忍历史 `user` 瞬态 `notice`/`snapshot` 注入退役免触发冷重放**（fixes #26，[src/session/session-reuse.ts](../src/session/session-reuse.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)）：
+  - 新增 `isRetirableInjectedMessage()`，在跨进程主干对齐、内存逐条对齐、压缩真前缀校验与步间工具续轮中，除 `role: 'developer'` 外一并放行 `!isTurnDriverRequest()`、非 `compact-checkpoint` 且 `source.form ∈ {'notice', 'snapshot'}` 的历史 `user` 注入消息（如 `dsh-world` 自动联想与闹钟状态快照）经空 `system/message` 原地退役，避免误判前缀变化触发 `reset-fresh` 与 150 KB 冷重放截断。
+  - 刻意保持 `form: 'recall'`（如停用/切换世界时撤回的记忆块）、`instructions`、`relay`、无 `form` 及真实用户/定时/IM/Webhook/子智能体消息锁在主干中，并继续严格拒绝改写旧内容与历史中间插项。
+- **加固与兼容（`agy 1.5.31`）**：
+  - 针对 `agy 1.5.25+`（`1.5.31` 二进制确认）将用户/工作区 `PreToolUse` hook 异常与超时改为 fail-open 的语义，把托管 `hooks.json` 的 `force-ask.mjs` / `deny-native.mjs` 超时上限由 `5s` 放宽至 `15s`（`MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC = 15`，[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)），在极端高负载/冷启动抖动下避免误放行。
+  - 核验 `agy 1.5.30 → 1.5.31` 全量反编译变更，确认现有协议与隔离策略完全兼容。
+- **验证**：`npm run check` 全绿（`biome check` 114 文件 0 错、`tsc` 双配置 0 错、`dist/client.js` 构建通过、`vitest` 22/22 套件 280 passed / 4 skipped），并完成本机 `agy 1.5.31` 端到端真机回归验证（#26 瞬态通知退役后主干原位复用 + #25 `generate_image` 经 `PreToolUse` 与路径守卫放行并成功生图落盘）。
+
 ## 2.1.4 · 2026-12-15（升级 dsh-provider-ui@1.1.1）
 
 - 将构建期依赖 `dsh-provider-ui` 从 `1.1.0` 升级到 `1.1.1`；新版的 `ModelList` 不再渲染模型 ID 小字行（`.dp2-model-row-id`）及对应样式。
