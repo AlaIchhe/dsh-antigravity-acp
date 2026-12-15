@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.2.1 · 2026-12-15（适配 dsh-provider-ui@1.1.2）
+
+- 将构建期依赖 `dsh-provider-ui` 从 `^1.1.1` 升级到 `^1.1.2`。
+- 适配新版 `ComposerQuotaPill` 的 `miniBars` 内联迷你进度条（[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：将当前模型组各额度桶（百分比桶、次数桶与禁用桶）映射为药丸内嵌进度条，并在 `unavailable` 态下隐藏进度条。
+- 同步客户端源码注释、开发文档与测试版本引用，补充多桶 `miniBars` 渲染及 `dist/client.js` 打包冒烟断言。
+- 验证：`npm run check` 全绿（22 个测试文件，281 passed / 4 skipped）。
+
 ## 2.2.0 · 2026-12-15（原生 Nano Banana 生图开关、瞬态注入退役复用修复与 PreToolUse 超时加固）
 
 - **新功能：支持按需启用 `agy` 内置 Nano Banana（`generate_image`）生图能力**（closes #25，[src/settings.ts](../src/settings.ts)、[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/media-path-guard.ts](../src/session/media-path-guard.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/transcript.ts](../src/session/transcript.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[docs/claims.md](claims.md) #67）：

@@ -1,5 +1,5 @@
 /**
- * 设置页「模型」标签（适配 `dsh-provider-ui@1.1.1` `ModelList`）。
+ * 设置页「模型」标签（适配 `dsh-provider-ui@1.1.2` `ModelList`）。
  */
 
 import type { ModelItem } from 'dsh-provider-ui'

@@ -1,5 +1,5 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.1.1`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.1.2`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
@@ -7,6 +7,7 @@
  */
 
 import {
+  type ComposerQuotaMiniBar,
   ComposerQuotaPill,
   KeyValueRow,
   Notice,
@@ -236,6 +237,8 @@ export function AgYQuotaPill({
   const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
   const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
   const failed = data?.status === 'error'
+  const stale = failed && groups.length > 0
+  const unavailable = failed && groups.length === 0
   const familyName =
     group?.name ??
     (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
@@ -267,6 +270,20 @@ export function AgYQuotaPill({
     ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `${t('quota.separator')}${data.error.message}` : ''}`
     : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${formatBucketValue(b, t)}`).join(' · ')}` : ''}`
 
+  const miniBars: ComposerQuotaMiniBar[] | undefined =
+    !unavailable && buckets.length > 0
+      ? buckets.map((bucket) => {
+          const pct = bucketPercentage(bucket)
+          const amount = bucketRemainingAmount(bucket)
+          const barPercent = pct !== undefined ? pct : amount !== undefined ? (amount === 0 ? 0 : 100) : null
+          return {
+            percent: barPercent,
+            disabled: bucket.disabled,
+            label: windowLabel(bucket, t),
+          }
+        })
+      : undefined
+
   return (
     <UiProvider messages={uiMessages}>
       <ComposerQuotaPill
@@ -275,9 +292,10 @@ export function AgYQuotaPill({
         title={data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('quota.popoverTitle')}
         ariaLabel={ariaLabel}
         percent={worst ?? (worstCount !== undefined ? (worstCount === 0 ? 0 : 100) : null)}
+        miniBars={miniBars}
         tone={tone}
-        stale={failed && groups.length > 0}
-        unavailable={failed && groups.length === 0}
+        stale={stale}
+        unavailable={unavailable}
         onRefresh={() => {
           void refresh(true)
         }}

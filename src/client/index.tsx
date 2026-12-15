@@ -1,7 +1,7 @@
 /**
  * Web Client 插件入口（经 rolldown 打包成单文件 `dist/client.js`）。
  *
- * 全面适配 `dsh-provider-ui@1.1.1`：
+ * 全面适配 `dsh-provider-ui@1.1.2`：
  * - 通过 `registerProviderSettings` 完成双槽位注册（`settings.section` + `plugins.bundle.config`，
  *   遵循联合类型 `DshSettingsPageProps` 与内部 `ctx.inject(['slots', 'theme', 'uiResponsive'])` 生命周期契约）；
  * - 通过 `registerComposerQuotaSlot` 自动桥接 `DocumentPortal` / `DocumentViewport` / `Theme` / `Mobile`；

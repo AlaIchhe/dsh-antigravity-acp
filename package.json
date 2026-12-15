@@ -1,6 +1,6 @@
 {
   "name": "dsh-bundle-antigravity-acp",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "DeepSeek Harness host bundle that talks to the official Antigravity ACP server over stdio (Agent Client Protocol v1).",
   "displayName": "Antigravity ACP",
   "keywords": [
@@ -97,7 +97,7 @@
     "@types/node": "^24.19.5",
     "@types/react": "~19.3.3",
     "@types/react-dom": "^19.3.0",
-    "dsh-provider-ui": "^1.1.1",
+    "dsh-provider-ui": "^1.1.2",
     "happy-dom": "^21.0.4",
     "react": "19.3.1",
     "react-dom": "^19.3.1",

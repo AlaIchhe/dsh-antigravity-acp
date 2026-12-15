@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.1.1`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.1.2`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -131,7 +131,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.1)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -236,7 +236,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.1)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.1.1 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.1.2 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',
@@ -503,6 +503,79 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.1)', () => {
       expect(idleInput?.value).toBe('900000')
     } finally {
       await cardMounted.unmount()
+    }
+  })
+
+  it('AgYQuotaPill renders multi-bucket inline miniBars and hides bars when unavailable (dsh-provider-ui v1.1.2)', async () => {
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const settings = createFakeSettingsRemote({ showComposerQuota: true })
+    let currentQuota: QuotaSnapshot = makeQuota({
+      groups: [
+        {
+          id: 'gemini',
+          name: 'Gemini',
+          models: ['gemini-4-neon'],
+          buckets: [
+            { name: '5h', window: '5h', remainingPct: 86, disabled: false },
+            { name: 'weekly', window: 'weekly', remainingPct: 25, disabled: false },
+            { name: 'extra', window: 'extra', disabled: true },
+          ],
+        },
+      ],
+    })
+    const face = {
+      readQuota: async () => currentQuota,
+      listModels: async () => ({ status: 'ok', models: [] }),
+      listAccounts: async () => makeAccounts(),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+    }
+    const api = createAntigravityClientApi({
+      remote: settings.remote,
+      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+    })
+
+    const mounted = await mountInDom(
+      React.createElement(UiProvider, null, React.createElement(AgYQuotaPill, { store, api, remote: settings.remote })),
+    )
+    try {
+      await mounted.flush(40)
+      const barsContainer = mounted.container.querySelector('.antigravity-usage-pill .dp2-quota-pill-bars')
+      expect(barsContainer?.getAttribute('data-count')).toBe('3')
+      const bars = mounted.container.querySelectorAll('.antigravity-usage-pill .dp2-quota-mini-bar')
+      expect(bars).toHaveLength(3)
+      expect(bars[0]?.getAttribute('data-tone')).toBe('ok')
+      expect(bars[0]?.querySelector<HTMLElement>('.dp2-quota-mini-fill')?.style.width).toBe('86%')
+      expect(bars[1]?.getAttribute('data-tone')).toBe('warn')
+      expect(bars[1]?.querySelector<HTMLElement>('.dp2-quota-mini-fill')?.style.width).toBe('25%')
+      expect(bars[2]?.getAttribute('data-disabled')).toBe('true')
+
+      // When unavailable (error with no cached groups), inline bars must not render
+      currentQuota = {
+        status: 'error',
+        updatedAt: '2026-12-15T00:00:00Z',
+        groups: [],
+        error: { code: 'request-failed', message: 'offline' },
+      }
+      const unavailableApi = createAntigravityClientApi({
+        remote: settings.remote,
+        get: (name) => (name === 'remote.antigravity' ? face : undefined),
+      })
+      const unavailableMounted = await mountInDom(
+        React.createElement(
+          UiProvider,
+          null,
+          React.createElement(AgYQuotaPill, { store, api: unavailableApi, remote: settings.remote }),
+        ),
+      )
+      try {
+        await unavailableMounted.flush(40)
+        expect(unavailableMounted.container.querySelector('.antigravity-usage-pill')).not.toBeNull()
+        expect(unavailableMounted.container.querySelector('.dp2-quota-pill-bars')).toBeNull()
+      } finally {
+        await unavailableMounted.unmount()
+      }
+    } finally {
+      await mounted.unmount()
     }
   })
 })
