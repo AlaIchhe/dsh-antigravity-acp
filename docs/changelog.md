@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.1.4 · 2026-12-15（升级 dsh-provider-ui@1.1.1）
+
+- 将构建期依赖 `dsh-provider-ui` 从 `1.1.0` 升级到 `1.1.1`；新版的 `ModelList` 不再渲染模型 ID 小字行（`.dp2-model-row-id`）及对应样式。
+- 同步源码注释、测试与开发文档中的版本引用，并在客户端回归中确认模型列表不再显示模型 ID 行。
+- 验证：`npm run check` 全绿（22 个测试文件，276 passed / 4 skipped）。
+
 ## 2.1.3 · 2026-12-15（精简设置页说明文字）
 
 - 移除 Antigravity 设置页的灰色辅助说明：页面与高级配置说明、模型列表提示、RT 导入说明、额度组模型列表说明及「套餐额度」小字；账号邮箱改为普通文本展示，保留状态提示、警告、额度百分比与重置时间。

@@ -1,5 +1,5 @@
 /**
- * 设置页「连接与高级」标签（适配 `dsh-provider-ui@1.1.0` `SettingsGroup` + `SettingsRow` + `Switch`）。
+ * 设置页「连接与高级」标签（适配 `dsh-provider-ui@1.1.1` `SettingsGroup` + `SettingsRow` + `Switch`）。
  */
 
 import {

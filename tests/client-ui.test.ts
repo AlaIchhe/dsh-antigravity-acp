@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.1.0`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.1.1`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -131,7 +131,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.0)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.1)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -236,7 +236,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.0)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.1.0 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.1.1 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',
@@ -335,6 +335,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.0)', () => {
       await clickElement(modelsTab)
       await mounted.flush(30)
       expect(mounted.container.textContent).toContain('Gemini 4 Neon')
+      expect(mounted.container.querySelector('.dp2-model-row-id')).toBeNull()
       expect(mounted.container.textContent).not.toContain('点击开关即时生效')
 
       const switches = [...mounted.container.querySelectorAll('[role="switch"]')]
