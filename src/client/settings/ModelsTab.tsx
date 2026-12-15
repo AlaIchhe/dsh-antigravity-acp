@@ -66,7 +66,6 @@ export function ModelsTab({
 
   return (
     <Stack gap="10px">
-      <span className="dp2-field-description">{t('models.hint')}</span>
       {allHidden ? <Notice kind="warn">{t('models.allHiddenWarn')}</Notice> : null}
       <ModelList
         models={items}

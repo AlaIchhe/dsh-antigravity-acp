@@ -168,12 +168,9 @@ export function AdvancedTab({
 
   return (
     <Stack gap="16px">
-      <span className="dp2-field-description">{t('advanced.hint')}</span>
-
       <SettingsGroup title={t('advanced.group.connection')}>
         <SettingsRow
           title={t('advanced.proxyUrl.label')}
-          description={t('advanced.proxyUrl.desc')}
           controlWidth="wide"
           disabled={disabled}
           control={
@@ -207,7 +204,6 @@ export function AdvancedTab({
       <SettingsGroup title={t('advanced.group.behavior')}>
         <SettingsRow
           title={t('advanced.resumeSessions.label')}
-          description={t('advanced.resumeSessions.desc')}
           disabled={disabled}
           control={
             <Switch
@@ -220,7 +216,6 @@ export function AdvancedTab({
         />
         <SettingsRow
           title={t('advanced.showComposerQuota.label')}
-          description={t('advanced.showComposerQuota.desc')}
           disabled={disabled}
           control={
             <Switch
@@ -236,7 +231,6 @@ export function AdvancedTab({
       <SettingsGroup title={t('advanced.group.timeouts')}>
         <SettingsRow
           title={t('advanced.idleRecycleMs.label')}
-          description={t('advanced.idleRecycleMs.desc')}
           note={!idleValid ? t('advanced.invalidRange') : undefined}
           noteTone="warn"
           disabled={disabled}
@@ -256,7 +250,6 @@ export function AdvancedTab({
         />
         <SettingsRow
           title={t('advanced.cancelGraceMs.label')}
-          description={t('advanced.cancelGraceMs.desc')}
           note={!graceValid ? t('advanced.invalidRange') : undefined}
           noteTone="warn"
           disabled={disabled}
@@ -278,7 +271,7 @@ export function AdvancedTab({
 
       {api ? (
         <SettingsGroup title={t('advanced.storage.title')}>
-          <SettingsRow title={t('advanced.storage.title')} description={t('advanced.storage.desc')} layout="block">
+          <SettingsRow title={t('advanced.storage.title')} layout="block">
             <Stack gap="8px">
               {storageBusy === 'loading' && !storage ? (
                 <span className="dp2-field-description">{t('advanced.storage.loading')}</span>

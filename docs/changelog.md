@@ -4,6 +4,20 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.1.3 · 2026-12-15（精简设置页说明文字）
+
+- 移除 Antigravity 设置页的灰色辅助说明：页面与高级配置说明、模型列表提示、RT 导入说明、额度组模型列表说明及「套餐额度」小字；账号邮箱改为普通文本展示，保留状态提示、警告、额度百分比与重置时间。
+- 验证：`npm run check` 全绿（22 个测试文件，276 passed / 4 skipped），客户端回归补充了说明文字已移除的断言。
+
+## 2.1.2 · 2026-12-15（修复 remote.$mount 丢失 Cordis 上下文）
+
+- 客户端 `mountAntigravityRemote` 改回 `ctx.remote.$mount(...)` 直接方法调用，保留 Cordis shadow context，修复网关 `mountContribution` 访问 `this.ctx.typert` 时触发 `cannot get property "typert" without inject` 导致 remote 挂载失败与账号列表不显示。
+- 新增 [tests/client-remote-mount.test.ts](../tests/client-remote-mount.test.ts) 真实 Cordis traceable 代理回归测试。
+
+## 2.1.1 · 2026-12-15（修复设置页 remote.antigravity 注入错误）
+
+- `readRemoteFace` 仅使用 `ctx.get('remote.antigravity')` 查找服务，不再访问未声明的 `ctx.remote.antigravity` 属性，避免 Cordis 抛出 `cannot get property "remote.antigravity" without inject`。
+
 ## 2.1.0 · 2026-12-15（全量架构重构、契约审查修复与适配 `dsh-provider-ui@1.1.0`）
 
 - **架构重构与工具链现代化**（`c2e4cf5` 及后续收口）：

@@ -50,9 +50,7 @@ function AccountQuotaBlock({
   return (
     <Stack gap="6px">
       <Row between>
-        <span className="dp2-field-description">
-          {data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('accounts.planQuota')}
-        </span>
+        <span />
         <Button
           size="sm"
           disabled={refreshing}
@@ -63,11 +61,7 @@ function AccountQuotaBlock({
           {refreshing ? t('accounts.refreshing') : t('accounts.refreshQuota')}
         </Button>
       </Row>
-      {!account.ready && !data ? (
-        <span className="dp2-field-description">{t('accounts.notReadyQuotaHint')}</span>
-      ) : (
-        <QuotaDetails data={data} t={t} />
-      )}
+      {!account.ready && !data ? null : <QuotaDetails data={data} t={t} />}
     </Stack>
   )
 }
@@ -286,7 +280,6 @@ export function AccountsTab({
         <Card aria-label={t('accounts.importRtTitle')}>
           <Stack gap="8px">
             <strong className="dp2-field-label">{t('accounts.importRtTitle')}</strong>
-            <span className="dp2-field-description">{t('accounts.importRtHint')}</span>
             <Row gap="8px" wrap>
               <SecretInput
                 aria-label={t('accounts.importRtLabel')}
@@ -395,7 +388,7 @@ export function AccountsTab({
                 <Row between wrap>
                   <Row gap="8px" wrap>
                     <strong>{account.alias}</strong>
-                    {account.email ? <span className="dp2-field-description">{account.email}</span> : null}
+                    {account.email ? <span>{account.email}</span> : null}
                     {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
                     <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
                   </Row>

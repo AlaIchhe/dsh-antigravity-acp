@@ -110,6 +110,7 @@ function makeQuota(overrides: Partial<QuotaSnapshot> = {}): QuotaSnapshot {
         id: 'gemini',
         name: 'Gemini',
         models: ['gemini-4-neon'],
+        description: 'Models within this group: Gemini 4 Neon',
         buckets: [{ name: '5h', window: '5h', remainingPct: 86, disabled: false }],
       },
     ],
@@ -312,6 +313,8 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.0)', () => {
       await mounted.flush(50)
       expect(mounted.container.textContent).toContain('Main')
       expect(mounted.container.textContent).toContain('86%')
+      expect(mounted.container.textContent).not.toContain('套餐额度')
+      expect(mounted.container.textContent).not.toContain('Models within this group')
       expect(listAccountsCalls).toBeGreaterThanOrEqual(1)
 
       // Host pushes an auth-changed event over watchEvents stream -> AccountsTab refreshes immediately
@@ -332,6 +335,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.0)', () => {
       await clickElement(modelsTab)
       await mounted.flush(30)
       expect(mounted.container.textContent).toContain('Gemini 4 Neon')
+      expect(mounted.container.textContent).not.toContain('点击开关即时生效')
 
       const switches = [...mounted.container.querySelectorAll('[role="switch"]')]
       expect(switches.length).toBeGreaterThanOrEqual(2)
@@ -344,6 +348,8 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.0)', () => {
       await clickElement(advTab)
       await mounted.flush(40)
       expect(mounted.container.textContent).toContain('已保存 4 个会话')
+      expect(mounted.container.textContent).not.toContain('以下配置支持热更新')
+      expect(mounted.container.textContent).not.toContain('支持 HTTP/HTTPS/SOCKS5')
 
       const proxyInput = mounted.container.querySelector<HTMLInputElement>('input[aria-label="出网代理地址"]')
       await setInputValue(proxyInput, 'http://127.0.0.1:7890')
@@ -414,6 +420,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.0)', () => {
       await mounted.flush(20)
       const secretInput = mounted.container.querySelector<HTMLInputElement>('input[type="password"]')
       expect(secretInput).not.toBeNull()
+      expect(mounted.container.textContent).not.toContain('仅限迁移本人已登录的 Antigravity 账号')
     } finally {
       await mounted.unmount()
     }

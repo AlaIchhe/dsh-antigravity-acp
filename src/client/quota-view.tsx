@@ -137,7 +137,6 @@ export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | nu
       {groups.map((group) => (
         <Stack key={group.key} gap="4px">
           <strong className="dp2-field-label">{group.name}</strong>
-          {group.description ? <span className="dp2-field-description">{group.description}</span> : null}
           {group.buckets.length === 0 ? (
             <span className="dp2-field-description">{t('quota.noBuckets')}</span>
           ) : (

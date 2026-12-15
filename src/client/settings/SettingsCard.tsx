@@ -55,7 +55,6 @@ export function AntigravitySettingsCard({
         className="antigravity-settings-card"
         variant={ui.embedded ? 'embedded' : 'section'}
         title={ui.embedded ? undefined : t('settings.pageTitle')}
-        description={ui.embedded ? undefined : t('settings.pageDesc')}
       >
         <SettingsTabs
           value={tab}
