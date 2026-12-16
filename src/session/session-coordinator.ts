@@ -441,11 +441,13 @@ export class SessionCoordinator {
   async resolveCompactionForkSource(input: {
     sourceKey: string
     options: GenerateOptions
+    cwd?: string
     resumeEnabled: boolean
     currentAccountId?: string
     currentAccountRevision?: number
   }): Promise<{ ok: true; source: CompactionForkSource } | { ok: false; reason: string }> {
-    const { sourceKey, options, resumeEnabled, currentAccountId, currentAccountRevision } = input
+    const { sourceKey, options, cwd, resumeEnabled, currentAccountId, currentAccountRevision } = input
+    const effectiveCwd = cwd ?? this.#cwd
     if (this.#compactionPendingReset.has(sourceKey)) {
       return { ok: false, reason: '源会话已压缩待下一轮重建，跳过再次分叉' }
     }
@@ -460,7 +462,7 @@ export class SessionCoordinator {
       ) {
         return { ok: false, reason: '当前账号已重新登录' }
       }
-      return evaluateCompactionForkSource(live, options, this.#cwd, currentAccountId)
+      return evaluateCompactionForkSource(live, options, effectiveCwd, currentAccountId)
     }
     if (!resumeEnabled) {
       return { ok: false, reason: 'resumeSessions 未开启且无内存源会话' }
@@ -469,7 +471,7 @@ export class SessionCoordinator {
     if (!entry) {
       return { ok: false, reason: '没有可分叉的源会话映射' }
     }
-    return evaluateCompactionForkSource(entry, options, this.#cwd, currentAccountId)
+    return evaluateCompactionForkSource(entry, options, effectiveCwd, currentAccountId)
   }
 
   /** 标记源会话已完成一次压缩摘要，在下一轮主会话新建/恢复前不再复用旧源会话分叉。 */
@@ -521,6 +523,7 @@ export class SessionCoordinator {
   async decide(input: {
     key: string
     options: GenerateOptions
+    cwd?: string
     hasPriorHistory: boolean
     isSeededSession?: boolean
     /** 分叉/种子会话的父会话键（`<parentSessionId>::chat`），用于尝试免冷重放 `session/fork`。 */
@@ -538,6 +541,7 @@ export class SessionCoordinator {
     const {
       key,
       options,
+      cwd,
       hasPriorHistory,
       isSeededSession = false,
       parentKey,
@@ -549,6 +553,7 @@ export class SessionCoordinator {
       currentAccountRevision,
       log,
     } = input
+    const effectiveCwd = cwd ?? this.#cwd
     const live = this.#live.get(key)
 
     // 1. 优先检查内存句柄
@@ -565,7 +570,7 @@ export class SessionCoordinator {
         await this.#store?.flush()
         return { kind: 'reset-fresh', reason: '当前账号已重新登录，按新会话继续（历史保留）' }
       }
-      const check = evaluateRecordContinuity(live, options, this.#cwd, currentAccountId)
+      const check = evaluateRecordContinuity(live, options, effectiveCwd, currentAccountId)
       if (!check.ok) {
         // 仅 reset-fresh 需放弃旧句柄并写盘标记待重建（保留占位而非删空，防止重启后锁死）；
         // unrecoverable 仅拒绝本次异常请求，绝不顺手清空原本有效的会话映射。
@@ -649,7 +654,7 @@ export class SessionCoordinator {
       }
       const parentRecord: EvaluatedRecord | undefined = parentLive ?? (await this.#store?.get(parentKey))
       if (!parentRecord) return undefined
-      const parentCheck = evaluateRecordContinuity(parentRecord, options, this.#cwd, currentAccountId)
+      const parentCheck = evaluateRecordContinuity(parentRecord, options, effectiveCwd, currentAccountId)
       if (!parentCheck.ok) return undefined
       return {
         kind: 'fork',
@@ -683,7 +688,7 @@ export class SessionCoordinator {
       }
       return { kind: 'unrecoverable', reason: '没有可用的会话映射' }
     }
-    const check = evaluateRecordContinuity(entry, options, this.#cwd, currentAccountId)
+    const check = evaluateRecordContinuity(entry, options, effectiveCwd, currentAccountId)
     if (!check.ok) {
       if (check.kind === 'reset-fresh' && entry.resetPending !== true) {
         this.markResetPending(key, { entry })
@@ -710,6 +715,7 @@ export class SessionCoordinator {
     sessionId: string
     link: AgentLink
     options: GenerateOptions
+    cwd?: string
     systemViaMeta: boolean
     configOptions?: readonly SessionConfigOption[]
     accountId?: string
@@ -722,7 +728,7 @@ export class SessionCoordinator {
       key: input.key,
       sessionId: input.sessionId,
       link: input.link,
-      cwd: this.#cwd,
+      cwd: input.cwd ?? this.#cwd,
       sentCount: input.options.messages.length,
       sentHash: prefixHash(input.options.messages),
       coreSentCount: core.length,

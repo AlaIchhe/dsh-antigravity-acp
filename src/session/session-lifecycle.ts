@@ -51,6 +51,7 @@ export interface OpenedSessionPayload {
 
 export interface SessionLifecycleOptions {
   cwd: string
+  resolveCwd?: (dshSessionId?: string) => string
   bridge: McpToolBridge
   catalog: CatalogStore
   coordinator: SessionCoordinator
@@ -91,6 +92,12 @@ export class SessionLifecycleService {
 
   constructor(options: SessionLifecycleOptions) {
     this.#options = options
+  }
+
+  #resolveCwd(sessionId: GenerateOptions['sessionId'] | undefined): string {
+    const id = sessionId === undefined ? undefined : String(sessionId)
+    const resolved = this.#options.resolveCwd?.(id)?.trim()
+    return resolved && resolved.length > 0 ? resolved : this.#options.cwd
   }
 
   /**
@@ -267,7 +274,7 @@ export class SessionLifecycleService {
         const systemViaMeta = Boolean(options.system) && link.supportsSystemPromptAppend()
         const session = await link.newSession(
           {
-            cwd: this.#options.cwd,
+            cwd: this.#resolveCwd(options.sessionId),
             mcpServers,
             _meta: buildSessionMeta({
               hasBridgeTools: mcpServers.length > 0,
@@ -339,7 +346,7 @@ export class SessionLifecycleService {
         const response = await link.resumeSession(
           {
             sessionId: entry.sessionId,
-            cwd: this.#options.cwd,
+            cwd: entry.cwd || this.#resolveCwd(options.sessionId),
             mcpServers,
             _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
           },
@@ -462,7 +469,7 @@ export class SessionLifecycleService {
         const response = await link.forkSession(
           {
             sessionId: parentEntry.sessionId,
-            cwd: this.#options.cwd,
+            cwd: this.#resolveCwd(options.sessionId),
             mcpServers,
             _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
           },
@@ -574,7 +581,7 @@ export class SessionLifecycleService {
         const response = await link.forkSession(
           {
             sessionId: sourceSessionId,
-            cwd: this.#options.cwd,
+            cwd: this.#resolveCwd(options.sessionId),
             mcpServers: [],
             _meta: buildSessionMeta({
               hasBridgeTools: false,

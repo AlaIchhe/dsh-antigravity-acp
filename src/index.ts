@@ -172,6 +172,29 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       if (header?.isSeeded !== true || !header.parentSession) return undefined
       return String(header.parentSession)
     },
+    resolveSessionCwd: (dshSessionId) => {
+      // 优先读取 DSH 工作目录服务（涵盖 session.header.cwd 初始值及 enter_worktree 等 workspace-root/change 动态切换），
+      // 其次降级读取 session.header.cwd，最后回退 defaultDirectory；不依赖宿主进程 process.cwd()（Issue #29）。
+      try {
+        const sessions = ctx.get('sessions') as
+          | { get?(id: string): { header?: { cwd?: string } } | undefined }
+          | undefined
+        const workingDirectory = ctx.get('workingDirectory') as
+          | { get?(session: unknown): string | undefined; defaultDirectory?: string }
+          | undefined
+        const session = dshSessionId ? sessions?.get?.(dshSessionId) : undefined
+        if (session) {
+          const current = workingDirectory?.get?.(session)
+          if (typeof current === 'string' && current.trim().length > 0) return current.trim()
+          const headerCwd = session.header?.cwd
+          if (typeof headerCwd === 'string' && headerCwd.trim().length > 0) return headerCwd.trim()
+        }
+        const fallback = workingDirectory?.defaultDirectory
+        return typeof fallback === 'string' && fallback.trim().length > 0 ? fallback.trim() : undefined
+      } catch {
+        return undefined
+      }
+    },
     onEphemeralSessionClosed: (ephemeralSessionId, acc) => {
       ephemeralCleaner.enqueue(ephemeralSessionId, acc?.dir)
     },

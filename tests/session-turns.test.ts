@@ -3413,4 +3413,254 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
       await store.close()
     }
   })
+
+  it('Issue #29: resolves per-session workspace cwd dynamically for generate_image guard, ACP session/new, compaction fork, mid-turn worktree switch, and cross-turn reset-fresh', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-issue29-cwd-'))
+    dirs.push(dir)
+    const hostProfileDir = join(dir, 'profiles-desktop')
+    const workspaceA = join(dir, 'workspace-a')
+    const workspaceB = join(dir, 'workspace-b')
+    mkdirSync(hostProfileDir, { recursive: true })
+    mkdirSync(join(workspaceA, 'example', 'frames'), { recursive: true })
+    mkdirSync(join(workspaceB, 'shots'), { recursive: true })
+    const imgHost = join(hostProfileDir, 'profile.png')
+    const imgA = join(workspaceA, 'example', 'frames', 'keyframe.png')
+    const imgB = join(workspaceB, 'shots', 'next.png')
+    writeFileSync(imgHost, 'host-png')
+    writeFileSync(imgA, 'ws-a-png')
+    writeFileSync(imgB, 'ws-b-png')
+
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, readHiddenModels: () => [] })
+    const optsCfg = configOptionsFor('gemini-4-neon', 'high')
+    const bashTool: ToolSchema = {
+      name: 'bash',
+      description: 'Run shell',
+      parameters: { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'] },
+    }
+
+    const sessionCwds = new Map<string, string>([['conv-i29', workspaceA]])
+    let activeHandlers: AgentLinkHandlers | undefined
+    let seq = 0
+    let forkSeq = 0
+    const openedCwds: string[] = []
+    const forkedCwds: string[] = []
+    const permOutcomes: Record<string, unknown> = {}
+    const mcpClients: Client[] = []
+    const clientBySession = new Map<string, Client>()
+    const permOpts = [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ]
+
+    const mockLink = {
+      closed: false,
+      initializeResponse: {
+        agentCapabilities: { promptCapabilities: { image: true }, mcpCapabilities: { http: true } },
+      },
+      setHandlers: (h: AgentLinkHandlers) => {
+        activeHandlers = h
+      },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      supportsForkSession: () => true,
+      newSession: async (p: Parameters<AgentLink['newSession']>[0]) => {
+        openedCwds.push(p.cwd)
+        const sid = `acp-i29-${++seq}`
+        const srv = p.mcpServers[0]
+        if (srv && 'type' in srv && srv.type === 'http') {
+          const client = new Client({ name: `i29-client-${seq}`, version: '1' })
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(srv.url), {
+              requestInit: { headers: Object.fromEntries(srv.headers.map((h) => [h.name, h.value])) },
+            }),
+          )
+          mcpClients.push(client)
+          clientBySession.set(sid, client)
+        }
+        return { sessionId: sid, configOptions: optsCfg }
+      },
+      forkSession: async (p: Parameters<AgentLink['forkSession']>[0]) => {
+        forkedCwds.push(p.cwd)
+        return { sessionId: `acp-i29-fork-${++forkSeq}`, configOptions: optsCfg }
+      },
+      setConfigOption: async () => ({ configOptions: optsCfg }),
+      setMode: async () => ({}),
+      closeSession: async () => undefined,
+      cancel: async () => undefined,
+      prompt: async (p: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const text = p.prompt.map((b) => b.text ?? '').join('\n')
+        if (p.sessionId === 'acp-i29-1' && text.includes('step1-gen')) {
+          // 步骤 1：在 workspaceA 下，参考图在 workspaceA 放行，在 hostProfileDir 拒绝
+          permOutcomes.step1AllowA = activeHandlers?.onRequestPermission?.({
+            sessionId: p.sessionId,
+            toolCall: {
+              toolCallId: 'tc-gen-a',
+              name: 'generate_image',
+              kind: 'other',
+              rawInput: { Prompt: 'new angle', ImageName: 'out_a', ImagePaths: [imgA] },
+            },
+            options: permOpts,
+          } as never)
+          permOutcomes.step1RejectHost = activeHandlers?.onRequestPermission?.({
+            sessionId: p.sessionId,
+            toolCall: {
+              toolCallId: 'tc-gen-host',
+              name: 'generate_image',
+              kind: 'other',
+              rawInput: { Prompt: 'new angle', ImageName: 'out_host', ImagePaths: [imgHost] },
+            },
+            options: permOpts,
+          } as never)
+          // 发起一个 MCP 工具调用，测试单回合续轮中途切换工作目录（如 enter_worktree）
+          const client = clientBySession.get(p.sessionId)!
+          await client.callTool({ name: 'bash', arguments: { cmd: 'enter_worktree' } })
+          // 步骤 2（续轮同一 PromptTurn）：宿主目录已切到 workspaceB，必须实时放行 imgB 并拒绝旧 imgA
+          permOutcomes.step2AllowB = activeHandlers?.onRequestPermission?.({
+            sessionId: p.sessionId,
+            toolCall: {
+              toolCallId: 'tc-gen-b',
+              name: 'generate_image',
+              kind: 'other',
+              rawInput: { Prompt: 'new angle b', ImageName: 'out_b', ImagePaths: [imgB] },
+            },
+            options: permOpts,
+          } as never)
+          permOutcomes.step2RejectOldA = activeHandlers?.onRequestPermission?.({
+            sessionId: p.sessionId,
+            toolCall: {
+              toolCallId: 'tc-gen-old-a',
+              name: 'generate_image',
+              kind: 'other',
+              rawInput: { Prompt: 'old angle a', ImageName: 'out_old_a', ImagePaths: [imgA] },
+            },
+            options: permOpts,
+          } as never)
+        }
+        activeHandlers?.onSessionUpdate?.({
+          sessionId: p.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${p.sessionId}` } },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    } as unknown as AgentLink
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: hostProfileDir,
+      resolveSessionCwd: (id) => (id ? sessionCwds.get(id) : undefined),
+      catalog,
+      sessionStore: store,
+      getLink: async (h) => {
+        activeHandlers = h
+        return mockLink
+      },
+      recycleLink: async () => undefined,
+      readSettings: () => ({
+        resumeSessions: true,
+        idleRecycleMs: 0,
+        bridgeParkSettleMs: 10,
+        enableNativeImageGeneration: true,
+      }),
+    })
+
+    try {
+      const sid = 'conv-i29' as GenerateOptions['sessionId']
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'step1-gen' }], source: { kind: 'user' } })
+      let callId = ''
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        sessionId: sid,
+        tools: [bashTool],
+        messages: [u1],
+      })) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') callId = String(chunk.block.id)
+      }
+      expect(callId).toMatch(/^dsh-tools-/)
+      expect(openedCwds).toEqual([workspaceA])
+      expect(permOutcomes.step1AllowA).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+      expect(permOutcomes.step1RejectHost).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } })
+
+      // 模拟工具执行期间宿主把会话工作区目录切到 workspaceB（例如 enter_worktree）
+      sessionCwds.set('conv-i29', workspaceB)
+      const aTool = createAssistantMessage({
+        content: [
+          {
+            type: 'tool-call',
+            id: ToolCallId(callId),
+            name: 'bash',
+            arguments: JSON.stringify({ cmd: 'enter_worktree' }),
+          },
+        ],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const trTool = createToolResultMessage({
+        callId: ToolCallId(callId),
+        content: [{ type: 'text', text: 'switched worktree' }],
+        isError: false,
+      })
+      let reply1 = ''
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        sessionId: sid,
+        tools: [bashTool],
+        messages: [u1, aTool, trTool],
+      })) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'text') reply1 += chunk.block.text
+      }
+      expect(reply1).toBe('ok:acp-i29-1')
+      expect(permOutcomes.step2AllowB).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+      expect(permOutcomes.step2RejectOldA).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } })
+
+      // 验证 sessions.json 中持久化的 cwd 为 workspaceA（建会话时的目录）而非 hostProfileDir
+      await store.flush()
+      const persisted = await store.get('conv-i29::chat')
+      expect(persisted?.cwd).toBe(workspaceA)
+
+      // 若工作区切回 workspaceA，压缩请求可正常命中 session/fork 且传入 workspaceA
+      sessionCwds.set('conv-i29', workspaceA)
+      const a1 = createAssistantMessage({
+        content: [{ type: 'text', text: reply1 }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const compactReq = createUserMessage({ content: [{ type: 'text', text: 'Summarize' }], source: { kind: 'user' } })
+      for await (const _chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        sessionId: sid,
+        purpose: 'compaction',
+        messages: [u1, aTool, trTool, a1, compactReq],
+      })) {
+        /* drain */
+      }
+      expect(forkSeq).toBe(1)
+      expect(forkedCwds).toEqual([workspaceA])
+
+      // 下一轮工作区切到 workspaceB：触发平滑 reset-fresh 并以 workspaceB 新建 ACP 会话
+      sessionCwds.set('conv-i29', workspaceB)
+      const u2 = createUserMessage({
+        content: [{ type: 'text', text: 'continue in workspaceB' }],
+        source: { kind: 'user' },
+      })
+      let reply2 = ''
+      for await (const chunk of adapter.stream({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        sessionId: sid,
+        tools: [bashTool],
+        messages: [u1, aTool, trTool, a1, u2],
+      })) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'text') reply2 += chunk.block.text
+      }
+      expect(reply2).toBe('ok:acp-i29-2')
+      expect(openedCwds).toEqual([workspaceA, workspaceB])
+      await store.flush()
+      expect((await store.get('conv-i29::chat'))?.cwd).toBe(workspaceB)
+    } finally {
+      for (const client of mcpClients) await client.close().catch(() => undefined)
+      await adapter.dispose()
+      await store.close()
+    }
+  })
 })

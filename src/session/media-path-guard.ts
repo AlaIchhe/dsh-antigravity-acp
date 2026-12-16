@@ -324,6 +324,8 @@ export function matchNativeImageGeneration(
       if (typeof raw !== 'string') return undefined
       const stripped = stripFileScheme(raw)
       if (!stripped || hasUnsafePathSyntax(stripped)) return undefined
+      // 参考图路径必须为绝对路径（POSIX `/` 或 Windows 盘符 `C:\`），防止相对路径错误锚定到宿主 process.cwd()。
+      if (!isAbsolute(stripped) && !WIN_DRIVE_PREFIX_RE.test(stripped)) return undefined
       const resolved = resolveForContainment(stripped)
       if (!resolved || !IMAGE_FILE_EXT_RE.test(resolved)) return undefined
       const inWorkspace = context.cwd !== undefined && isPathInsideDirectory(resolved, context.cwd)

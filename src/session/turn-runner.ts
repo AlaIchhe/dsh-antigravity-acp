@@ -70,6 +70,8 @@ export interface PromptTurnOptions {
   enableNativeImageGeneration?: boolean
   /** 当前 DSH 会话工作区目录（用于约束 `generate_image` 的 `ImagePaths` 参考图边界）。 */
   workspaceCwd?: string
+  /** 动态解析当前会话工作区目录（覆盖单回合工具续轮中途通过 `enter_worktree` 等切换目录的场景，Issue #29）。 */
+  resolveWorkspaceCwd?: () => string | undefined
   usage?: TurnUsageAccountingOptions
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
@@ -95,6 +97,7 @@ export class PromptTurn {
   readonly #allowedBrainRoots: readonly string[]
   readonly #enableNativeImageGeneration: boolean
   readonly #workspaceCwd: string | undefined
+  readonly #resolveWorkspaceCwd: (() => string | undefined) | undefined
   readonly #queue: StreamChunk[] = []
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
@@ -149,6 +152,7 @@ export class PromptTurn {
     this.#allowedBrainRoots = options.allowedBrainRoots ?? []
     this.#enableNativeImageGeneration = options.enableNativeImageGeneration === true
     this.#workspaceCwd = options.workspaceCwd
+    this.#resolveWorkspaceCwd = options.resolveWorkspaceCwd
     this.#usage = new TurnUsageAccounting(options.usage)
     this.#callbacks = options
   }
@@ -234,12 +238,13 @@ export class PromptTurn {
       this.#callbacks.onBridgePermission?.(handoff.name)
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
+    const effectiveWorkspaceCwd = this.#resolveWorkspaceCwd?.()?.trim() || this.#workspaceCwd
     const nativeImageGen =
       !this.#oneShot && allowance
         ? matchNativeImageGeneration(request, {
             sessionId: this.sessionId,
             enabled: this.#enableNativeImageGeneration,
-            ...(this.#workspaceCwd !== undefined ? { cwd: this.#workspaceCwd } : {}),
+            ...(effectiveWorkspaceCwd !== undefined ? { cwd: effectiveWorkspaceCwd } : {}),
             allowedBrainRoots: this.#allowedBrainRoots,
           })
         : undefined

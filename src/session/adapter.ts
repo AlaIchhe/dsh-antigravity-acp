@@ -62,6 +62,8 @@ export interface AntigravityAdapterOptions {
   isSeededSession?: (dshSessionId: string) => boolean
   /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
   resolveParentSessionId?: (dshSessionId: string) => string | undefined
+  /** 动态解析指定 DSH 会话当前权威工作区目录（`workingDirectory.get(session) ?? session.header.cwd`），避免误用宿主 `process.cwd()`（Issue #29）。 */
+  resolveSessionCwd?: (dshSessionId: string | undefined) => string | undefined
   /** 一次性辅助会话（`purpose !== undefined`）关闭后的磁盘清理回调（异步执行 `agy conversations clean --yes <id>`）。 */
   onEphemeralSessionClosed?: (sessionId: string, account?: AdapterAccountRef) => void
   /** 从 `session/new` 响应的 `_meta.antigravity.tier.name` 观察到当前账号订阅套餐名时的回调。 */
@@ -136,6 +138,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     }
     this.#lifecycle = new SessionLifecycleService({
       cwd: this.#cwd,
+      resolveCwd: (dshSessionId) => this.#resolveCwd(dshSessionId),
       bridge: this.#bridge,
       catalog: this.#catalog,
       coordinator: this.#coordinator,
@@ -156,6 +159,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     })
     this.#orchestrator = new RoundOrchestrator({
       cwd: this.#cwd,
+      resolveCwd: (dshSessionId) => this.#resolveCwd(dshSessionId),
       bridge: this.#bridge,
       catalog: this.#catalog,
       coordinator: this.#coordinator,
@@ -273,7 +277,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         throw LlmError.fromFailure({ message: 'Antigravity ACP adapter 已卸载', code: 'AGY_LINK_CLOSED' })
       const session = await link.newSession(
         {
-          cwd: this.#cwd,
+          cwd: this.#resolveCwd(undefined),
           mcpServers: [],
           _meta: { disableBuiltInTools: true },
         },
@@ -439,6 +443,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     this.#currentLink = link
     const imageSupported = link.initializeResponse?.agentCapabilities?.promptCapabilities?.image === true
     this.#catalog.setImageSupported(imageSupported)
+  }
+
+  #resolveCwd(dshSessionId?: string): string {
+    const resolved = this.#options.resolveSessionCwd?.(dshSessionId)?.trim()
+    return resolved && resolved.length > 0 ? resolved : this.#cwd
   }
 
   #imageOptions(signal?: AbortSignal) {

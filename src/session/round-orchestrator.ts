@@ -48,6 +48,7 @@ type GenerateOptions = LlmGenerateOptions<string>
 
 export interface RoundOrchestratorDeps {
   readonly cwd: string
+  readonly resolveCwd?: (dshSessionId?: string) => string
   readonly bridge: McpToolBridge
   readonly catalog: CatalogStore
   readonly coordinator: SessionCoordinator
@@ -135,6 +136,7 @@ export class RoundOrchestrator {
   async *#runNewRound(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
     const settings = this.#deps.readSettings()
     const account = this.#deps.resolveAccount?.()
+    const sessionCwd = this.#resolveSessionCwd(options.sessionId)
     const chatKey = reusableSessionKey(options)
     const bridgeOwner = chatKey ?? lockKey
     const tools = options.tools ?? []
@@ -180,6 +182,7 @@ export class RoundOrchestrator {
       const decision = await this.#deps.coordinator.decide({
         key: chatKey,
         options,
+        cwd: sessionCwd,
         hasPriorHistory: priorProviderHistory,
         isSeededSession,
         ...(parentKey ? { parentKey } : {}),
@@ -363,6 +366,7 @@ export class RoundOrchestrator {
         const resolved = await this.#deps.coordinator.resolveCompactionForkSource({
           sourceKey,
           options,
+          cwd: sessionCwd,
           resumeEnabled: settings.resumeSessions !== false,
           currentAccountId: account?.id,
           currentAccountRevision: account?.revision,
@@ -425,6 +429,7 @@ export class RoundOrchestrator {
           sessionId,
           link,
           options,
+          cwd: sessionCwd,
           systemViaMeta,
           configOptions: prepared.configOptions,
           accountId: account?.id,
@@ -446,7 +451,8 @@ export class RoundOrchestrator {
       oneShot: chatKey === undefined,
       allowedBrainRoots: allowedBrainRootsForAccount(account),
       enableNativeImageGeneration: nativeImageGenEnabled,
-      workspaceCwd: this.#deps.cwd,
+      workspaceCwd: sessionCwd,
+      resolveWorkspaceCwd: () => this.#resolveSessionCwd(options.sessionId),
       usage: {
         // 复用/恢复/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
         initialContextTokens:
@@ -854,6 +860,12 @@ export class RoundOrchestrator {
       this.#deps.registry.hasOtherActiveTurnsOnLink(link, excludeSessionId) ||
       this.#deps.coordinator.hasOtherLiveSessionsOnLink(link, excludeSessionId)
     )
+  }
+
+  #resolveSessionCwd(sessionId: GenerateOptions['sessionId'] | undefined): string {
+    const id = sessionId === undefined ? undefined : String(sessionId)
+    const resolved = this.#deps.resolveCwd?.(id)?.trim()
+    return resolved && resolved.length > 0 ? resolved : this.#deps.cwd
   }
 }
 

@@ -416,10 +416,44 @@ describe('media-path-guard (Issue #13 offloaded image whitelist)', () => {
       { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: [wsRefImg, wsRefImg, wsRefImg, wsRefImg] },
       { Prompt: 'ok', prompt: 'dup', ImageName: 'blue_sq' },
       { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: [wsRefImg], image_paths: [outsideImg] },
+      { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: ['ref.png'] },
+      { Prompt: 'ok', ImageName: 'blue_sq', ImagePaths: ['./example/frames/keyframe.png'] },
     ]
     for (const rawInput of badInputs) {
       expect(matchNativeImageGeneration(genReq(rawInput), enabledCtx)).toBeUndefined()
     }
+
+    // 3.5 Windows 盘符路径（含大小写差异与嵌套子目录，Issue #29 典型场景）放行，越界拒绝
+    expect(
+      matchNativeImageGeneration(
+        genReq({
+          Prompt: 'new angle',
+          ImageName: 'keyframe_view',
+          ImagePaths: ['C:\\Users\\alice\\Desktop\\workspace\\example\\frames\\keyframe.png'],
+        }),
+        {
+          sessionId: 'sess-1',
+          enabled: true,
+          cwd: 'c:\\users\\alice\\desktop\\workspace',
+          allowedBrainRoots: [],
+        },
+      ),
+    ).toEqual({ imageName: 'keyframe_view', referenceCount: 1 })
+    expect(
+      matchNativeImageGeneration(
+        genReq({
+          Prompt: 'new angle',
+          ImageName: 'keyframe_view',
+          ImagePaths: ['C:\\Users\\alice\\Desktop\\workspace\\example\\frames\\keyframe.png'],
+        }),
+        {
+          sessionId: 'sess-1',
+          enabled: true,
+          cwd: 'C:\\Users\\alice\\.dsh\\profiles\\desktop',
+          allowedBrainRoots: [],
+        },
+      ),
+    ).toBeUndefined()
 
     // 4. 本回合批准过 generate_image 后，read_file 允许只读当前会话 brain/<sessionId>/<safe>.jpg，仍拒绝跨会话/越界
     const readGeneratedReq = makePermRequest({
