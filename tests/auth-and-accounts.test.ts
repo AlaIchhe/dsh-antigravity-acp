@@ -1214,6 +1214,80 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     expect(terminateCount).toBeGreaterThanOrEqual(1)
   })
 
+  it('refreshSystemReady preserves prior signed-in/signed-out state on transient probe errors and uses short error cache', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-probe-err-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-probe-err-sys-'))
+    dirs.push(baseDir, sysHome)
+
+    let clock = 1_000_000
+    let probeCalls = 0
+    let nextProbe: () => Promise<{ signedIn: boolean; email?: string; error?: string }> = async () => ({
+      signedIn: true,
+      email: 'keychain@example.com',
+    })
+    const driver: AgyAuthDriver = {
+      async startInteractiveLogin() {
+        throw new Error('unused')
+      },
+      async probeAccountStatus() {
+        probeCalls += 1
+        return nextProbe()
+      },
+    }
+
+    const mgr = new AccountsManager({ baseDir, homeDir: sysHome, authDriver: driver, now: () => clock })
+
+    // 1. 系统钥匙串账号（磁盘无 token 文件）首次探测成功
+    expect(await mgr.refreshSystemReady()).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.email).toBe('keychain@example.com')
+    expect(probeCalls).toBe(1)
+
+    // 2. 60s 正常缓存到期后遇到瞬时网络错误（EOF）：保留 signed-in 与邮箱，不掉成 ready=false
+    clock += 60_000
+    nextProbe = async () => ({
+      signedIn: false,
+      error: 'Error: could not verify saved credentials: Post "https://oauth2.googleapis.com/token": EOF',
+    })
+    expect(await mgr.refreshSystemReady()).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.email).toBe('keychain@example.com')
+    expect(probeCalls).toBe(2)
+
+    // 3. 5s 错误短冷却期内命中缓存不重复探测；5s 到期后自动重试（无需苦等 60s）
+    clock += 4_000
+    expect(await mgr.refreshSystemReady()).toBe(true)
+    expect(probeCalls).toBe(2)
+
+    clock += 1_000
+    nextProbe = async () => {
+      throw new Error('socket hang up')
+    }
+    expect(await mgr.refreshSystemReady()).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(true)
+    expect(mgr.snapshot().accounts[0]?.email).toBe('keychain@example.com')
+    expect(probeCalls).toBe(3)
+
+    // 4. 5s 后若真正登出（明确 signedIn=false 且无 error），仍立即失效并清空邮箱
+    clock += 5_000
+    nextProbe = async () => ({ signedIn: false })
+    expect(await mgr.refreshSystemReady()).toBe(false)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(false)
+    expect(mgr.snapshot().accounts[0]?.email).toBeUndefined()
+    expect(probeCalls).toBe(4)
+
+    // 5. 已确认 signed-out 后，即便磁盘存在残留 token 文件且探测遇临时错误，仍保持 signed-out
+    ensureAccountSubdirs(sysHome)
+    writeFileSync(join(sysHome, ...CLI_TOKEN_SUBPATH), '{"stale":true}')
+    clock += 60_000
+    nextProbe = async () => ({ signedIn: false, error: 'temporary timeout' })
+    expect(await mgr.refreshSystemReady()).toBe(false)
+    expect(mgr.snapshot().accounts[0]?.ready).toBe(false)
+    expect(probeCalls).toBe(5)
+
+    await mgr.dispose()
+  })
+
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
     'real agy 1.5+: interactive --login prints official URL, empty --gemini-dir is isolated, system probe reads email, and /usage aborts fast when unauthenticated',
     async () => {

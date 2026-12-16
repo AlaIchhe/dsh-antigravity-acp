@@ -515,6 +515,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
         if (freshQuota.status === 'ok') {
           entry.quota = freshQuota
           entry.quotaAt = now
+          if (account.system) this._options.accounts.markSystemSignedIn?.()
         } else if (!sameRevision || !entry.quota || entry.quota.status !== 'ok') {
           entry.quota = freshQuota
           delete entry.quotaAt
