@@ -426,6 +426,14 @@ export class SessionCoordinator {
     return undefined
   }
 
+  /** 判断指定共享链路上是否存在其它未失效的内存活会话（含处于两轮间隙的空闲对话）。 */
+  hasOtherLiveSessionsOnLink(link: AgentLink, excludeSessionId: string): boolean {
+    for (const item of this.#live.values()) {
+      if (item.link === link && item.sessionId !== excludeSessionId) return true
+    }
+    return false
+  }
+
   /**
    * 为 `purpose === 'compaction'` 只读解析可安全分叉的源 ACP 会话。
    * 无论命中与否，绝不修改或删除源会话的内存句柄与磁盘映射。
@@ -573,6 +581,13 @@ export class SessionCoordinator {
         this.markResetPending(key, { live })
         await this.#store?.flush()
         return { kind: 'reset-fresh', reason: '当前会话首次启用工具，需新建 ACP 会话以挂载 MCP 桥' }
+      }
+      // 旧 ACP 会话仍挂着 dsh-tools MCP server，而本轮显式切换为无工具：
+      // agy 不维持独立 GET SSE，无法在 prompt 前通知清空 tools/list，必须重建无 MCP 桥的会话彻底卸桥。
+      if (live.usesTools && !needsTools) {
+        this.markResetPending(key, { live })
+        await this.#store?.flush()
+        return { kind: 'reset-fresh', reason: '当前会话已停用工具，需新建无 MCP 桥的 ACP 会话' }
       }
       const linkAlive = !live.link.closed
       const bridgeValid = !live.usesTools || hasValidBridgeScope(key)

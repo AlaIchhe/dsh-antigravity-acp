@@ -181,6 +181,10 @@ export class PromptTurn {
     return this.#parked
   }
 
+  get hasDeferredEvents(): boolean {
+    return this.#deferred.length > 0
+  }
+
   get awaitingToolResults(): boolean {
     return this.#phase === 'awaiting-tools' && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }
@@ -312,6 +316,9 @@ export class PromptTurn {
     this.#producerDone = false
     this.#nextIndex = 0
     this.#open = undefined
+    // 按步重置当前挂起调用列表，确保 `parkedCalls` 始终严格代表当前步交付等待回喂的调用集合
+    // （避免多步工具续轮 Step 2+ 残留旧步 callId 干扰迟到结果匹配，见 Issue #28）。
+    this.#parked.length = 0
     // 将上一步出现过的工具调用 ID 归档，防止回喂工具结果后 agent 补发的 `tool_call_update(completed)`
     // 误把当前步的 `#stepToolCallSeen` 置位，导致本步伪正文上游错误漏检。
     for (const id of this.#stepToolCallIds) this.#priorStepToolCallIds.add(id)

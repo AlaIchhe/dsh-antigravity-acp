@@ -94,17 +94,35 @@ export class RoundOrchestrator {
     if (existing) {
       if (!existing.turn.terminated && !existing.turn.promptSettled) {
         const tail = existing.continuation.extractTrailingToolBatch(options.messages).toolResults
-        if (
-          matchesParkedCalls(existing.turn, tail, this.#deps.bridge) &&
-          existing.continuation.accepts(options, tail.length)
-        ) {
+        const acceptsContinuation = tail.length > 0 && existing.continuation.accepts(options, tail.length)
+        if (acceptsContinuation && matchesParkedCalls(existing.turn, tail, this.#deps.bridge)) {
           // 必须在 rotateContinuation 刷新 #knownIds 前提取步间新增的宿主消息，避免被静默吞掉（Issue #10）。
           const midTurnHostMessages = existing.continuation.collectMidTurnHostMessages(options, tail.length)
           rotateContinuation(existing, options)
           yield* this.#runContinuation(lockKey, existing, options, tail, midTurnHostMessages)
           return
         }
-        existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
+        if (acceptsContinuation && matchesCurrentStepParkedCalls(existing.turn, tail)) {
+          // Issue #28：输入与当前步已交付工具调用一一匹配，只是上游 agy 在 180s MCP 超时后提前断开了 HTTP 通道
+          // （模型未 end_turn 而在同 prompt 内继续推理/发新工具进入 #deferred）。
+          // 必须先 drop 内存 live（保留磁盘 inFlight: true 并授予同进程 reset-fresh 令牌）再 abort 旧回合：
+          // 既避免 onTerminate 给 live 误标 cancelled=true 屏蔽迟到结果自愈，也跳过无意义的 cancelGraceMs 等待；
+          // 旧回合后台 cancel settle 后由 onPromptSettled 自动静默关闭。
+          const droppedCalls = existing.turn.parkedCalls
+            .filter((call) => !this.#deps.bridge.hasPending(call.callId))
+            .map((call) => call.callId)
+          this.#deps.log?.info(
+            `antigravity-acp: 已交付工具调用的 MCP 通道已提前断开 session=${existing.turn.sessionId}` +
+              ` dropped=[${droppedCalls.join(',')}] deferred=${existing.turn.hasDeferredEvents}，将放弃分叉旧回合并 reset-fresh 续跑`,
+          )
+          const chatKey = reusableSessionKey(options)
+          if (chatKey !== undefined) {
+            this.#deps.coordinator.drop(chatKey, false, { allowFreshRetry: true })
+          }
+          existing.turn.abort('MCP 工具等待已超时断连，放弃分叉旧回合')
+        } else {
+          existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
+        }
       }
       // 工具交付后 prompt 可能在宿主执行工具期间结束，旧 stream 的 finally 已先退出。
       // 新轮开始前移除该残留 turn 的 session 路由与桥监听，避免跨轮接收调用及 busy 泄漏。
@@ -329,17 +347,19 @@ export class RoundOrchestrator {
         )
       }
       const sourceActiveTurn = this.#deps.registry.getByKey(sourceKey)
-      // 仅当源回合仍在流式输出（checkpointDirty=true，尚未经 advance 锚定本步输出）时跳过分叉；
-      // 回合挂起等待 MCP 工具回包（checkpointDirty=false）时，agy 1.5.30 支持只读 session/fork
-      // 完整继承已完成步骤且不影响原挂起回合，避免步间阶段 2 压缩回退 150 KB 冷重放裁剪。
-      const hasUnsettledStreamingSourceTurn = Boolean(
+      // 仅当源回合处于干净挂起等待 MCP 工具回包（checkpointDirty=false、原工具仍在 bridge.pending、
+      // 且上游未在等待期间私自推进产生 #deferred 事件）时才允许只读 session/fork；
+      // 若源回合仍在流式输出、或已触发 180s MCP 超时断连/跑偏，安全回退冷重放摘要避免分叉脏轨迹。
+      const sourceTurnUnforkable = Boolean(
         sourceActiveTurn &&
           !sourceActiveTurn.turn.terminated &&
           !sourceActiveTurn.turn.promptSettled &&
-          sourceActiveTurn.checkpointDirty,
+          (sourceActiveTurn.checkpointDirty ||
+            !sourceActiveTurn.turn.awaitingToolResults ||
+            sourceActiveTurn.turn.hasDeferredEvents),
       )
       let forked: Awaited<ReturnType<SessionLifecycleService['forkEphemeral']>>
-      if (!hasUnsettledStreamingSourceTurn) {
+      if (!sourceTurnUnforkable) {
         const resolved = await this.#deps.coordinator.resolveCompactionForkSource({
           sourceKey,
           options,
@@ -370,7 +390,10 @@ export class RoundOrchestrator {
           this.#deps.log?.info(`antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`)
         }
       } else {
-        this.#deps.log?.info('antigravity-acp: 源会话仍在流式输出中，压缩请求安全回退冷重放摘要')
+        const reason = sourceActiveTurn?.checkpointDirty
+          ? '源会话仍在流式输出中'
+          : '源会话挂起工具通道已断连或已产生延迟事件'
+        this.#deps.log?.info(`antigravity-acp: ${reason}，压缩请求安全回退冷重放摘要`)
       }
 
       if (forked) {
@@ -517,7 +540,7 @@ export class RoundOrchestrator {
                   const cur = this.#deps.coordinator.getLive(chatKey)
                   if (cur?.sessionId === sessionId) this.#deps.coordinator.drop(chatKey, false)
                 }
-                if (!link.closed && this.#deps.registry.hasOtherActiveTurnsOnLink(link, sessionId)) {
+                if (!link.closed && this.#hasSiblingSessionOnLink(link, sessionId)) {
                   await this.#deps.lifecycle.closeSessionQuietly(link, sessionId)
                 } else {
                   await this.#deps.recycleLinkQuietly(link)
@@ -541,8 +564,8 @@ export class RoundOrchestrator {
           }
         }
         if (curActive) this.#deps.registry.cleanupActive(lockKey, curActive)
-        // 方案 A 故障隔离：若共享链路仍存活且有其它并发对话运行中，只关闭故障会话，不误杀其它会话。
-        if (!link.closed && this.#deps.registry.hasOtherActiveTurnsOnLink(link, sessionId)) {
+        // 方案 A 故障隔离：若共享链路仍存活且有其它并发对话（含两轮间隙的空闲活会话），只关闭故障会话，不误杀其它会话。
+        if (!link.closed && this.#hasSiblingSessionOnLink(link, sessionId)) {
           void this.#deps.lifecycle.closeSessionQuietly(link, sessionId)
         } else {
           void this.#deps.recycleLinkQuietly(link)
@@ -825,6 +848,13 @@ export class RoundOrchestrator {
       yield chunk
     }
   }
+
+  #hasSiblingSessionOnLink(link: AgentLink, excludeSessionId: string): boolean {
+    return (
+      this.#deps.registry.hasOtherActiveTurnsOnLink(link, excludeSessionId) ||
+      this.#deps.coordinator.hasOtherLiveSessionsOnLink(link, excludeSessionId)
+    )
+  }
 }
 
 function allowedBrainRootsForAccount(account: LifecycleAccountRef | undefined): readonly string[] {
@@ -873,5 +903,14 @@ function matchesParkedCalls(turn: PromptTurn, tail: readonly RequestMessage[], b
   const parked = turn.parkedCalls.filter((call) => bridge.hasPending(call.callId))
   if (parked.length !== tail.length) return false
   const remaining = new Set(parked.map((call) => call.callId))
+  return tail.every((message) => message.role === 'tool' && remaining.delete(message.toolCallId))
+}
+
+function matchesCurrentStepParkedCalls(turn: PromptTurn, tail: readonly RequestMessage[]): boolean {
+  if (tail.length === 0) return false
+  const parked = turn.parkedCalls
+  if (parked.length !== tail.length) return false
+  const remaining = new Set(parked.map((call) => call.callId))
+  if (remaining.size !== parked.length) return false
   return tail.every((message) => message.role === 'tool' && remaining.delete(message.toolCallId))
 }
