@@ -4,6 +4,20 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.2.2 · 2026-12-16（修复 180s MCP 超时迟到结果恢复、会话工作区目录动态解析与多会话隔离）
+
+- **修复：长耗时工具触发 `agy` 180s MCP 超时且模型未 `end_turn` 时迟到结果误报 `AGY_SESSION_UNRECOVERABLE`（fixes #28）**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：
+  - `PromptTurn` 在 `resumeAfterTools()` 中按步重置 `#parked` 并暴露 `hasDeferredEvents`，避免多步工具续轮残留旧步 `callId` 干扰迟到结果匹配。
+  - `RoundOrchestrator.streamSerialized()` 精准区分「已交付工具的 MCP 通道提前断连」与「用户输入真正偏离」：命中前者时先 `drop` 内存 `live`（保留磁盘 `inFlight` 并授予同进程 `allowFreshRetry` 令牌）再 `abort` 旧回合，跳过无意义的 `cancelGraceMs` 等待并立即通过 `reset-fresh` 携带迟到结果续跑；旧回合后台 cancel 落定后自动静默关闭。
+  - 同步收紧步间压缩 `session/fork` 守卫：要求源挂起回合同时满足 `awaitingToolResults && !hasDeferredEvents`，防止分叉已超时跑偏的脏源轨迹。
+- **修复：`generate_image` 传入当前会话工作区参考图被误拒，并全链路改为按 DSH 会话动态解析工作区目录（fixes #29）**（[src/index.ts](../src/index.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/media-path-guard.ts](../src/session/media-path-guard.ts)、[src/session/transcript.ts](../src/session/transcript.ts)）：
+  - 通过可选 `ctx.get('sessions')` + `ctx.get('workingDirectory')` 实时读取每个会话的权威工作区目录（优先 `workingDirectory.get(session)`，降级 `session.header.cwd` / `defaultDirectory`），不再在 DSH Desktop 或多工作区场景下误用宿主进程 `process.cwd()`。
+  - 将 per-session `cwd` 贯穿 `SessionCoordinator`、ACP `session/new` / `session/resume` / `session/fork` / 压缩分叉与 `PromptTurn`（支持单回合工具续轮中途通过 `enter_worktree` 等切换目录的实时解析）；`matchNativeImageGeneration` 显式要求 `ImagePaths` 为绝对路径以防相对路径错误锚定到进程 `cwd`。
+- **加固：共享链路多会话并发隔离与工具切空契约对齐**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：
+  - 新增 `hasOtherLiveSessionsOnLink()` 与 `#hasSiblingSessionOnLink()`，单会话取消宽限超时 `forceReclaim` 或异常终止时若同共享链路上仍有处于两轮间隙的空闲活会话，仅关闭故障会话而不误杀整条共享进程。
+  - 从有工具回合显式切换为无工具回合（`live.usesTools && !needsTools`）时对称触发 `reset-fresh` 重建无 MCP 桥的新会话，避免旧工具目录残留触发权限拒绝。
+- **验证**：`npm run check` 全绿（22 个测试文件，286 passed / 4 skipped），新增 #28/#29 与多会话隔离、禁工具重建全场景回归测试。
+
 ## 2.2.1 · 2026-12-15（适配 dsh-provider-ui@1.1.2）
 
 - 将构建期依赖 `dsh-provider-ui` 从 `^1.1.1` 升级到 `^1.1.2`。
