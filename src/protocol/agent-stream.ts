@@ -9,7 +9,7 @@ import { dirname } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { ndJsonStream } from '@agentclientprotocol/sdk'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { buildSubprocessEnv } from '../runtime/process-env.js'
+import { buildSubprocessEnv, DEFAULT_ACP_AUTO_COMPACT_OVERRIDE } from '../runtime/process-env.js'
 import type { LaunchAcpAgentOptions, OfficialAgentEnvOptions, Stream } from './acp-types.js'
 import { AGY_LINK_ERROR, AgentLinkError, readPackageVersion } from './acp-types.js'
 
@@ -107,6 +107,7 @@ export function launchAcpAgent(subprocess: SubprocessRuntime, options: LaunchAcp
       proxy: options.proxy,
       ...(options.otel ? { otel: options.otel } : {}),
       disableAutoUpdate: true,
+      autoCompactOverride: options.autoCompactOverride ?? DEFAULT_ACP_AUTO_COMPACT_OVERRIDE,
       ...isolationEnv,
     }),
     stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },

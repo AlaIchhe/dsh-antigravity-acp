@@ -11,7 +11,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
 import { AntigravityAcpAdapter } from '../src/session/adapter.js'
-import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
+import {
+  AGY_ACP_ARGON_MAX_CONTEXT_WINDOW,
+  AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW,
+  AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW,
+  CatalogStore,
+  defaultContextWindowFor,
+  effectiveMaxContextWindowFor,
+} from '../src/session/catalog-store.js'
 import { routeFingerprint } from '../src/session/session-reuse.js'
 import { createFileSessionStore } from '../src/session/session-store.js'
 import { AGY_TURN_ERROR } from '../src/session/turn-runner.js'
@@ -219,20 +226,47 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
     expect((await store.listAllModels('antigravity-acp')).map((m) => m.id)).toEqual(['model-b'])
   })
 
-  it('CatalogStore returns conservative fallback contextWindow before observation without polluting cache, caps reported window at 512K, and preserves raw observed values on disk', async () => {
+  it('CatalogStore returns model-family fallback contextWindow before observation without polluting cache, caps reported window per family, and preserves raw observed values on disk', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-ctx-'))
     dirs.push(cacheDir)
 
-    expect(defaultContextWindowFor('gemini-4-neon')).toBe(512_000)
-    expect(defaultContextWindowFor('claude-sonnet-5-5')).toBe(200_000)
+    expect(effectiveMaxContextWindowFor('gemini-4-neon')).toBe(AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW)
+    expect(effectiveMaxContextWindowFor('gemini-pro-orchestrator')).toBe(AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW)
+    expect(effectiveMaxContextWindowFor('gemini-pro-orchestrator-argon')).toBe(AGY_ACP_ARGON_MAX_CONTEXT_WINDOW)
+    expect(effectiveMaxContextWindowFor('claude-sonnet-5-5')).toBe(AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW)
+    expect(effectiveMaxContextWindowFor('claude-opus-5-5')).toBe(AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW)
+
+    expect(defaultContextWindowFor('gemini-4-neon')).toBe(786_432)
+    expect(defaultContextWindowFor('gemini-pro-orchestrator-argon')).toBe(983_040)
+    expect(defaultContextWindowFor('claude-sonnet-5-5')).toBe(872_000)
     expect(defaultContextWindowFor('gpt-oss-120b-medium')).toBe(128_000)
 
     const store = new CatalogStore({ cacheDir })
-    store.observeConfigOptions(configOptionsFor('gemini-4-neon', 'high'), { authoritative: true })
+    store.observeConfigOptions(
+      [
+        {
+          id: 'model',
+          name: 'Model',
+          type: 'select',
+          category: 'model',
+          currentValue: 'gemini-4-neon',
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
+            { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+            { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+          ],
+        },
+      ],
+      { authoritative: true },
+    )
 
-    // 未跑过真实回合前，resolveModel 提供家族保守兜底（Gemini 已对齐 agy acp 512K 红线），不拉高 200K/128K 模型
-    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
-    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(200_000)
+    // 未跑过真实回合前，resolveModel 按模型族提供默认上限（对齐 agy 1.5.32+ OVERRIDE=100% 实测值），不拉高未知模型
+    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(786_432)
+    expect((await store.resolveModel('antigravity-acp', 'gemini-pro-orchestrator-argon')).context?.contextWindow).toBe(
+      983_040,
+    )
+    expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(872_000)
     expect((await store.resolveModel('antigravity-acp', 'gpt-oss-120b-medium')).context?.contextWindow).toBe(128_000)
 
     // 兜底值不得写入 catalog.json 伪装为实测值
@@ -242,18 +276,29 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
     }
     expect(savedBefore.models.find((m) => m.id === 'claude-sonnet-5-5')?.contextWindow).toBeUndefined()
 
-    // 上游标称 1M 在对外上报时封顶为 512,000（Issue #22），但 catalog.json 保留原始观测值；<= 512K 的观测值原样透传
+    // 上游标称 1M 按模型族封顶为真实 Checkpoint 上限（786,432 / 872,000 / 983,040），catalog.json 保留原始观测值；低于上限的观测值原样透传
     store.noteContextWindow('gemini-4-neon', 1_048_576)
+    store.noteContextWindow('gemini-pro-orchestrator-argon', 1_048_576)
+    store.noteContextWindow('claude-opus-5-5', 1_000_000)
     store.noteContextWindow('claude-sonnet-5-5', 400_000)
-    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
+    expect((await store.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(786_432)
+    expect((await store.resolveModel('antigravity-acp', 'gemini-pro-orchestrator-argon')).context?.contextWindow).toBe(
+      983_040,
+    )
+    expect((await store.resolveModel('antigravity-acp', 'claude-opus-5-5')).context?.contextWindow).toBe(872_000)
     expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(400_000)
     await store.flush()
     const savedAfter = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
       models: Array<{ id: string; contextWindow?: number }>
     }
     expect(savedAfter.models.find((m) => m.id === 'gemini-4-neon')?.contextWindow).toBe(1_048_576)
+    expect(savedAfter.models.find((m) => m.id === 'claude-opus-5-5')?.contextWindow).toBe(1_000_000)
     const reloaded = new CatalogStore({ cacheDir })
-    expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(512_000)
+    expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(786_432)
+    expect(
+      (await reloaded.resolveModel('antigravity-acp', 'gemini-pro-orchestrator-argon')).context?.contextWindow,
+    ).toBe(983_040)
+    expect((await reloaded.resolveModel('antigravity-acp', 'claude-opus-5-5')).context?.contextWindow).toBe(872_000)
     expect((await reloaded.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(400_000)
   })
 

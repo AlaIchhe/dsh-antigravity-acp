@@ -186,6 +186,7 @@ export interface OfficialAgentEnvOptions {
   homeDir?: string
   forceFileTokenStorage?: boolean
   disableAutoUpdate?: boolean
+  autoCompactOverride?: string | undefined
   parent?: NodeJS.ProcessEnv
 }
 
@@ -202,6 +203,8 @@ export interface LaunchAcpAgentOptions {
   homeDir?: string
   /** 隔离账号开启文件凭据隔离，防止静默退回 OS 钥匙串（传入 `homeDir` 时已自动启用）。 */
   forceFileTokenStorage?: boolean
+  /** 可选：覆写传给 `agy acp` 的 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（缺省 `100%`）。 */
+  autoCompactOverride?: string | undefined
   signal?: AbortSignal
 }
 

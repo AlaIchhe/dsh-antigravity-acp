@@ -170,6 +170,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       tmpDir: '/tmp/run1',
       homeDir: '/accounts/acc1',
       disableAutoUpdate: true,
+      autoCompactOverride: '100%',
       proxy: { url: 'http://127.0.0.1:7890' },
       parent: { PATH: '/usr/bin', DSH_SECRET: 'must-not-leak', HTTPS_PROXY: 'http://old:8080' },
       platform: 'linux',
@@ -177,6 +178,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(env.DSH_SECRET).toBeUndefined()
     expect(env.GEMINI_CLI_HOME).toBeUndefined()
     expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+    expect(env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('100%')
     expect(env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP).toBe('true')
     expect(env.HOME).toBe('/accounts/acc1')
     expect(env.TMPDIR).toBe('/tmp/run1')

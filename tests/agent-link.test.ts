@@ -571,12 +571,17 @@ describe('launchAcpAgent', () => {
     const exe = process.platform === 'win32' ? 'D:\\cache\\agy_acp_server.exe' : '/cache/agy_acp_server.exe'
     launchAcpAgent(subprocess as never, { executable: exe, tmpDir: 'D:\\tmp\\agy' })
     expect(specs).toHaveLength(1)
-    const spec = specs[0] as { cwd: string; env: { PATH: string; TEMP: string; TMP: string }; argv: string[] }
+    const spec = specs[0] as {
+      cwd: string
+      env: { PATH: string; TEMP: string; TMP: string; AGY_CLI_AUTO_COMPACT_OVERRIDE?: string }
+      argv: string[]
+    }
     expect(spec.argv[0]).toBe(exe)
     expect(spec.cwd.toLowerCase()).toBe(process.platform === 'win32' ? 'd:\\cache' : '/cache')
     expect(spec.env.PATH.toLowerCase().startsWith(spec.cwd.toLowerCase())).toBe(true)
     expect(spec.env.TEMP).toBe('D:\\tmp\\agy')
     expect(spec.env.TMP).toBe('D:\\tmp\\agy')
+    expect(spec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('100%')
   })
 
   it('officialAgentEnv 为 PyInstaller 强制写入可写 TEMP/TMP', () => {

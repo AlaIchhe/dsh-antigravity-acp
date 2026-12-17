@@ -1035,6 +1035,8 @@ describe('agy verification URL unescaping & refusal classification', () => {
       '⚠ Usage limit reached',
       '⚠ You have exhausted your quota on this model.',
       '⚠ Out of AI credits',
+      '⚠ Your AI credits balance is too low to continue.',
+      '⚠ Your organization is out of prepaid AI credits. Contact your administrator to add more credits.',
       '⚠ Organization prepaid AI credits are empty',
       '⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded',
       '⚠ Your image generation quota has been exceeded. Please try again later.',

@@ -92,7 +92,7 @@ describe('CatalogStore unified single-Map architecture', () => {
     expect(visible.map((m) => m.id)).toEqual(['gemini-4-neon', 'gemini-pro-orchestrator'])
     expect(cliCalls).toBe(1)
 
-    // Context window is capped at AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW (512k)
+    // Context window is capped at the model-family effective ceiling (Gemini 786,432 under agy 1.5.32+ OVERRIDE=100%)
     const neon = await store.resolveModel('antigravity-acp', 'gemini-4-neon')
     expect(neon.context?.contextWindow).toBe(AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW)
     expect(neon.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'medium', 'high', 'xhigh'])

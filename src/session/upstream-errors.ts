@@ -42,7 +42,7 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
     }
   }
   const quotaExplicitMatch =
-    /^\s*⚠\s*((?:individual\s+quota\s+reached|(?:model\s+)?(?:quota|usage)\s+limit\s+reached|you\s+have\s+exhausted\s+your\s+quota|out\s+of\s+ai\s+credits|organization\s+prepaid\s+ai\s+credits\b)[^\n]*?)\s*$/i.exec(
+    /^\s*⚠\s*((?:individual\s+quota\s+reached|(?:model\s+)?(?:quota|usage)\s+limit\s+reached|you\s+have\s+exhausted\s+your\s+quota|(?:your\s+organization\s+is\s+)?out\s+of\s+(?:prepaid\s+)?ai\s+credits|your\s+ai\s+credits\s+balance\s+is\s+too\s+low|organization\s+prepaid\s+ai\s+credits\b)[^\n]*?)\s*$/i.exec(
       text,
     )
   if (quotaExplicitMatch !== null) {
@@ -104,7 +104,7 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
   }
   // 泛化单行 `⚠ ...` 额度/积分耗尽兜底（防上游调整文案再次漏判导致 /goal 死循环空转）
   const genericQuotaMatch =
-    /^\s*⚠\s+([^\n]*(?:\b(?:quota|ai\s+credits?)\b[^\n]*(?:reached|exhausted|exceeded|empty|depleted|resets?\s+in)|\b(?:reached|exhausted|exceeded)\b[^\n]*\b(?:quota|usage\s+limit|ai\s+credits?)\b)[^\n]*?)\s*$/i.exec(
+    /^\s*⚠\s+([^\n]*(?:\b(?:quota|(?:prepaid\s+)?ai\s+credits?)\b[^\n]*(?:reached|exhausted|exceeded|empty|depleted|too\s+low|resets?\s+in)|\b(?:reached|exhausted|exceeded|out\s+of)\b[^\n]*\b(?:quota|usage\s+limit|(?:prepaid\s+)?ai\s+credits?)\b)[^\n]*?)\s*$/i.exec(
       text,
     )
   if (genericQuotaMatch !== null) {

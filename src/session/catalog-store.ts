@@ -79,25 +79,39 @@ export interface CatalogStoreOptions {
 }
 
 /**
- * `agy acp` 内部执行器实际的 `ContextWindowMetadata.max_context_tokens` 固定上限（见 docs/claims.md #46、#62，Issue #22）：
- * 即使上游在 `usage_update.size` 为 Gemini 下发 1,048,576（1M），逼近 512,000 时也会在后台静默触发
- * `CORTEX_STEP_TYPE_CHECKPOINT` 重置；对外上报给 DSH 的上下文窗口统一按此上限封顶，确保 DSH 水位显示准确
- * 且自身自动压缩与 `session/fork` 路径抢先触发。`catalog.json` 仍保留上游原始观测值，未来放开时调大常量即可恢复。
+ * `agy 1.5.32+` 启用 `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 后，ACP 执行器经
+ * `ClampCheckpointConfigForModelInfo` 按 `contextWindow - maxOutputTokens` 裁剪得到的真实上限
+ * （见 docs/claims.md #46、#68）：
+ * - Gemini 4 系列及默认 Orchestrator（1,048,576 - 262,144）：`786,432`；
+ * - Claude 5.5 系列（1,000,000 - 128,000）：`872,000`；
+ * - Orchestrator Argon（1,048,576 - 65,536）：`983,040`。
+ *
+ * 对外上报给 DSH 的上下文窗口统一按模型族真实上限封顶，确保 DSH 水位显示精确且自身自动压缩与
+ * `session/fork` 抢先于上游静默 Checkpoint 触发；`catalog.json` 仍保留上游原始观测值。
  */
-export const AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW = 512_000
+export const AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW = 786_432
+export const AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW = 872_000
+export const AGY_ACP_ARGON_MAX_CONTEXT_WINDOW = 983_040
 
-const DEFAULT_GEMINI_CONTEXT_WINDOW = AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW
-const DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000
 const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000
+const ARGON_MODEL_RE = /(?:^|[-_])argon(?:$|[-_])/i
+
+/** 返回 `agy 1.5.32+`（`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%`）下指定模型族的实际有效上下文窗口上限。 */
+export function effectiveMaxContextWindowFor(modelId: string): number {
+  if (ARGON_MODEL_RE.test(modelId)) return AGY_ACP_ARGON_MAX_CONTEXT_WINDOW
+  if (/claude/i.test(modelId)) return AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW
+  return AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW
+}
 
 /**
- * 尚未拿到真实会话 `usage_update.size` 前的保守默认上下文窗口，避免已有会话首次切入
+ * 尚未拿到真实会话 `usage_update.size` 前的家族默认上下文窗口，避免已有会话首次切入
  * Antigravity 模型时被 DSH `compaction-basic` 的 `no context capacity` 检查直接阻断。
- * 仅作内存兜底，绝不写入 `catalog.json`；一旦收到上游实测值即被精确覆盖。
+ * 仅作内存兜底，绝不写入 `catalog.json`；一旦收到上游实测值即被精确覆盖（且仍受模型族上限约束）。
  */
 export function defaultContextWindowFor(modelId: string): number {
-  if (/gemini/i.test(modelId)) return DEFAULT_GEMINI_CONTEXT_WINDOW
-  if (/claude/i.test(modelId)) return DEFAULT_CLAUDE_CONTEXT_WINDOW
+  if (ARGON_MODEL_RE.test(modelId)) return AGY_ACP_ARGON_MAX_CONTEXT_WINDOW
+  if (/gemini/i.test(modelId)) return AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW
+  if (/claude/i.test(modelId)) return AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW
   return DEFAULT_FALLBACK_CONTEXT_WINDOW
 }
 
@@ -609,7 +623,7 @@ export class CatalogStore {
     const known = state?.acp ?? state?.cli
     const modalities = this.#inputModalities()
     const rawContextWindow = state?.contextWindow ?? known?.contextWindow ?? defaultContextWindowFor(modelId)
-    const contextWindow = Math.min(rawContextWindow, AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW)
+    const contextWindow = Math.min(rawContextWindow, effectiveMaxContextWindowFor(modelId))
     const reasoning = this.#buildReasoningInfo(modelId)
     return {
       provider,

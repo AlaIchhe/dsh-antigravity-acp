@@ -35,6 +35,13 @@ const FORWARD_SYSTEM_KEYS = [
 
 const DEFAULT_OTEL_AUTH_HEADER = 'x-agy-otel-token'
 
+/**
+ * `agy 1.5.32+` 在 ACP `prepareTurnRequest` 中接入了 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（见 docs/claims.md #68）：
+ * 下发 `100%` 可让上游 `ClampCheckpointConfigForModelInfo` 按当前模型自动裁剪至 `contextWindow - maxOutputTokens`
+ * （Gemini 4 系列 786,432 / Claude 5.5 系列 872,000 / Orchestrator Argon 983,040），解除默认 512K 硬切。
+ */
+export const DEFAULT_ACP_AUTO_COMPACT_OVERRIDE = '100%'
+
 /** 结构兼容 `OtelBridgeConfig`，避免 `runtime -> bridge` 反向依赖。 */
 export interface SubprocessOtelEnvConfig {
   readonly endpoint: string
@@ -71,6 +78,8 @@ export interface SubprocessEnvOptions {
   forceFileTokenStorage?: boolean
   /** 可选：关闭官方 CLI 后台自动更新检查（全平台生效）。 */
   disableAutoUpdate?: boolean
+  /** 可选：覆写 `agy acp` 1.5.32+ 的 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（如 `'100%'`）。 */
+  autoCompactOverride?: string | undefined
   /** 可选：显式代理配置；未传时继承 parent 中的代理环境。 */
   proxy?: ProxySettings | undefined
   /** 可选：本地 loopback OTel `/v1/traces` 接收配置（结构兼容，仅 ACP server 进程启用）。 */
@@ -140,6 +149,11 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): NodeJS.P
 
   if (options.disableAutoUpdate) {
     env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
+  }
+
+  const compactOverride = options.autoCompactOverride?.trim()
+  if (compactOverride) {
+    env.AGY_CLI_AUTO_COMPACT_OVERRIDE = compactOverride
   }
 
   // DSH 集成禁用 agy 原生工具（搜索统一走 DSH MCP 工具），关闭内嵌 ripgrep 解压以减少冷启动 I/O。
