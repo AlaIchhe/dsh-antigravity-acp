@@ -802,4 +802,74 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     },
     120_000,
   )
+
+  it('readQuota success on system account marks system account ready after a transient initial probe failure', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-svc-sys-ready-base-'))
+    const sysHome = mkdtempSync(join(tmpdir(), 'agy-svc-sys-ready-home-'))
+    dirs.push(baseDir, sysHome)
+
+    let clock = 2_000_000
+    let probeMode: 'error' | 'ok' = 'error'
+    const accounts = new AccountsManager({
+      baseDir,
+      homeDir: sysHome,
+      now: () => clock,
+      authDriver: {
+        async startInteractiveLogin() {
+          throw new Error('unused')
+        },
+        async probeAccountStatus() {
+          if (probeMode === 'error') {
+            return { signedIn: false, error: 'Post "https://oauth2.googleapis.com/token": EOF' }
+          }
+          return { signedIn: true, email: 'recovered@example.com' }
+        },
+      },
+    })
+
+    const okUsageJson = JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          plan_name: 'Google AI Pro',
+          groups: [
+            {
+              display_name: 'Gemini Models',
+              buckets: [{ display_name: '5h', window: '5h', remaining_fraction: 0.8 }],
+            },
+          ],
+        },
+      },
+    })
+    const svc = new AntigravityRemoteService(new Context(), {
+      accounts,
+      resolveCli: () => ({
+        cliPath: '/mock/agy',
+        run: async () => ({ exitCode: 0, stdout: okUsageJson, stderr: '' }),
+      }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      installCli: async () => ({ installed: false, message: 'unused' }),
+    })
+
+    try {
+      // 首次 listAccounts 遇到网络 EOF，无本地 token 文件 → ready=false
+      const initial = await svc.listAccounts()
+      expect(initial.accounts[0]?.ready).toBe(false)
+
+      // 实时 readQuota 成功 → 反向确认系统账号已登录，立刻恢复 ready=true
+      const quota = await svc.readQuota()
+      expect(quota.status).toBe('ok')
+      expect(accounts.snapshot().accounts[0]?.ready).toBe(true)
+
+      // 5s 短冷却到期后，下次 listAccounts 仍会正常重探并补齐邮箱
+      clock += 5_000
+      probeMode = 'ok'
+      const recovered = await svc.listAccounts()
+      expect(recovered.accounts[0]?.ready).toBe(true)
+      expect(recovered.accounts[0]?.email).toBe('recovered@example.com')
+    } finally {
+      await accounts.dispose()
+    }
+  })
 })

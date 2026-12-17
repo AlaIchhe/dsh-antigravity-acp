@@ -82,6 +82,7 @@ export interface AccountChangeEvent {
 
 const AUTH_TERMINAL_RESET_MS = 15_000
 const SYSTEM_PROBE_CACHE_MS = 60_000
+const SYSTEM_PROBE_ERROR_CACHE_MS = 5_000
 const CANCEL_SETTLE_WAIT_MS = 150
 
 type SystemProbeState = 'unknown' | 'signed-in' | 'signed-out'
@@ -95,6 +96,7 @@ export class AccountsManager {
   private systemProbeState: SystemProbeState = 'unknown'
   private systemEmail: string | undefined
   private systemCheckedAt = 0
+  private systemProbeCacheMs = SYSTEM_PROBE_CACHE_MS
   private systemProbeInflight?: Promise<boolean>
   private lastDiskSig: string | undefined
   private readonly revisions = new Map<string, number>()
@@ -138,7 +140,9 @@ export class AccountsManager {
 
   /**
    * 异步探测系统账号是否已通过本机官方 `agy` 登录（带 TTL 缓存与并发去重）。
-   * 探测明确回报未登录时立即失效旧状态与邮箱（即使磁盘仍残留过期 token 文件）。
+   * - 探测明确回报未登录时立即失效旧状态与邮箱（即使磁盘仍残留过期 token 文件）；
+   * - 探测遇到网络/代理抖动或超时等瞬时错误时保留既有状态，避免已登录的系统钥匙串账号
+   *   退化为文件探测并误报 `ready: false`，同时改用短冷却以便故障恢复后尽快重探。
    */
   async refreshSystemReady(force = false): Promise<boolean> {
     if (!this.authDriver) {
@@ -147,11 +151,12 @@ export class AccountsManager {
       if (!filePresent) this.systemEmail = undefined
       return filePresent
     }
-    if (!force && this.systemCheckedAt > 0 && this.now() - this.systemCheckedAt < SYSTEM_PROBE_CACHE_MS) {
+    if (!force && this.systemCheckedAt > 0 && this.now() - this.systemCheckedAt < this.systemProbeCacheMs) {
       return this.isSystemReady()
     }
     if (this.systemProbeInflight) return this.systemProbeInflight
     const probe = (async () => {
+      let cacheMs = SYSTEM_PROBE_CACHE_MS
       try {
         const outcome = await this.authDriver!.probeAccountStatus({})
         if (outcome.signedIn) {
@@ -161,13 +166,15 @@ export class AccountsManager {
           this.systemProbeState = 'signed-out'
           this.systemEmail = undefined
         } else {
-          this.systemProbeState = 'unknown'
+          cacheMs = SYSTEM_PROBE_ERROR_CACHE_MS
+          this.log?.warn?.(`antigravity-acp: 系统账号登录态探测出错，保留既有状态：${outcome.error}`)
         }
       } catch (error) {
+        cacheMs = SYSTEM_PROBE_ERROR_CACHE_MS
         this.log?.warn?.('antigravity-acp: 系统账号登录态探测失败', error)
-        this.systemProbeState = 'unknown'
       } finally {
         this.systemCheckedAt = this.now()
+        this.systemProbeCacheMs = cacheMs
       }
       return this.isSystemReady()
     })()
@@ -176,6 +183,20 @@ export class AccountsManager {
       return await probe
     } finally {
       if (this.systemProbeInflight === probe) this.systemProbeInflight = undefined
+    }
+  }
+
+  /**
+   * 由其他官方在线通道（例如实时 `agy usage --json` 成功）反向确认系统账号已登录。
+   * 若尚未拿到邮箱则不拉长探测缓存，以便后续 `listAccounts()` 补齐邮箱。
+   */
+  markSystemSignedIn(): void {
+    if (this.systemProbeState !== 'signed-in') {
+      this.systemProbeState = 'signed-in'
+    }
+    if (this.systemEmail) {
+      this.systemCheckedAt = this.now()
+      this.systemProbeCacheMs = SYSTEM_PROBE_CACHE_MS
     }
   }
 
