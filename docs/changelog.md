@@ -4,6 +4,19 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.3.0 · 2026-12-17（适配 `agy 1.5.32` 自动压缩覆盖与分模型上下文上限、系统账号瞬时探测保态）
+
+- **新功能：适配 `agy 1.5.32+` 自动压缩覆盖并按模型族精确释放有效上下文上限**（[src/runtime/process-env.ts](../src/runtime/process-env.ts)、[src/protocol/acp-types.ts](../src/protocol/acp-types.ts)、[src/protocol/agent-stream.ts](../src/protocol/agent-stream.ts)、[src/session/catalog-store.ts](../src/session/catalog-store.ts)、[docs/claims.md](../docs/claims.md) #68）：
+  - 受管 `agy acp` 子进程默认注入 `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%`，由上游 `ClampCheckpointConfigForModelInfo` 按模型零警告自动裁剪至 `contextWindow - maxOutputTokens`。
+  - 将此前固定的 `512,000` 上下文窗口封顶升级为按模型族精确上限 `effectiveMaxContextWindowFor(modelId)`：Gemini 4 系列与默认/Neon Orchestrator 为 `786,432`、Claude 5.5 系列为 `872,000`、Orchestrator Argon 为 `983,040`（`catalog.json` 继续保留上游原始观测值）。
+- **改进：补齐 `agy 1.5.32` 新增的两条 AI Credits 耗尽错误分类**（[src/session/upstream-errors.ts](../src/session/upstream-errors.ts)）：
+  - 将 `Your AI credits balance is too low to continue.`（`INSUFFICIENT_G1_CREDITS_BALANCE`）与 `Your organization is out of prepaid AI credits. Contact your administrator to add more credits.`（`PREPAID_BALANCE_EXHAUSTED`）准确归类为 `AGY_TURN_ERROR.QUOTA`，避免被当成普通回答静默透传。
+- **修复：系统账号瞬时探测错误时保留既有状态、缩短错误冷却并区分确定性凭据吊销**（#30，[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/accounts/agy-auth-driver.ts](../src/accounts/agy-auth-driver.ts)）：
+  - `AccountsManager.refreshSystemReady()` 在 `agy login --status` 遇到网络/代理抖动或超时等瞬时错误时保留既有 `systemProbeState` 与 `systemEmail`（避免系统钥匙串账号误退化为磁盘文件探测并误报 `ready: false`），并将错误态缓存由 `60s` 缩短为 `5s` 以便尽快重探。
+  - 新增 `markSystemSignedIn()`，在实时 `agy usage --json` 成功返回时反向恢复系统账号 `ready: true`（尚未取得邮箱时不拉长探测缓存）。
+  - 配套加固 `AgyAuthDriver.probeAccountStatus()`：将 `CheckCLILoginStatus` 的确定性凭据失效/吊销文案（`saved credentials are expired or revoked`、`invalid_grant`、`no refresh token`、`unrecognized saved credential format`、`incomplete unified/enterprise onboarding`）严格归类为无 `error` 的 `signedIn: false`，防止已登录钥匙串账号在凭据吊销后粘滞在 `ready: true`。
+- **验证**：`npm run check` 全绿（22 个测试文件，288 passed / 4 skipped）。
+
 ## 2.2.2 · 2026-12-16（修复 180s MCP 超时迟到结果恢复、会话工作区目录动态解析与多会话隔离）
 
 - **修复：长耗时工具触发 `agy` 180s MCP 超时且模型未 `end_turn` 时迟到结果误报 `AGY_SESSION_UNRECOVERABLE`（fixes #28）**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：
