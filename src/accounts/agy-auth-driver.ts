@@ -19,6 +19,14 @@ import { emailFromAgyLog, ensureAccountSubdirs, isolationArgsForAccount } from '
 
 const OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s"'<>]+/
 const LOGIN_STATUS_EMAIL_RE = /Signed in as\s+([^\s()]+@[^\s()]*[^\s().])/i
+/**
+ * `agy login --status`（`auth.CheckCLILoginStatus`）明确表明未登录或本地凭据已确定失效/吊销的输出。
+ * 与网络/代理瞬时故障（如 `could not verify saved credentials: ... EOF`）严格区分：
+ * 命中此处返回 `{ signedIn: false }`（无 `error`），让 `refreshSystemReady` 立即置为 `signed-out`
+ * 而不是按瞬时错误保留旧的 `signed-in` 状态。
+ */
+const LOGIN_STATUS_DEFINITIVE_UNAUTH_RE =
+  /not signed in|authentication required|not logged (?:in|into)|unauthenticated|saved credentials are expired or revoked|invalid_grant|no refresh token|unrecognized saved credential format|incomplete (?:unified|enterprise) onboarding/i
 const LOGIN_STATUS_UNSUPPORTED_RE = /unknown (?:command|subcommand)|flags provided but not defined|Usage of agy/i
 const MAX_LOGIN_OUTPUT_BYTES = 64 * 1024
 const MAX_LOG_READ_BYTES = 1024 * 1024
@@ -160,7 +168,7 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
         const email = LOGIN_STATUS_EMAIL_RE.exec(combined)?.[1]
         return { signedIn: true, ...(email ? { email } : {}) }
       }
-      if (/not signed in|authentication required|not logged (?:in|into)|unauthenticated/i.test(combined)) {
+      if (LOGIN_STATUS_DEFINITIVE_UNAUTH_RE.test(combined)) {
         return { signedIn: false }
       }
       if (statusOutcome.exitCode === 2 || LOGIN_STATUS_UNSUPPORTED_RE.test(combined)) {
