@@ -13,6 +13,7 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { hasVerifiedIsolatedSignIn, isolationArgsForAccount } from '../accounts/isolation.js'
 import type { ResolvedAccount } from '../accounts/types.js'
+import { AGY_ABORTED_CODE, withAbort } from '../core/abort.js'
 import type { AgentLinkHandlers } from '../protocol/agent-link.js'
 import {
   AGY_CLIENT_CAPABILITIES,
@@ -23,7 +24,6 @@ import {
   launchAcpAgent,
 } from '../protocol/agent-link.js'
 import type { AntigravityHostConfig } from '../settings.js'
-import { AGY_ABORTED_CODE, withAbort } from './abort.js'
 import type { RuntimeDirectory } from './binary.js'
 import {
   AGY_BINARY_ERROR,

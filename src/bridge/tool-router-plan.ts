@@ -12,7 +12,7 @@
  *    并为留下的核心直出工具重新放宽描述阶梯。
  */
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
-import { isRecord } from '../core/guards.js'
+import { isRecord, utf8Bytes } from '../core/guards.js'
 import { sanitizeToolSchema } from './tool-schema.js'
 
 export const BRIDGE_ROUTER_TOOL_NAME = 'dsh_call_tool'
@@ -102,10 +102,6 @@ export interface ExposedToolsPlan {
   readonly estimatedAgyBytes: number
   readonly estimatedAgyTokens: number
   readonly compacted: boolean
-}
-
-function utf8Bytes(text: string): number {
-  return Buffer.byteLength(text, 'utf8')
 }
 
 /** `agy` customization 预算的精确 token 计费公式：`ceil(UTF-8 bytes / 3)`。 */

@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BridgeParkedCall, OtelUsageSample } from '../src/bridge/mcp-bridge.js'
 import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
 import { OTEL_AUTH_HEADER, OTEL_MAX_BODY_BYTES, OTEL_TRACES_PATH } from '../src/bridge/otel-receiver.js'
-import { parsePermissionHandoff } from '../src/session/permission.js'
 import {
   BRIDGE_ROUTER_TOOL_NAME,
   MCP_TOOL_OVERHEAD_BYTES,
@@ -17,7 +16,8 @@ import {
   planExposedTools,
   renderToolSignature,
   renderToolSignatures,
-} from '../src/session/tool-args.js'
+} from '../src/bridge/tool-args.js'
+import { parsePermissionHandoff } from '../src/session/permission.js'
 
 const READ_TOOL: ToolSchema = {
   name: 'read_note',
@@ -68,9 +68,10 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     const callA = clientA.callTool({ name: 'read_note', arguments: { file_path: 'a.txt' } })
     const callB = clientB.callTool({ name: 'read_note', arguments: { file_path: 'b.txt' } })
 
-    await new Promise((r) => setTimeout(r, 30))
-    expect(parkedA).toHaveLength(1)
-    expect(parkedB).toHaveLength(1)
+    await vi.waitFor(() => {
+      expect(parkedA).toHaveLength(1)
+      expect(parkedB).toHaveLength(1)
+    })
     expect(parkedA[0]!.arguments).toContain('a.txt')
     expect(parkedB[0]!.arguments).toContain('b.txt')
 

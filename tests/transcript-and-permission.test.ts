@@ -7,7 +7,6 @@ import { join } from 'node:path'
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it } from 'vitest'
-import { isDirectUserRequest as isDirectFromShim } from '../src/session/message-source.js'
 import {
   describePermissionRequest,
   extractAutoReviewMeta,
@@ -68,8 +67,6 @@ function makePermRequest(overrides: Partial<RequestPermissionRequest> = {}): Req
 
 describe('transcript & prompt-blocks', () => {
   it('distinguishes direct user requests (user/goal/schedule/im/webhook) from host notifications and non-user roles', () => {
-    expect(isDirectFromShim).toBe(isDirectUserRequest)
-
     const directKinds = [undefined, 'user', 'goal', 'schedule', 'im', 'webhook'] as const
     for (const kind of directKinds) {
       const msg = {

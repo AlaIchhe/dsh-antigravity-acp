@@ -635,11 +635,17 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
           description: 'Within each group, models share a weekly limit and a 5-hour limit.',
           groups: [
             {
-              group_id: 'grp_gemini',
-              display_name: 'Gemini Models',
+              id: 'grp_gemini',
+              name: 'Gemini Models',
               models: ['gemini-4-neon'],
               buckets: [
-                { id: 'gemini-5h', window: '5h', remaining_fraction: 0.75, disabled: false },
+                {
+                  id: 'gemini-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.75,
+                  disabled: false,
+                },
                 {
                   id: 'gemini-weekly',
                   window: 'weekly',

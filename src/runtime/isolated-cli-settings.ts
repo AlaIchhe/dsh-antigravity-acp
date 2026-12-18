@@ -159,7 +159,7 @@ export async function ensureIsolatedCliSettings(
 const CLI_DIR_FLAG_NAMES = {
   geminiDir: ['--gemini-dir', '--gemini_dir'],
   appDataDir: ['--app-data-dir', '--app_data_dir'],
-  cliDirName: ['--cli_dir_name', '--cli-dir-name'],
+  cliDirName: ['--cli_dir_name'],
 } as const
 
 /**

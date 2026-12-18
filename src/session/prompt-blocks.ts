@@ -6,7 +6,10 @@ import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh
 import type { ContentBlock as DshContentBlock, ImageBlock, RequestMessage } from '@deepseek-ai/dsh-llm'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { withAbort } from '../runtime/abort.js'
+import { withAbort } from '../core/abort.js'
+import { utf8Bytes } from '../core/guards.js'
+
+export { utf8Bytes }
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
 const MESSAGE_OPEN_SUFFIX = '">'
@@ -32,10 +35,6 @@ export interface ImageContentOptions {
 
 export function textBlock(text: string): ContentBlock {
   return { type: 'text', text }
-}
-
-export function utf8Bytes(text: string): number {
-  return Buffer.byteLength(text, 'utf8')
 }
 
 export function encodeMessage(message: RequestMessage): string {

@@ -8,6 +8,17 @@ import { join } from 'node:path'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import {
+  agyTokens,
+  BRIDGE_ROUTER_TOOL_NAME,
+  buildRouterToolSchema,
+  cutUtf8Text,
+  MCP_TOOL_MAX_SHORT_NAME_LEN,
+  MIN_TEXT_BYTES,
+  planExposedTools,
+  requiresRouterForNameSafety,
+} from '../src/bridge/tool-args.js'
+import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/bridge/tool-schema.js'
+import {
   classifyAgyAccountRefusal,
   cleanAgyConversationIds,
   extractVerificationUrl,
@@ -17,17 +28,6 @@ import {
 } from '../src/runtime/agy-cli.js'
 import { extractAntigravityTierName } from '../src/session/adapter.js'
 import { extractAutoReviewMeta, matchOffloadedMediaRead, stripFileScheme } from '../src/session/permission.js'
-import {
-  agyTokens,
-  BRIDGE_ROUTER_TOOL_NAME,
-  buildRouterToolSchema,
-  cutUtf8Text,
-  MCP_TOOL_MAX_SHORT_NAME_LEN,
-  MIN_TEXT_BYTES,
-  planExposedTools,
-  requiresRouterForNameSafety,
-} from '../src/session/tool-args.js'
-import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/session/tool-schema.js'
 import { buildToolResultContent, OFFLOADED_MEDIA_HINT_TEXT } from '../src/session/transcript.js'
 import {
   AGY_TURN_ERROR,

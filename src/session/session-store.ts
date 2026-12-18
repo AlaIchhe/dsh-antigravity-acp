@@ -6,7 +6,7 @@
  *   避免跨账号把旧账号的 sessionId 拿去新账号 `session/resume`；
  * - 方案 A 下进程内只有一个共享 `SessionCoordinator`，彻底移除跨 worker 的 `symbol`
  *   所有权/claim/unclaim 复杂度；
- * - 复用 `atomic-json.ts` 统一原子写。
+ * - 复用 `atomic-fs.ts` 统一原子写。
  */
 import { mkdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'

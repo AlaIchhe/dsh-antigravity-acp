@@ -70,8 +70,13 @@
     "test:unit": "AGY_REAL_ACP=0 vitest run --exclude 'tests/real-*.test.ts' --exclude 'tests/integration-real-agent.test.ts'",
     "test:fast": "npm run test:unit",
     "test:real": "AGY_REAL_ACP=1 vitest run tests/real-session-core.test.ts",
+    "contract:sync": "node scripts/sync-agy-contract-fixtures.mjs",
+    "check:baseline": "node scripts/check-contract-baseline.mjs",
+    "check:contract": "npm run check:baseline && vitest run tests/contract-gate.test.ts tests/contract-live.test.ts",
+    "check:contract:live": "AGY_REQUIRE_LIVE_CONTRACT=1 vitest run tests/contract-live.test.ts",
     "build": "npm run clean && tsc -p tsconfig.build.json && node scripts/build-client.mjs",
-    "check": "npm run lint && npm run typecheck && npm run build && npm run test:unit",
+    "check": "npm run check:baseline && npm run lint && npm run typecheck && npm run build && npm run test:unit",
+    "check:refactor": "AGY_CONTRACT_LOCK_BASE=HEAD npm run check",
     "prepublishOnly": "node -e \"if (process.env.GITHUB_ACTIONS !== 'true' && process.env.ALLOW_LOCAL_PUBLISH !== '1') { console.error('Refusing local npm publish: push a v* git tag to let .github/workflows/publish.yml publish with provenance (or set ALLOW_LOCAL_PUBLISH=1 to override).'); process.exit(1); }\""
   },
   "peerDependencies": {

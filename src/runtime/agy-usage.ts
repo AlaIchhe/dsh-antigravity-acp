@@ -108,7 +108,7 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
       const reset = firstString(b.reset_time)
       return {
         ...(bucketId ? { id: bucketId } : {}),
-        name: firstString(b.display_name) ?? firstString(b.name) ?? '额度',
+        name: firstString(b.name) ?? '额度',
         ...(desc ? { description: desc } : {}),
         ...(win ? { window: win } : {}),
         ...(fraction !== undefined ? { remainingFraction: fraction } : {}),
@@ -118,12 +118,12 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
         disabled: b.disabled === true,
       }
     })
-    const id = firstString(g.group_id) ?? firstString(g.id)
+    const id = firstString(g.id)
     const desc = firstString(g.description)
-    const models = stringArray(g.models) ?? stringArray(g.model_ids)
+    const models = stringArray(g.models)
     return {
       ...(id ? { id } : {}),
-      name: firstString(g.display_name) ?? firstString(g.name) ?? '额度',
+      name: firstString(g.name) ?? '额度',
       ...(desc ? { description: desc } : {}),
       ...(models ? { models } : {}),
       buckets,

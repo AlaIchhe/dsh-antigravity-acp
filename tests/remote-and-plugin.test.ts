@@ -451,9 +451,9 @@ describe('AntigravityRemoteService & plugin composition root', () => {
             plan_name: plan,
             groups: [
               {
-                display_name: 'Gemini',
+                name: 'Gemini',
                 models: ['gemini-4-neon'],
-                buckets: [{ display_name: '5h', window: '5h', remaining_fraction: pct / 100 }],
+                buckets: [{ name: '5h', window: '5h', remaining_fraction: pct / 100 }],
               },
             ],
           },
@@ -835,8 +835,8 @@ describe('AntigravityRemoteService & plugin composition root', () => {
           plan_name: 'Google AI Pro',
           groups: [
             {
-              display_name: 'Gemini Models',
-              buckets: [{ display_name: '5h', window: '5h', remaining_fraction: 0.8 }],
+              name: 'Gemini Models',
+              buckets: [{ name: '5h', window: '5h', remaining_fraction: 0.8 }],
             },
           ],
         },

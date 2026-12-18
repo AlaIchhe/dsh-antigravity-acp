@@ -8,8 +8,9 @@
  * - `pendingCancels`：取消后等待 agent 确认停止的宽限追踪与超时强回收；
  * - `streamsByLink`：按 `AgentLink` 精确计数活跃流，判断链路是否空闲或存在并发兄弟回合。
  */
+
+import { withAbort } from '../core/abort.js'
 import type { AgentLink } from '../protocol/agent-link.js'
-import { withAbort } from '../runtime/abort.js'
 import type { ContinuationState } from './session-reuse.js'
 import type { PromptTurn } from './turn-runner.js'
 
