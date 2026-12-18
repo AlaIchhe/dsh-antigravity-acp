@@ -4,6 +4,17 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.3.1 · 2026-12-18（接入 `agy 1.6.0` 契约门禁基线与冗余防御性代码清理）
+
+- **契约门禁：接入离线机械契约门禁与零 token 真机活体契约门禁，并同步 `agy 1.6.0` 签名契约快照**（[scripts/check-contract-baseline.mjs](../scripts/check-contract-baseline.mjs)、[scripts/sync-agy-contract-fixtures.mjs](../scripts/sync-agy-contract-fixtures.mjs)、[tests/contract-gate.test.ts](../tests/contract-gate.test.ts)、[tests/contract-live.test.ts](../tests/contract-live.test.ts)、[docs/claims.md](../docs/claims.md) #69）：
+  - 在 `npm run check` 前置强制校验 `agy-contract-snapshot.json` 的 SHA-256 完整性与本机基线同步度，并机械拦截未在真实 `agy` 二进制与 `--help` 中证实的 CLI 子命令、flag、环境变量、OTel 属性与 L1/L3 错层 mock。
+  - 完成 `agy 1.6.0` 全面兼容验证（ACP 协议与关键执行器函数零破坏性变更，新增 `sharedServer` 不影响 `agy acp` 嵌入式 LS），同步更新契约快照并加固 `slash-model.json` 瞬时异常时的零 token 实时补采回退。
+- **清理：移除历史兼容重导出 shim 与错层防御性兜底代码**（[src/runtime/agy-usage.ts](../src/runtime/agy-usage.ts)、[src/runtime/isolated-cli-settings.ts](../src/runtime/isolated-cli-settings.ts)、[src/bridge/tool-router-plan.ts](../src/bridge/tool-router-plan.ts)、[src/session/prompt-blocks.ts](../src/session/prompt-blocks.ts)）：
+  - 删除 5 个不再需要的内部兼容重导出 shim 文件（`src/runtime/abort.ts`、`src/storage/atomic-json.ts`、`src/session/tool-schema.ts`、`src/session/tool-args.ts`、`src/session/message-source.ts`），全仓导入直指权威模块。
+  - 清理 `parseAgyUsage()` 中混入 L1 proto 的错层兜底字段（`display_name` / `group_id` / `model_ids`）及陈旧测试夹具，移除 `agy acp --help` 中不存在的 `--cli-dir-name` 假别名。
+  - 统一复用 `src/core/guards.ts` 的 `utf8Bytes`，并将并发桥测试中的固定 30ms 休眠替换为 `vi.waitFor`。
+- **验证**：`npm run check`（含离线 + 零 token 活体契约门禁）与 `CI=true npm run check` 全绿（24 个测试文件，308 passed / 4 skipped）。
+
 ## 2.3.0 · 2026-12-17（适配 `agy 1.5.32` 自动压缩覆盖与分模型上下文上限、系统账号瞬时探测保态）
 
 - **新功能：适配 `agy 1.5.32+` 自动压缩覆盖并按模型族精确释放有效上下文上限**（[src/runtime/process-env.ts](../src/runtime/process-env.ts)、[src/protocol/acp-types.ts](../src/protocol/acp-types.ts)、[src/protocol/agent-stream.ts](../src/protocol/agent-stream.ts)、[src/session/catalog-store.ts](../src/session/catalog-store.ts)、[docs/claims.md](../docs/claims.md) #68）：
