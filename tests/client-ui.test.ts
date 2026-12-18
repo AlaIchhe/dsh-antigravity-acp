@@ -578,4 +578,97 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
       await mounted.unmount()
     }
   })
+
+  it('Client quota API uses mode=swr, retries transient HTTP 502 transparently, receives watchEvents quota-updated push, and preserves valid cache on silent background 502', async () => {
+    const settings = createFakeSettingsRemote({ showComposerQuota: true })
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const seenRequests: Array<Record<string, unknown>> = []
+    let readAttempt = 0
+    let pushEvent!: (ev: unknown) => void
+
+    const face = {
+      readQuota: async (req?: Record<string, unknown>) => {
+        seenRequests.push(req ?? {})
+        readAttempt += 1
+        // 1st attempt simulates proxy HTTP 502 -> client transparently retries
+        if (readAttempt === 1) {
+          throw new Error('transport failure for /api/antigravity/readQuota: HTTP 502')
+        }
+        // 2nd attempt succeeds immediately with non-blocking SWR loading state
+        if (readAttempt === 2) {
+          return {
+            status: 'loading',
+            accountId: 'acc-1',
+            updatedAt: '2026-12-18T00:00:00Z',
+            groups: [],
+            refreshing: true,
+          }
+        }
+        // Later silent background poll fails persistently with HTTP 502
+        throw new Error('transport failure for /api/antigravity/readQuota: HTTP 502')
+      },
+      async *watchEvents(signal?: AbortSignal) {
+        while (!signal?.aborted) {
+          const next = await new Promise<unknown>((resolve) => {
+            pushEvent = resolve
+            signal?.addEventListener('abort', () => resolve(undefined), { once: true })
+          })
+          if (signal?.aborted || next === undefined) break
+          yield next
+        }
+      },
+      listModels: async () => ({ status: 'ok', models: [] }),
+      listAccounts: async () => makeAccounts(),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+    }
+
+    const api = createAntigravityClientApi({
+      remote: settings.remote,
+      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+    })
+    const stopStream = api.startEventStream()
+
+    const mounted = await mountInDom(
+      React.createElement(UiProvider, null, React.createElement(AgYQuotaPill, { store, api, remote: settings.remote })),
+    )
+    try {
+      // Wait inside act() via mounted.flush() for 1st HTTP 502 retry -> SWR returns loading state (no red error!)
+      for (let i = 0; i < 12 && seenRequests.length < 2; i += 1) {
+        await mounted.flush(80)
+      }
+      await mounted.flush(40)
+      expect(seenRequests.length).toBeGreaterThanOrEqual(2)
+      expect(seenRequests[0]?.mode).toBe('swr')
+      expect(mounted.container.textContent).toContain('读取中')
+
+      // Host pushes real quota via watchEvents -> pill updates immediately to 74%
+      pushEvent({
+        kind: 'quota-updated',
+        accountId: 'acc-1',
+        snapshot: makeQuota({
+          accountId: 'acc-1',
+          refreshing: false,
+          stale: false,
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [{ name: '5h', window: '5h', remainingPct: 74, disabled: false }],
+            },
+          ],
+        }),
+        timestamp: Date.now(),
+      })
+      await mounted.flush(40)
+      expect(mounted.container.textContent).toContain('74%')
+
+      // Trigger a silent background refresh that persistently hits HTTP 502: must NOT turn pill into error!
+      await expect(api.readCurrentQuota({ force: false })).rejects.toThrow(/HTTP 502/)
+      await mounted.flush(20)
+      expect(mounted.container.textContent).toContain('74%')
+      expect(mounted.container.textContent).not.toContain('读取失败')
+    } finally {
+      stopStream()
+      await mounted.unmount()
+    }
+  })
 })

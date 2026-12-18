@@ -137,6 +137,35 @@ describe('v1.0 settings schema & shared contracts', () => {
         groups: [{ name: 'Gemini', buckets: [{ name: '5h', remainingPct: 80, disabled: false }] }],
       }),
     ).toMatchObject({ status: 'ok' })
+    expect(parseReadQuotaRequest({ force: true, mode: 'swr', accountId: 'acc-1' })).toEqual({
+      force: true,
+      mode: 'swr',
+      accountId: 'acc-1',
+    })
+    expect(() => parseReadQuotaRequest({ mode: 'bogus' })).toThrow(TypeError)
+    expect(
+      parseQuotaSnapshot({
+        status: 'loading',
+        accountId: 'acc-1',
+        updatedAt: '2026-12-18T00:00:00Z',
+        groups: [],
+        stale: true,
+        refreshing: true,
+      }),
+    ).toMatchObject({ status: 'loading', accountId: 'acc-1', stale: true, refreshing: true })
+    expect(
+      parseAntigravityEvent({
+        kind: 'quota-updated',
+        accountId: 'acc-1',
+        snapshot: {
+          status: 'ok',
+          accountId: 'acc-1',
+          updatedAt: '2026-12-18T00:00:00Z',
+          groups: [{ name: 'Gemini', buckets: [{ name: '5h', remainingPct: 90, disabled: false }] }],
+        },
+        timestamp: 1234,
+      }),
+    ).toMatchObject({ kind: 'quota-updated', accountId: 'acc-1', snapshot: { status: 'ok' } })
     expect(() =>
       parseQuotaSnapshot({
         status: 'ok',

@@ -40,6 +40,18 @@ export interface ToolsListedDiagnostic {
   readonly compacted: boolean
 }
 
+export interface ScopeBridgeDiagnostic {
+  readonly owner: string
+  readonly valid: boolean
+  readonly generation: number
+  readonly toolsVersion: number
+  readonly lastListedVersion: number | undefined
+  readonly sessionCount: number
+  readonly httpRequests: number
+  readonly lastHttpStatus: number | undefined
+  readonly lastHttpMethod: string | undefined
+}
+
 export interface McpToolBridgeOptions {
   port?: number
   token?: string

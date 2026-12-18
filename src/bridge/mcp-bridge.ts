@@ -18,7 +18,13 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { BridgeScope, HttpChannel } from './mcp-scope.js'
 import { BridgeScopeManager, DEFAULT_SCOPE_OWNER } from './mcp-scope.js'
-import type { BridgeParkedCall, BridgeToolResult, McpToolBridgeOptions, ToolsListedDiagnostic } from './mcp-types.js'
+import type {
+  BridgeParkedCall,
+  BridgeToolResult,
+  McpToolBridgeOptions,
+  ScopeBridgeDiagnostic,
+  ToolsListedDiagnostic,
+} from './mcp-types.js'
 import {
   AGY_BRIDGE_ERROR,
   BRIDGE_AUTH_HEADER,
@@ -41,6 +47,7 @@ export type {
   McpToolBridgeOptions,
   OtelBridgeConfig,
   OtelUsageSample,
+  ScopeBridgeDiagnostic,
   ToolsListedDiagnostic,
 }
 export { AGY_BRIDGE_ERROR, BRIDGE_AUTH_HEADER, BRIDGE_MCP_SERVER_NAME, BRIDGE_SESSION_HEADER, matchesBridgeToken }
@@ -135,6 +142,16 @@ export class McpToolBridge implements AsyncDisposable {
 
   hasScope(owner: string): boolean {
     return this.#scopes.hasScope(owner)
+  }
+
+  /** 检查指定作用域当前工具目录是否已被上游 MCP 客户端成功拉取（`tools/list`）。 */
+  hasListedCurrentTools(owner = DEFAULT_SCOPE_OWNER): boolean {
+    return this.#scopes.hasListedCurrentTools(owner)
+  }
+
+  /** 返回指定作用域的桥接连接与 HTTP 观测快照（供预载未就绪告警排障）。 */
+  scopeDiagnostics(owner = DEFAULT_SCOPE_OWNER): ScopeBridgeDiagnostic | undefined {
+    return this.#scopes.scopeDiagnostics(owner)
   }
 
   /** 为新 ACP 会话准备隔离作用域：轮换该 owner 的 token 与代次，绝不影响其他并发对话。 */
@@ -330,6 +347,12 @@ export class McpToolBridge implements AsyncDisposable {
     }
     const scope = this.#scopes.resolveScopeByAuth(req.headers[BRIDGE_AUTH_HEADER])
     if (!scope) {
+      this.#onError?.(
+        'HTTP 401 鉴权拒绝',
+        new Error(
+          `method=${req.method ?? '?'} hasAuth=${Boolean(req.headers[BRIDGE_AUTH_HEADER])} hasSession=${Boolean(req.headers[BRIDGE_SESSION_HEADER])}`,
+        ),
+      )
       writeJsonRpcError(res, 401, AGY_BRIDGE_ERROR.UNAUTHORIZED)
       return
     }
@@ -338,12 +361,22 @@ export class McpToolBridge implements AsyncDisposable {
     if (typeof sessionId === 'string' && sessionId.length > 0) {
       channel = scope.sessions.get(sessionId)
       if (!channel) {
+        this.#scopes.recordScopeHttp(scope, req.method, 404)
+        this.#onError?.(
+          'HTTP 404 未知 MCP 会话',
+          new Error(`owner=${scope.owner} method=${req.method ?? '?'} sessionId=${sessionId.slice(0, 12)}`),
+        )
         writeJsonRpcError(res, 404, `${AGY_BRIDGE_ERROR.UNKNOWN_SESSION}: 未知的 MCP 会话`)
         return
       }
     } else {
       channel = await this.#createHttpChannel(scope)
       if (this.#closed || !scope.valid || channel.generation !== scope.generation) {
+        this.#scopes.recordScopeHttp(scope, req.method, 401)
+        this.#onError?.(
+          'HTTP 401 通道初始化期间作用域已失效',
+          new Error(`owner=${scope.owner} method=${req.method ?? '?'} closed=${this.#closed}`),
+        )
         await this.#closeChannelQuietly(channel)
         writeJsonRpcError(res, 401, this.#closed ? AGY_BRIDGE_ERROR.CLOSED : AGY_BRIDGE_ERROR.UNAUTHORIZED)
         return
@@ -373,12 +406,20 @@ export class McpToolBridge implements AsyncDisposable {
     }
     try {
       await channel.transport.handleRequest(req, res)
+      this.#scopes.recordScopeHttp(scope, req.method, res.statusCode)
+      if (res.statusCode >= 400) {
+        this.#onError?.(
+          `HTTP ${res.statusCode} MCP 请求异常`,
+          new Error(`owner=${scope.owner} method=${req.method ?? '?'} status=${res.statusCode}`),
+        )
+      }
     } catch (error) {
       this.#onError?.('MCP transport 处理失败', error)
       if (!res.headersSent) {
         res.statusCode = 500
         res.end()
       }
+      this.#scopes.recordScopeHttp(scope, req.method, res.statusCode || 500)
     } finally {
       const stale = this.#closed || !scope.valid || channel.generation !== scope.generation
       if (stale) {

@@ -52,7 +52,7 @@ dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@<插件
 ### 对话与工具权限
 
 - **进程复用**：`AcpRuntimeManager` 按账号及其登录版本复用常驻 `agy acp` 进程。多个对话通过 ACP 会话 ID 区分，切换账号或重新登录后旧进程会被回收。
-- **工具桥**：`McpToolBridge` 在本机回环地址提供 MCP 服务。每个对话使用独立的 Bearer token、工具目录、挂起队列和监听器。桥接的工具调用由 DSH 按当前审批和沙箱策略处理。工具目录变化时可在活跃响应流中发送 `notifications/tools/list_changed`。
+- **工具桥**：`McpToolBridge` 在本机回环地址提供 MCP 服务。每个对话使用独立的 Bearer token、工具目录、挂起队列和监听器。`session/new` / `resume` / `fork` 返回后会校验上游已完成 `tools/list` 预载，未命中时自动轮换凭证同链路重试或退位冷启，避免 0 工具空跑。桥接的工具调用由 DSH 按当前审批和沙箱策略处理，工具目录变化时可在活跃响应流中发送 `notifications/tools/list_changed`。
 - **托管 Agent**：默认在插件缓存目录生成 `dsh-bridge`，通过 `--add-dir` 和 `--agent` 加载，减少原生工具与 DSH 工具的冲突。原生 `read_file` 用于回读 CLI 落盘的工具图片，读取请求受权限钩子和路径校验限制。显式指定其他 `--agent` 或 CLI 设置目录会改变这些默认行为。
 - **超时**：`promptTimeoutMs` 衡量无活动时长，不是整轮对话的总耗时。收到进度、权限询问或工具交互时重新计时，等待 DSH 执行工具期间暂停计时。
 
@@ -76,7 +76,7 @@ dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@<插件
 
 ## 额度与用量
 
-**套餐额度**来自 `agy usage --json`，由宿主缓存。输入框旁的额度标签根据当前模型匹配额度组，定期刷新；切换模型时可以复用同一份快照。手动刷新失败时可能保留上次成功的数据并展示错误。关闭 `showComposerQuota` 只会关闭该入口及其轮询。
+**套餐额度**来自 `agy usage --json`，由宿主 `QuotaStore` 持久化缓存（`<cacheDir>/quota-snapshots.json`）并后台单飞异步刷新。Web 客户端默认以 `mode: 'swr'` 毫秒级非阻塞读取快照，后台刷新完成后经 `watchEvents` 实时推送 `quota-updated` 至全部标签页（避免长阻塞 HTTP 请求在反向代理下触发 502），并对瞬态传输故障提供短退避重试与无闪烁保态。输入框旁的额度标签根据当前模型匹配额度组，切换模型时复用同一份快照；关闭 `showComposerQuota` 只会关闭该入口及其轮询。
 
 **会话用量**是另一组数据。`usage_update.used` 表示上下文占用，不是累计计费量。多步工具回合中，插件用本地 OTel 样本校准分步估算，并在回合结束时与 `PromptResponse.usage` 对账。
 

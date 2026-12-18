@@ -7,7 +7,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import { isRecord } from '../core/guards.js'
-import type { BridgeParkedCall, BridgeToolResult, ToolsListedDiagnostic } from './mcp-types.js'
+import type { BridgeParkedCall, BridgeToolResult, ScopeBridgeDiagnostic, ToolsListedDiagnostic } from './mcp-types.js'
 import { AGY_BRIDGE_ERROR, BRIDGE_MCP_SERVER_NAME, matchesBridgeToken } from './mcp-types.js'
 import type { ExposedToolsPlan } from './tool-args.js'
 import {
@@ -51,6 +51,9 @@ export interface BridgeScope {
   toolsVersion: number
   lastListedVersion: number | undefined
   lastNotifiedVersion: number | undefined
+  httpRequests: number
+  lastHttpStatus: number | undefined
+  lastHttpMethod: string | undefined
   readonly sessions: Map<string, HttpChannel>
   readonly pending: Map<string, PendingEntry>
   readonly listeners: Set<(call: BridgeParkedCall) => void>
@@ -123,6 +126,9 @@ export class BridgeScopeManager {
       toolsVersion: 0,
       lastListedVersion: undefined,
       lastNotifiedVersion: undefined,
+      httpRequests: 0,
+      lastHttpStatus: undefined,
+      lastHttpMethod: undefined,
       sessions: new Map(),
       pending: new Map(),
       listeners: new Set(),
@@ -134,6 +140,35 @@ export class BridgeScopeManager {
 
   hasScope(owner: string): boolean {
     return this.#scopes.get(owner)?.valid === true
+  }
+
+  /** 检查当前有效作用域是否已完成最新工具目录的 `tools/list` 拉取。 */
+  hasListedCurrentTools(owner = DEFAULT_SCOPE_OWNER): boolean {
+    const scope = this.#scopes.get(owner)
+    return Boolean(scope?.valid && scope.lastListedVersion === scope.toolsVersion)
+  }
+
+  /** 记录作用域侧 HTTP 请求观测结果，供预载就绪门禁与异常诊断使用。 */
+  recordScopeHttp(scope: BridgeScope, method: string | undefined, status: number): void {
+    scope.httpRequests += 1
+    scope.lastHttpStatus = status
+    scope.lastHttpMethod = method
+  }
+
+  scopeDiagnostics(owner = DEFAULT_SCOPE_OWNER): ScopeBridgeDiagnostic | undefined {
+    const scope = this.#scopes.get(owner)
+    if (!scope) return undefined
+    return {
+      owner: scope.owner,
+      valid: scope.valid,
+      generation: scope.generation,
+      toolsVersion: scope.toolsVersion,
+      lastListedVersion: scope.lastListedVersion,
+      sessionCount: scope.sessions.size,
+      httpRequests: scope.httpRequests,
+      lastHttpStatus: scope.lastHttpStatus,
+      lastHttpMethod: scope.lastHttpMethod,
+    }
   }
 
   tokenFor(owner = DEFAULT_SCOPE_OWNER): string {
@@ -176,6 +211,9 @@ export class BridgeScopeManager {
       existing.valid = true
       existing.lastListedVersion = undefined
       existing.lastNotifiedVersion = undefined
+      existing.httpRequests = 0
+      existing.lastHttpStatus = undefined
+      existing.lastHttpMethod = undefined
       this.#updateScopeTools(existing, tools, false)
       this.#detachScopeChannels(existing)
       this.#touchScope(existing)
@@ -207,6 +245,9 @@ export class BridgeScopeManager {
     scope.toolsFingerprint = ''
     scope.lastListedVersion = undefined
     scope.lastNotifiedVersion = undefined
+    scope.httpRequests = 0
+    scope.lastHttpStatus = undefined
+    scope.lastHttpMethod = undefined
     this.cancelPending(reason, owner)
     this.#detachScopeChannels(scope)
   }
@@ -224,6 +265,9 @@ export class BridgeScopeManager {
     scope.toolsFingerprint = ''
     scope.lastListedVersion = undefined
     scope.lastNotifiedVersion = undefined
+    scope.httpRequests = 0
+    scope.lastHttpStatus = undefined
+    scope.lastHttpMethod = undefined
     scope.listeners.clear()
     this.cancelPending('对话作用域已释放', owner)
     this.#detachScopeChannels(scope)

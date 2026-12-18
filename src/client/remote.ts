@@ -80,6 +80,10 @@ export interface AntigravityClientApi {
   subscribeHostEvents(listener: (event: AntigravityEvent) => void): () => void
   /** 启动 Host `watchEvents` 流订阅（自动重连，Host/mock 未提供流时优雅静默降级）。 */
   startEventStream(): () => void
+  /** 当前 `watchEvents` 实时事件流是否处于已连接状态。 */
+  isEventStreamConnected?(): boolean
+  /** 订阅 `watchEvents` 断线重连成功事件（供 UI 在宿主重启恢复后静默重同步 SWR 快照）。 */
+  subscribeStreamReconnected?(listener: () => void): () => void
   getComposerQuotaVisible(): boolean | undefined
   setComposerQuotaVisible(visible: boolean): void
   subscribeComposerQuotaVisible(listener: (visible: boolean) => void): () => void
@@ -101,6 +105,14 @@ const FACE_WAIT_MS = 20_000
 const FACE_POLL_MS = 80
 const CALL_TIMEOUT_MS = 35_000
 const STREAM_RECONNECT_MS = 3_000
+const TRANSIENT_TRANSPORT_RE = /\bHTTP\s*(?:502|503|504)\b|transport failure|failed to fetch|networkerror|load failed/i
+const READ_RETRY_DELAYS_MS = [350, 1_100] as const
+
+/** 判断错误是否属于网关/代理瞬态传输故障（如宿主短暂重启导致的 HTTP 502/503/504）。 */
+export function isTransientTransportError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return TRANSIENT_TRANSPORT_RE.test(message)
+}
 
 function readRemoteFace(ctx: ClientContextLike): AntigravityRawRemoteFace | undefined {
   const viaGet = ctx.get?.(`remote.${REMOTE_SERVICE_NAME}`) as AntigravityRawRemoteFace | undefined
@@ -141,11 +153,13 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   const accountListeners = new Set<() => void>()
   const hostEventListeners = new Set<(event: AntigravityEvent) => void>()
   const composerQuotaListeners = new Set<(visible: boolean) => void>()
+  const reconnectListeners = new Set<() => void>()
 
   let composerQuotaVisible: boolean | undefined
   let currentQuotaCache: QuotaSnapshot | null = null
   const accountQuotaCache = new Map<string, QuotaSnapshot>()
   let activeAccountIdCache: string | null = null
+  let streamConnected = false
   let accountsEpoch = 0
   let mutationEpoch = 0
   let globalQuotaEpoch = 0
@@ -181,8 +195,19 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     for (const listener of quotaListeners) listener(snapshot)
   }
 
+  const notifyCurrentQuota = (snapshot: QuotaSnapshot): void => {
+    for (const listener of quotaListeners) listener(snapshot)
+  }
+
   const emitAccountQuota = (accountId: string, snapshot: QuotaSnapshot): void => {
     accountQuotaCache.set(accountId, snapshot)
+    const set = accountQuotaListeners.get(accountId)
+    if (set) {
+      for (const listener of set) listener(snapshot)
+    }
+  }
+
+  const notifyAccountQuota = (accountId: string, snapshot: QuotaSnapshot): void => {
     const set = accountQuotaListeners.get(accountId)
     if (set) {
       for (const listener of set) listener(snapshot)
@@ -231,6 +256,26 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     )
   }
 
+  /** 幂等读操作专用：遭遇 HTTP 502/503/504 等瞬态传输抖动时短退避自动重试，平滑吸收宿主重启或代理闪断。 */
+  const callRead = async <T>(
+    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown> | undefined,
+    timeoutMs = CALL_TIMEOUT_MS,
+  ): Promise<T> => {
+    let attempt = 0
+    while (true) {
+      try {
+        return await call<T>(invoke, timeoutMs)
+      } catch (error) {
+        if (!isTransientTransportError(error) || attempt >= READ_RETRY_DELAYS_MS.length) {
+          throw error
+        }
+        const delay = READ_RETRY_DELAYS_MS[attempt]!
+        attempt += 1
+        await new Promise((resolve) => setTimeout(resolve, delay))
+      }
+    }
+  }
+
   const handleIncomingHostEvent = (raw: unknown): void => {
     let event: AntigravityEvent
     try {
@@ -248,6 +293,20 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         }
       } else {
         notifyAccountChanged({ invalidate: true })
+      }
+    } else if (event.kind === 'quota-updated' && event.snapshot) {
+      const snapshot = event.snapshot
+      if (event.accountId) {
+        if (snapshot.status === 'ok') emitAccountQuota(event.accountId, snapshot)
+        else notifyAccountQuota(event.accountId, snapshot)
+        if (activeAccountIdCache === event.accountId || activeAccountIdCache === null) {
+          if (snapshot.status === 'ok') emitCurrentQuota(snapshot)
+          else notifyCurrentQuota(snapshot)
+        }
+      } else if (snapshot.status === 'ok') {
+        emitCurrentQuota(snapshot)
+      } else {
+        notifyCurrentQuota(snapshot)
       }
     } else if (event.kind === 'accounts-changed') {
       notifyAccountChanged()
@@ -287,15 +346,23 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const startCurrentEpoch = currentQuotaEpoch
       const startAccountEpoch = activeAtStart ? accountEpochFor(activeAtStart) : 0
       const task = (async () => {
-        const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.(req))
+        const swrReq: ReadQuotaRequest = { ...req, mode: 'swr' }
+        const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota?.(swrReq))
         const stillCurrent =
           startGlobalEpoch === globalQuotaEpoch &&
           startCurrentEpoch === currentQuotaEpoch &&
           (activeAtStart === null || activeAtStart === activeAccountIdCache)
+        if (stillCurrent && snapshot.accountId) {
+          activeAccountIdCache = snapshot.accountId
+        }
+        const effectiveAccountId = snapshot.accountId ?? activeAtStart
         if (snapshot.status === 'ok' && stillCurrent) {
           emitCurrentQuota(snapshot)
-          if (activeAtStart && accountEpochFor(activeAtStart) === startAccountEpoch) {
-            emitAccountQuota(activeAtStart, snapshot)
+          if (
+            effectiveAccountId &&
+            (activeAtStart === null || accountEpochFor(effectiveAccountId) === startAccountEpoch)
+          ) {
+            emitAccountQuota(effectiveAccountId, snapshot)
           }
         }
         return snapshot
@@ -312,7 +379,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const startGlobalEpoch = globalQuotaEpoch
       const startAccountEpoch = accountEpochFor(accountId)
       const task = (async () => {
-        const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.({ accountId, force }))
+        const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota?.({ accountId, force, mode: 'swr' }))
         const stillValid = startGlobalEpoch === globalQuotaEpoch && accountEpochFor(accountId) === startAccountEpoch
         if (snapshot.status === 'ok' && stillValid) {
           emitAccountQuota(accountId, snapshot)
@@ -367,6 +434,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     },
     startEventStream() {
       let stopped = false
+      let hadDisconnect = false
       let controller: AbortController | undefined
       let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -378,14 +446,28 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
             controller = new AbortController()
             const iterable = await face.watchEvents(controller.signal)
             if (!iterable || typeof iterable[Symbol.asyncIterator] !== 'function') return
+            streamConnected = true
+            if (hadDisconnect) {
+              hadDisconnect = false
+              for (const listener of reconnectListeners) {
+                try {
+                  listener()
+                } catch {
+                  // 隔离单个重连监听异常
+                }
+              }
+            }
             for await (const raw of iterable) {
               if (stopped) break
               handleIncomingHostEvent(raw)
             }
           } catch {
             // 流断开或重连退避；前端仍保留按需拉取与低频兜底轮询
+          } finally {
+            streamConnected = false
           }
           if (stopped) return
+          hadDisconnect = true
           await new Promise<void>((resolve) => {
             reconnectTimer = setTimeout(resolve, STREAM_RECONNECT_MS)
           })
@@ -396,8 +478,18 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
 
       return () => {
         stopped = true
+        streamConnected = false
         if (reconnectTimer !== undefined) clearTimeout(reconnectTimer)
         controller?.abort()
+      }
+    },
+    isEventStreamConnected() {
+      return streamConnected
+    },
+    subscribeStreamReconnected(listener) {
+      reconnectListeners.add(listener)
+      return () => {
+        reconnectListeners.delete(listener)
       }
     },
     getComposerQuotaVisible() {
@@ -414,11 +506,11 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         composerQuotaListeners.delete(listener)
       }
     },
-    listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
+    listModels: (force = false) => callRead<ModelsResult>((face) => face.listModels?.({ force })),
     listAccounts() {
       if (inflightListAccounts) return inflightListAccounts
       const startAccountsEpoch = accountsEpoch
-      const task = call<AccountsResult>((face) => face.listAccounts?.())
+      const task = callRead<AccountsResult>((face) => face.listAccounts?.())
         .then((res) => (startAccountsEpoch === accountsEpoch ? observeAccounts(res) : res))
         .finally(() => {
           if (inflightListAccounts === task) inflightListAccounts = undefined
@@ -455,7 +547,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       })
     },
     installCli: () => call<InstallCliResult>((face) => face.installCli?.(), 180_000),
-    getStorageStats: () => call<StorageStatsResult>((face) => face.getStorageStats?.()),
+    getStorageStats: () => callRead<StorageStatsResult>((face) => face.getStorageStats?.()),
     maintainStorage: (action) => call<StorageStatsResult>((face) => face.maintainStorage?.({ action }), 130_000),
   }
 }

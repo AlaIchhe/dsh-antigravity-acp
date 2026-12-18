@@ -827,4 +827,70 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     expect(reentrantCloseRes.isError).toBe(true)
     expect(JSON.stringify(reentrantCloseRes.content)).toContain(AGY_BRIDGE_ERROR.CLOSED)
   })
+
+  it('tracks hasListedCurrentTools and scopeDiagnostics accurately and emits diagnostic errors on 401/404', async () => {
+    const errors: Array<{ context: string; detail: string }> = []
+    const bridge = new McpToolBridge({
+      onError: (context, error) => {
+        errors.push({ context, detail: error instanceof Error ? error.message : String(error) })
+      },
+    })
+    bridges.push(bridge)
+    await bridge.start()
+
+    bridge.beginRound([READ_TOOL], 'conv-diag')
+    expect(bridge.hasListedCurrentTools('conv-diag')).toBe(false)
+    expect(bridge.scopeDiagnostics('conv-diag')).toMatchObject({
+      owner: 'conv-diag',
+      valid: true,
+      lastListedVersion: undefined,
+      httpRequests: 0,
+      sessionCount: 0,
+    })
+
+    // 1. Unauthorized request triggers 401 diagnostic callback
+    const unauthRes = await fetch(bridge.url!, {
+      method: 'POST',
+      headers: { authorization: 'Bearer wrong-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    })
+    expect(unauthRes.status).toBe(401)
+    expect(errors.some((e) => e.context.includes('401'))).toBe(true)
+
+    // 2. Unknown session on valid token triggers 404 diagnostic callback and records scope HTTP status
+    const unknownSessRes = await fetch(bridge.url!, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${bridge.tokenFor('conv-diag')}`,
+        'mcp-session-id': 'non-existent-session',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    })
+    expect(unknownSessRes.status).toBe(404)
+    expect(errors.some((e) => e.context.includes('404'))).toBe(true)
+    expect(bridge.scopeDiagnostics('conv-diag')).toMatchObject({
+      httpRequests: 1,
+      lastHttpMethod: 'POST',
+      lastHttpStatus: 404,
+    })
+
+    // 3. Connect and list tools -> hasListedCurrentTools flips to true
+    const client = await connectClient(bridge.url!, bridge.tokenFor('conv-diag'))
+    expect(bridge.hasListedCurrentTools('conv-diag')).toBe(false)
+    const listed = await client.listTools()
+    expect(listed.tools.some((t) => t.name === 'read_note')).toBe(true)
+    expect(bridge.hasListedCurrentTools('conv-diag')).toBe(true)
+    const readyDiag = bridge.scopeDiagnostics('conv-diag')
+    expect(readyDiag?.lastListedVersion).toBe(readyDiag?.toolsVersion)
+    expect(readyDiag?.sessionCount).toBe(1)
+
+    // 4. Next beginRound resets listing state and HTTP counters
+    bridge.beginRound([READ_TOOL], 'conv-diag')
+    expect(bridge.hasListedCurrentTools('conv-diag')).toBe(false)
+    expect(bridge.scopeDiagnostics('conv-diag')).toMatchObject({
+      lastListedVersion: undefined,
+      httpRequests: 0,
+    })
+  })
 })

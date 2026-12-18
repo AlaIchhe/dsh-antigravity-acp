@@ -6,11 +6,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { createAssistantMessage, createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
-import { AntigravityAcpAdapter } from '../src/session/adapter.js'
+import { AGY_ADAPTER_ERROR, AntigravityAcpAdapter } from '../src/session/adapter.js'
 import {
   AGY_ACP_ARGON_MAX_CONTEXT_WINDOW,
   AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW,
@@ -19,7 +21,13 @@ import {
   defaultContextWindowFor,
   effectiveMaxContextWindowFor,
 } from '../src/session/catalog-store.js'
-import { routeFingerprint } from '../src/session/session-reuse.js'
+import {
+  outputHash,
+  prefixHash,
+  ROUTE_FINGERPRINT_VERSION,
+  reusableSessionKey,
+  routeFingerprint,
+} from '../src/session/session-reuse.js'
 import { createFileSessionStore } from '../src/session/session-store.js'
 import { AGY_TURN_ERROR } from '../src/session/turn-runner.js'
 import { configOptionsFor, type GenerateOptions } from './helpers/session-fixtures.js'
@@ -1656,5 +1664,264 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
     reloaded.clearCliModels()
     const afterClear = await reloaded.listAllModels('antigravity-acp')
     expect(afterClear.map((m) => m.id)).toEqual(['gemini-4-neon', 'new-account-model'])
+  })
+
+  it('MCP preload readiness gate recovers via same-link retry, link retirement cold-start, and aborts with AGY_MCP_PRELOAD_FAILED instead of running 0-tool turns', async () => {
+    const listMcpTools = async (mcpServers: Parameters<AgentLink['newSession']>[0]['mcpServers']): Promise<void> => {
+      const srv = mcpServers[0]
+      if (!srv || !('type' in srv) || srv.type !== 'http') throw new Error('missing http mcp server')
+      const client = new Client({ name: 'test-preload', version: '1.0.0' })
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(srv.url), {
+          requestInit: { headers: Object.fromEntries(srv.headers.map((h) => [h.name, h.value])) },
+        }),
+      )
+      await client.listTools()
+      await client.close()
+    }
+
+    const tool = { name: 'read', description: 'read file', parameters: { type: 'object', properties: {} } }
+
+    // 1. Same-link self-healing: 1st session/new skips tools/list, 2nd on same link succeeds with rotated token
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-mcp-gate-1-'))
+      dirs.push(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const seenTokens: string[] = []
+      const closedSessions: string[] = []
+      const cleanedEphemeral: string[] = []
+      let newCalls = 0
+      let promptCalls = 0
+      let handlers: AgentLinkHandlers | undefined
+
+      const link = {
+        closed: false,
+        initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+        supportsSystemPromptAppend: () => false,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => false,
+        newSession: async (p: Parameters<AgentLink['newSession']>[0]) => {
+          newCalls += 1
+          const srv = p.mcpServers[0]
+          if (srv && 'headers' in srv) seenTokens.push(srv.headers[0]?.value ?? '')
+          if (newCalls === 2) await listMcpTools(p.mcpServers)
+          return { sessionId: `sess-same-${newCalls}`, configOptions: configOptionsFor('gemini-4-neon', 'medium') }
+        },
+        setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'medium') }),
+        setMode: async () => ({}),
+        closeSession: async (sid: string) => {
+          closedSessions.push(sid)
+        },
+        cancel: async () => undefined,
+        prompt: async (p: { sessionId: string }) => {
+          promptCalls += 1
+          handlers?.onSessionUpdate?.({
+            sessionId: p.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+          })
+          return { stopReason: 'end_turn' as const }
+        },
+        close: async () => undefined,
+      } as unknown as AgentLink
+
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        verifyMcpPreload: true,
+        getLink: async (h) => {
+          handlers = h
+          return link
+        },
+        recycleLink: async () => undefined,
+        onEphemeralSessionClosed: (sid) => cleanedEphemeral.push(sid),
+        readSettings: () => ({ idleRecycleMs: 0 }),
+      })
+
+      try {
+        for await (const _chunk of adapter.stream({
+          provider: 'antigravity-acp',
+          model: 'gemini-4-neon',
+          sessionId: 'conv-same-retry' as never,
+          messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+          tools: [tool],
+        })) {
+          // drain
+        }
+        expect(newCalls).toBe(2)
+        expect(promptCalls).toBe(1)
+        expect(seenTokens).toHaveLength(2)
+        expect(seenTokens[0]).not.toBe(seenTokens[1])
+        expect(closedSessions).toEqual(['sess-same-1'])
+        expect(cleanedEphemeral).toEqual(['sess-same-1'])
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 2. Link retirement recovery & terminal AGY_MCP_PRELOAD_FAILED (never runs prompt with 0 tools)
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-mcp-gate-2-'))
+      dirs.push(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      let retiredLinks = 0
+      let promptCalls = 0
+      let linkSeq = 0
+      let activeLink!: AgentLink
+
+      const makeBrokenLink = (id: number): AgentLink =>
+        ({
+          closed: false,
+          initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+          supportsSystemPromptAppend: () => false,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => false,
+          newSession: async () => ({
+            sessionId: `broken-link-${id}`,
+            configOptions: configOptionsFor('gemini-4-neon', 'medium'),
+          }),
+          setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'medium') }),
+          setMode: async () => ({}),
+          closeSession: async () => undefined,
+          cancel: async () => undefined,
+          prompt: async () => {
+            promptCalls += 1
+            return { stopReason: 'end_turn' as const }
+          },
+          close: async () => undefined,
+        }) as unknown as AgentLink
+
+      activeLink = makeBrokenLink(++linkSeq)
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        verifyMcpPreload: true,
+        getLink: async () => activeLink,
+        recycleLink: async () => undefined,
+        retireLink: async (link) => {
+          if (link === activeLink) {
+            retiredLinks += 1
+            activeLink = makeBrokenLink(++linkSeq)
+            return true
+          }
+          return false
+        },
+        readSettings: () => ({ idleRecycleMs: 0 }),
+      })
+
+      try {
+        let caught: unknown
+        try {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            sessionId: 'conv-hard-fail' as never,
+            messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+            tools: [tool],
+          })) {
+            // drain
+          }
+        } catch (err) {
+          caught = err
+        }
+        expect(caught).toBeInstanceOf(LlmError)
+        expect((caught as LlmError).code).toBe(AGY_ADAPTER_ERROR.MCP_PRELOAD_FAILED)
+        expect(retiredLinks).toBe(1)
+        expect(promptCalls).toBe(0)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 3. session/resume MCP preload gate: retries once after closing broken resumed session, succeeds on 2nd resume
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-mcp-gate-3-'))
+      dirs.push(cacheDir)
+      const store = createFileSessionStore(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } })
+      const a1 = createAssistantMessage({
+        content: [{ type: 'text', text: 'reply 1' }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } })
+      const route = routeFingerprint({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+      })
+      const chatKey = reusableSessionKey({ sessionId: 'conv-resume-gate' as never })!
+      store.set(chatKey, {
+        sessionId: 'acp-resumed-1',
+        cwd: '/work',
+        sentCount: 1,
+        sentHash: prefixHash([u1]),
+        outputHash: outputHash(a1.content),
+        routeVersion: ROUTE_FINGERPRINT_VERSION,
+        route,
+        updatedAt: Date.now(),
+      })
+      let resumeCalls = 0
+      let closeCalls = 0
+      let promptCalls = 0
+      let handlers: AgentLinkHandlers | undefined
+
+      const link = {
+        closed: false,
+        initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+        supportsSystemPromptAppend: () => false,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => false,
+        resumeSession: async (p: Parameters<AgentLink['resumeSession']>[0]) => {
+          resumeCalls += 1
+          if (resumeCalls === 2) await listMcpTools(p.mcpServers ?? [])
+          return { sessionId: p.sessionId, configOptions: configOptionsFor('gemini-4-neon', 'medium') }
+        },
+        setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'medium') }),
+        setMode: async () => ({}),
+        closeSession: async () => {
+          closeCalls += 1
+        },
+        cancel: async () => undefined,
+        prompt: async (p: { sessionId: string }) => {
+          promptCalls += 1
+          handlers?.onSessionUpdate?.({
+            sessionId: p.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'resumed ok' } },
+          })
+          return { stopReason: 'end_turn' as const }
+        },
+        close: async () => undefined,
+      } as unknown as AgentLink
+
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        sessionStore: store,
+        verifyMcpPreload: true,
+        getLink: async (h) => {
+          handlers = h
+          return link
+        },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+
+      try {
+        for await (const _chunk of adapter.stream({
+          provider: 'antigravity-acp',
+          model: 'gemini-4-neon',
+          sessionId: 'conv-resume-gate' as never,
+          messages: [u1, a1, u2],
+          tools: [tool],
+        })) {
+          // drain
+        }
+        expect(resumeCalls).toBe(2)
+        expect(closeCalls).toBe(1)
+        expect(promptCalls).toBe(1)
+      } finally {
+        await adapter.dispose()
+        await store.close()
+      }
+    }
   })
 })

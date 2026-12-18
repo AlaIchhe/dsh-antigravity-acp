@@ -267,6 +267,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   registerAntigravityRemote(ctx)
   ctx.plugin(AntigravityRemoteService, {
     accounts,
+    cacheDir,
     readPlanName: (accountId) => accountTierNames.get(accountId),
     resolveCli: () => {
       const cliPath = findCli()

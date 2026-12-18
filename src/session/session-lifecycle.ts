@@ -11,8 +11,8 @@ import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
 import { throwIfAborted } from '../core/abort.js'
 import { AGY_ADAPTER_ERROR } from '../core/errors.js'
 import { isRecord } from '../core/guards.js'
-import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
-import { AGY_LINK_ERROR, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
+import type { AgentLinkHandlers } from '../protocol/agent-link.js'
+import { AGY_LINK_ERROR, AgentLink, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { CatalogStore } from './catalog-store.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, enforceDefaultAgentMode, findModelSelector } from './model-router.js'
 import type { EvaluatedRecord, LiveSession, SessionCoordinator } from './session-coordinator.js'
@@ -60,6 +60,8 @@ export interface SessionLifecycleOptions {
   observeLink: (link: AgentLink) => void
   retireLink?: (link: AgentLink) => Promise<boolean | undefined>
   modelRecoveryCooldownMs?: number
+  /** 是否在 `session/new` / `resume` / `fork` 后校验上游已完成 `tools/list` 预载；默认对真实 `AgentLink` 自动开启。 */
+  verifyMcpPreload?: boolean
   resolveAccount?: () => LifecycleAccountRef | undefined
   onTierObserved?: (tierName: string, account?: LifecycleAccountRef) => void
   onEphemeralSessionClosed?: (sessionId: string, account?: LifecycleAccountRef) => void
@@ -80,6 +82,10 @@ interface RecoveryAttemptContext {
   /** 注册在当前尝试抛出异常时必须先执行的清理逻辑（位于退位/终端错误处理之前）。 */
   onFail(cleanup: () => void): void
 }
+
+type RecoveryStepResult<T> =
+  | { readonly retry: true; readonly avoidCurrentLink?: boolean; readonly countModelAttempt?: boolean }
+  | { readonly retry: false; readonly value: T }
 
 export class SessionLifecycleService {
   readonly #options: SessionLifecycleOptions
@@ -172,6 +178,70 @@ export class SessionLifecycleService {
     }
   }
 
+  #shouldVerifyMcpPreload(link: AgentLink, mcpServers: readonly AcpMcpServer[]): boolean {
+    if (mcpServers.length === 0) return false
+    if (this.#options.verifyMcpPreload !== undefined) return this.#options.verifyMcpPreload
+    return link instanceof AgentLink
+  }
+
+  #formatScopeDiag(bridgeOwner: string): string {
+    const diag = this.#options.bridge.scopeDiagnostics(bridgeOwner)
+    if (!diag) return 'scope=missing'
+    return (
+      `valid=${diag.valid} gen=${diag.generation} toolsVer=${diag.toolsVersion} ` +
+      `listedVer=${diag.lastListedVersion ?? 'none'} sessions=${diag.sessionCount} ` +
+      `httpReq=${diag.httpRequests} lastHttp=${diag.lastHttpMethod ?? '-'}:${diag.lastHttpStatus ?? '-'}`
+    )
+  }
+
+  /**
+   * 校验 `agy` 在 `session/new` / `resume` / `fork` 期间是否确实完成了私有 MCP 桥的 `tools/list` 预载：
+   * - 上游 `preloadMCPServers` 遇错会静默吞进 `serverState.Error` 并照常返回会话成功，导致首轮以 0 MCP 工具发送给模型；
+   * - 第 1 次未就绪：同链路轮换 token 重试一次（快速自愈偶发并发握手抖动）；
+   * - 第 2 次仍未就绪：若可优雅退位旧进程，则退位冷启新进程再试一次；
+   * - 仍未就绪：明确抛 `AGY_MCP_PRELOAD_FAILED`，绝不放行 0 工具残缺回合。
+   */
+  async #verifyMcpPreloadOrRecover(input: {
+    readonly opName: 'session/new' | 'session/resume' | 'session/fork'
+    readonly link: AgentLink
+    readonly avoidLink: AgentLink | undefined
+    readonly bridgeOwner: string
+    readonly mcpServers: readonly AcpMcpServer[]
+    readonly sessionId: string
+    readonly failureCount: number
+    readonly cleanupBeforeRetry: () => Promise<void> | void
+  }): Promise<'ok' | 'retry-same-link' | 'retry-fresh-link'> {
+    if (!this.#shouldVerifyMcpPreload(input.link, input.mcpServers)) return 'ok'
+    if (this.#options.bridge.hasListedCurrentTools(input.bridgeOwner)) return 'ok'
+
+    const diagText = this.#formatScopeDiag(input.bridgeOwner)
+    this.#options.bridge.invalidateScope(input.bridgeOwner, `${input.opName} MCP 工具预载未就绪`)
+    await input.cleanupBeforeRetry()
+
+    if (input.failureCount === 0) {
+      this.#options.log?.warn(
+        `antigravity-acp: ${input.opName} 返回但 MCP 桥未收到 tools/list（session=${input.sessionId}，${diagText}），轮换凭证同链路重试`,
+      )
+      return 'retry-same-link'
+    }
+
+    if (input.failureCount === 1 && this.#options.retireLink && input.link !== input.avoidLink) {
+      await this.#options.retireLink(input.link).catch(() => undefined)
+      this.#options.log?.warn(
+        `antigravity-acp: ${input.opName} 同链路重试后 MCP 桥仍未收到 tools/list（session=${input.sessionId}，${diagText}），已优雅退位旧进程并冷启新进程重试`,
+      )
+      return 'retry-fresh-link'
+    }
+
+    this.#options.log?.warn(
+      `antigravity-acp: ${input.opName} 连续未能完成 MCP tools/list 预载（session=${input.sessionId}，${diagText}），中止本轮以防无工具空跑`,
+    )
+    throw LlmError.fromFailure({
+      message: `MCP 工具预载未就绪：上游 agy acp 在 ${input.opName} 后未拉取 dsh-tools 工具清单（${diagText}），已中止本轮发送以避免无工具空跑。请稍后重试。`,
+      code: AGY_ADAPTER_ERROR.MCP_PRELOAD_FAILED,
+    })
+  }
+
   /* ── 统一模型缺失退位重试编排器 ─────────────────────────────────── */
 
   async #withModelRecovery<T>(input: {
@@ -181,22 +251,22 @@ export class SessionLifecycleService {
     readonly signal?: AbortSignal
     readonly initialAttempt?: number
     readonly initialAvoidLink?: AgentLink
-    readonly run: (
-      ctx: RecoveryAttemptContext,
-    ) => Promise<{ readonly retry: true } | { readonly retry: false; readonly value: T }>
+    readonly run: (ctx: RecoveryAttemptContext) => Promise<RecoveryStepResult<T>>
     readonly onAbort?: () => void
     readonly onTerminalError?: (error: unknown, link: AgentLink) => Promise<T> | T
   }): Promise<T> {
     let avoidLink = input.initialAvoidLink
-    const startAttempt = input.initialAttempt ?? 0
+    let modelAttempt = input.initialAttempt ?? 0
 
-    for (let attempt = startAttempt; attempt <= 1; attempt += 1) {
+    // 最多 5 轮迭代：兼容模型目录退位（1 次）与 MCP 预载自愈（同链路 1 次 + 退位冷启 1 次）。
+    for (let iter = 0; iter < 5; iter += 1) {
+      if (modelAttempt > 1) break
       const link = await this.#options.getLink(this.#options.handlers, input.signal)
       this.#options.observeLink(link)
       const cleanups: Array<() => void> = []
       const ctx: RecoveryAttemptContext = {
         link,
-        attempt,
+        attempt: modelAttempt,
         avoidLink,
         onFail(fn) {
           cleanups.push(fn)
@@ -205,7 +275,8 @@ export class SessionLifecycleService {
       try {
         const result = await input.run(ctx)
         if (result.retry) {
-          avoidLink = link
+          if (result.avoidCurrentLink !== false) avoidLink = link
+          if (result.countModelAttempt !== false) modelAttempt += 1
           continue
         }
         return result.value
@@ -220,7 +291,7 @@ export class SessionLifecycleService {
         }
         if (
           missingModel &&
-          attempt === 0 &&
+          modelAttempt === 0 &&
           link !== avoidLink &&
           (await this.tryRetireLinkForMissingModel(link, input.model, input.account))
         ) {
@@ -228,6 +299,7 @@ export class SessionLifecycleService {
             `antigravity-acp: ${input.opLabel} 选型命中 Unknown model ID（${input.model}），已优雅退位旧进程并冷启新进程重试`,
           )
           avoidLink = link
+          modelAttempt += 1
           continue
         }
         if (input.onTerminalError) {
@@ -250,6 +322,7 @@ export class SessionLifecycleService {
   ): Promise<NewSessionResult> {
     const tools = options.tools ?? []
     const ephemeral = options.purpose !== undefined
+    let mcpPreloadFailures = 0
     return await this.#withModelRecovery<NewSessionResult>({
       opLabel: 'session/new',
       model: options.model,
@@ -303,6 +376,26 @@ export class SessionLifecycleService {
           return { retry: true }
         }
 
+        const mcpCheck = await this.#verifyMcpPreloadOrRecover({
+          opName: 'session/new',
+          link,
+          avoidLink: curAvoid,
+          bridgeOwner,
+          mcpServers,
+          sessionId,
+          failureCount: mcpPreloadFailures,
+          cleanupBeforeRetry: () => {
+            const brokenId = sessionId
+            sessionId = undefined
+            bridgeBegun = false
+            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+          },
+        })
+        if (mcpCheck !== 'ok') {
+          mcpPreloadFailures += 1
+          return { retry: true, avoidCurrentLink: mcpCheck === 'retry-fresh-link', countModelAttempt: false }
+        }
+
         const configOptions = await this.#syncOpenedSession({
           link,
           sessionId,
@@ -329,6 +422,7 @@ export class SessionLifecycleService {
     const closing = this.#pendingCloses.get(entry.sessionId)
     if (closing) await closing
     const tools = options.tools ?? []
+    let mcpPreloadFailures = 0
 
     return await this.#withModelRecovery<LiveSession>({
       opLabel: 'session/resume',
@@ -368,6 +462,23 @@ export class SessionLifecycleService {
           return { retry: true }
         }
 
+        const mcpCheck = await this.#verifyMcpPreloadOrRecover({
+          opName: 'session/resume',
+          link,
+          avoidLink: curAvoid,
+          bridgeOwner,
+          mcpServers,
+          sessionId: entry.sessionId,
+          failureCount: mcpPreloadFailures,
+          cleanupBeforeRetry: async () => {
+            await this.closeSessionQuietly(link, entry.sessionId)
+          },
+        })
+        if (mcpCheck !== 'ok') {
+          mcpPreloadFailures += 1
+          return { retry: true, avoidCurrentLink: mcpCheck === 'retry-fresh-link', countModelAttempt: false }
+        }
+
         const configOptions = await this.#syncOpenedSession({
           link,
           sessionId: entry.sessionId,
@@ -403,7 +514,8 @@ export class SessionLifecycleService {
         if (
           error instanceof LlmError &&
           (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED ||
-            error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
+            error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH ||
+            error.code === AGY_ADAPTER_ERROR.MCP_PRELOAD_FAILED)
         ) {
           this.#options.coordinator.drop(chatKey, false)
           throw error
@@ -446,6 +558,7 @@ export class SessionLifecycleService {
       throwIfAborted(options.signal)
     }
     const tools = options.tools ?? []
+    let mcpPreloadFailures = 0
 
     return await this.#withModelRecovery<LiveSession | undefined>({
       opLabel: 'session/fork',
@@ -492,6 +605,26 @@ export class SessionLifecycleService {
           if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试分叉')
           void this.closeSessionQuietly(link, forkedSessionId)
           return { retry: true }
+        }
+
+        const mcpCheck = await this.#verifyMcpPreloadOrRecover({
+          opName: 'session/fork',
+          link,
+          avoidLink: curAvoid,
+          bridgeOwner,
+          mcpServers,
+          sessionId: forkedSessionId,
+          failureCount: mcpPreloadFailures,
+          cleanupBeforeRetry: () => {
+            const brokenId = forkedSessionId
+            forkedSessionId = undefined
+            bridgeBegun = false
+            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+          },
+        })
+        if (mcpCheck !== 'ok') {
+          mcpPreloadFailures += 1
+          return { retry: true, avoidCurrentLink: mcpCheck === 'retry-fresh-link', countModelAttempt: false }
         }
 
         const configOptions = await this.#syncOpenedSession({

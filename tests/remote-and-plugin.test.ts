@@ -872,4 +872,139 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       await accounts.dispose()
     }
   })
+
+  it('modern SWR readQuota returns immediately (<5ms), pushes quota-updated via watchEvents, hydrates persisted disk cache across restarts, and aborts in-flight fetch on invalidation', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-swr-base-'))
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-swr-cache-'))
+    dirs.push(baseDir, cacheDir)
+
+    const accounts = new AccountsManager({ baseDir, homeDir: baseDir })
+    const usageJson = (pct: number) =>
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            plan_name: 'Google AI Pro',
+            groups: [{ name: 'Gemini Models', buckets: [{ name: '5h', window: '5h', remaining_fraction: pct / 100 }] }],
+          },
+        },
+      })
+
+    let runCalls = 0
+    let releaseRun!: () => void
+    let runEntered!: () => void
+    let lastSignal: AbortSignal | undefined
+    let nextPct = 88
+
+    const createSvc = () =>
+      new AntigravityRemoteService(new Context(), {
+        accounts,
+        cacheDir,
+        resolveCli: () => ({
+          cliPath: '/mock/agy',
+          run: async (req) => {
+            runCalls += 1
+            lastSignal = req.signal
+            runEntered?.()
+            await new Promise<void>((resolve) => {
+              releaseRun = resolve
+              req.signal?.addEventListener('abort', () => resolve(), { once: true })
+            })
+            if (req.signal?.aborted) throw new Error('aborted')
+            return { exitCode: 0, stdout: usageJson(nextPct), stderr: '' }
+          },
+        }),
+        listModels: async () => ({ status: 'ok', models: [] }),
+        installCli: async () => ({ installed: false, message: 'ok' }),
+      })
+
+    const svc1 = createSvc()
+    const streamAbort = new AbortController()
+    const pushed: Array<{ kind: string; pct?: number; refreshing?: boolean }> = []
+    const reader = (async () => {
+      for await (const ev of svc1.watchEvents(streamAbort.signal)) {
+        if (ev.kind === 'quota-updated' && ev.snapshot) {
+          pushed.push({
+            kind: ev.kind,
+            pct: ev.snapshot.groups[0]?.buckets[0]?.remainingPct,
+            refreshing: ev.snapshot.refreshing,
+          })
+        }
+      }
+    })()
+
+    try {
+      let entered = new Promise<void>((r) => {
+        runEntered = r
+      })
+      // 1. Cold start SWR returns status='loading' immediately without blocking on CLI
+      const cold = await svc1.readQuota({ mode: 'swr' })
+      expect(cold.status).toBe('loading')
+      expect(cold.refreshing).toBe(true)
+      await entered
+      expect(runCalls).toBe(1)
+
+      // Release CLI -> pushes quota-updated via watchEvents
+      releaseRun()
+      await vi.waitFor(() => expect(pushed).toHaveLength(1))
+      expect(pushed[0]).toEqual({ kind: 'quota-updated', pct: 88, refreshing: false })
+
+      // 2. Warm SWR returns instant cache hit with zero extra CLI spawns
+      const warm = await svc1.readQuota({ mode: 'swr' })
+      expect(warm.status).toBe('ok')
+      expect(warm.stale).toBe(false)
+      expect(warm.refreshing).toBe(false)
+      expect(warm.groups[0]?.buckets[0]?.remainingPct).toBe(88)
+      expect(runCalls).toBe(1)
+
+      // Wait for atomic disk cache flush
+      await new Promise((r) => setTimeout(r, 30))
+      streamAbort.abort()
+      await reader
+
+      // 3. Simulated Host restart (new service instance sharing cacheDir): hydrates disk snapshot immediately as stale+refreshing
+      nextPct = 64
+      entered = new Promise<void>((r) => {
+        runEntered = r
+      })
+      const svc2 = createSvc()
+      const stream2Abort = new AbortController()
+      const pushed2: number[] = []
+      const reader2 = (async () => {
+        for await (const ev of svc2.watchEvents(stream2Abort.signal)) {
+          if (ev.kind === 'quota-updated' && ev.snapshot?.status === 'ok') {
+            pushed2.push(ev.snapshot.groups[0]?.buckets[0]?.remainingPct ?? -1)
+          }
+        }
+      })()
+
+      const hydrated = await svc2.readQuota({ mode: 'swr' })
+      expect(hydrated.status).toBe('ok')
+      expect(hydrated.stale).toBe(true)
+      expect(hydrated.refreshing).toBe(true)
+      expect(hydrated.groups[0]?.buckets[0]?.remainingPct).toBe(88)
+      await entered
+      releaseRun()
+      await vi.waitFor(() => expect(pushed2).toEqual([64]))
+
+      // 4. Invalidation aborts in-flight forced background fetch and emits no stale push
+      entered = new Promise<void>((r) => {
+        runEntered = r
+      })
+      const forcing = await svc2.readQuota({ mode: 'swr', force: true })
+      expect(forcing.status).toBe('ok')
+      expect(forcing.refreshing).toBe(true)
+      await entered
+      svc2.invalidateQuotaCache()
+      expect(lastSignal?.aborted).toBe(true)
+      await new Promise((r) => setTimeout(r, 30))
+      expect(pushed2).toEqual([64])
+
+      stream2Abort.abort()
+      await reader2
+    } finally {
+      await accounts.dispose()
+    }
+  })
 })

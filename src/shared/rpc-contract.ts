@@ -68,12 +68,19 @@ export interface QuotaGroup {
   buckets: QuotaBucket[]
 }
 
+export type QuotaSnapshotStatus = 'ok' | 'error' | 'loading'
+
 export interface QuotaSnapshot {
-  status: 'ok' | 'error'
+  status: QuotaSnapshotStatus
   updatedAt: string
+  accountId?: string
   plan?: string
   groups: QuotaGroup[]
   requestedModel?: string
+  /** 缓存已超过 TTL、来自重启前磁盘快照，或正等待后台刷新替换。 */
+  stale?: boolean
+  /** Host 侧是否正在后台异步刷新（完成后通过 `watchEvents` 推送 `quota-updated`）。 */
+  refreshing?: boolean
   error?: { code: QuotaErrorCode; message: string; verificationUrl?: string }
 }
 
@@ -149,6 +156,7 @@ export const ANTIGRAVITY_EVENT_KINDS = [
   'accounts-changed',
   'auth-changed',
   'quota-invalidated',
+  'quota-updated',
   'models-changed',
 ] as const
 
@@ -157,15 +165,20 @@ export type AntigravityEventKind = (typeof ANTIGRAVITY_EVENT_KINDS)[number]
 export interface AntigravityEvent {
   kind: AntigravityEventKind
   accountId?: string
+  snapshot?: QuotaSnapshot
   timestamp: number
 }
 
 /* ── 请求类型 ──────────────────────────────────────────────────────── */
 
+export type ReadQuotaMode = 'swr' | 'sync'
+
 export interface ReadQuotaRequest {
   force?: boolean
   model?: string
   accountId?: string
+  /** `'swr'` 毫秒级非阻塞返回并后台异步刷新推送；省略或 `'sync'` 保持同步等待语义。 */
+  mode?: ReadQuotaMode
 }
 
 export interface ListModelsRequest {
@@ -263,27 +276,40 @@ function parseQuotaGroup(value: unknown): QuotaGroup {
 export function parseReadQuotaRequest(value: unknown): ReadQuotaRequest | undefined {
   if (value === undefined || value === null) return undefined
   if (!isRecord(value)) throw new TypeError('Invalid ReadQuotaRequest')
-  const { force, model, accountId } = value
+  const { force, model, accountId, mode } = value
   if (force !== undefined && typeof force !== 'boolean') throw new TypeError('Invalid ReadQuotaRequest.force')
   if (model !== undefined && (typeof model !== 'string' || !model.trim()))
     throw new TypeError('Invalid ReadQuotaRequest.model')
   if (accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim())) {
     throw new TypeError('Invalid ReadQuotaRequest.accountId')
   }
+  if (mode !== undefined && mode !== 'swr' && mode !== 'sync') {
+    throw new TypeError('Invalid ReadQuotaRequest.mode')
+  }
   return {
     ...(force === undefined ? {} : { force }),
     ...(model === undefined ? {} : { model: model.trim() }),
     ...(accountId === undefined ? {} : { accountId: accountId.trim() }),
+    ...(mode === undefined ? {} : { mode }),
   }
 }
 
 export function parseQuotaSnapshot(value: unknown): QuotaSnapshot {
   if (!isRecord(value)) throw new TypeError('Invalid QuotaSnapshot')
-  if (value.status !== 'ok' && value.status !== 'error') throw new TypeError('Invalid QuotaSnapshot.status')
+  if (value.status !== 'ok' && value.status !== 'error' && value.status !== 'loading') {
+    throw new TypeError('Invalid QuotaSnapshot.status')
+  }
   if (typeof value.updatedAt !== 'string') throw new TypeError('Invalid QuotaSnapshot.updatedAt')
   if (!Array.isArray(value.groups)) throw new TypeError('Invalid QuotaSnapshot.groups')
+  const accountId = assertOptionalString(value.accountId, 'QuotaSnapshot.accountId')
   const plan = assertOptionalString(value.plan, 'QuotaSnapshot.plan')
   const requestedModel = assertOptionalString(value.requestedModel, 'QuotaSnapshot.requestedModel')
+  if (value.stale !== undefined && typeof value.stale !== 'boolean') {
+    throw new TypeError('Invalid QuotaSnapshot.stale')
+  }
+  if (value.refreshing !== undefined && typeof value.refreshing !== 'boolean') {
+    throw new TypeError('Invalid QuotaSnapshot.refreshing')
+  }
   let error: QuotaSnapshot['error']
   if (value.error !== undefined) {
     if (!isRecord(value.error)) throw new TypeError('Invalid QuotaSnapshot.error')
@@ -301,9 +327,12 @@ export function parseQuotaSnapshot(value: unknown): QuotaSnapshot {
   return {
     status: value.status,
     updatedAt: value.updatedAt,
+    ...(accountId === undefined ? {} : { accountId }),
     ...(plan === undefined ? {} : { plan }),
     groups: value.groups.map(parseQuotaGroup),
     ...(requestedModel === undefined ? {} : { requestedModel }),
+    ...(value.stale === undefined ? {} : { stale: value.stale }),
+    ...(value.refreshing === undefined ? {} : { refreshing: value.refreshing }),
     ...(error === undefined ? {} : { error }),
   }
 }
@@ -477,12 +506,14 @@ export function parseAntigravityEvent(value: unknown): AntigravityEvent {
     throw new TypeError('Invalid AntigravityEvent.kind')
   }
   const accountId = assertOptionalString(value.accountId, 'AntigravityEvent.accountId')
+  const snapshot = value.snapshot === undefined ? undefined : parseQuotaSnapshot(value.snapshot)
   if (typeof value.timestamp !== 'number' || !Number.isFinite(value.timestamp)) {
     throw new TypeError('Invalid AntigravityEvent.timestamp')
   }
   return {
     kind: value.kind as AntigravityEventKind,
     ...(accountId === undefined ? {} : { accountId }),
+    ...(snapshot === undefined ? {} : { snapshot }),
     timestamp: value.timestamp,
   }
 }

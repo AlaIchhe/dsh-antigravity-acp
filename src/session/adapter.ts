@@ -57,6 +57,8 @@ export interface AntigravityAdapterOptions {
   retireLink?: (link: AgentLink) => Promise<boolean | undefined> | Promise<void>
   /** 同一 `(account, model)` 触发进程退位自愈的最小冷却间隔（毫秒，默认 60s，防真下线模型死循环重启）。 */
   modelRecoveryCooldownMs?: number
+  /** 是否在 `session/new` / `resume` / `fork` 后校验 MCP 桥已收到 `tools/list`；默认对真实 `AgentLink` 开启。 */
+  verifyMcpPreload?: boolean
   resolveAccount?: () => AdapterAccountRef
   /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
   isSeededSession?: (dshSessionId: string) => boolean
@@ -152,6 +154,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           }
         : undefined,
       modelRecoveryCooldownMs: options.modelRecoveryCooldownMs,
+      verifyMcpPreload: options.verifyMcpPreload,
       resolveAccount: options.resolveAccount,
       onTierObserved: options.onTierObserved,
       onEphemeralSessionClosed: options.onEphemeralSessionClosed,

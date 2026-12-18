@@ -121,7 +121,7 @@ function QuotaErrorNotice({ error, t }: { error: NonNullable<QuotaSnapshot['erro
 }
 
 export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | null | undefined; t?: TranslateFn }) {
-  if (!data) {
+  if (!data || (data.status === 'loading' && data.groups.length === 0)) {
     return <span className="dp2-field-description">{t('quota.loadingQuota')}</span>
   }
   const groups = groupedQuotas(data, t)
@@ -239,13 +239,14 @@ export function AgYQuotaPill({
   const failed = data?.status === 'error'
   const stale = failed && groups.length > 0
   const unavailable = failed && groups.length === 0
+  const loading = !data || (data.status === 'loading' && groups.length === 0)
   const familyName =
     group?.name ??
     (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
 
   const value = failed
     ? t('quota.readFailed')
-    : !data
+    : loading
       ? t('quota.reading')
       : !group
         ? t('quota.unknown')

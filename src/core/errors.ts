@@ -45,6 +45,7 @@ export type AgyBridgeErrorCode = (typeof AGY_BRIDGE_ERROR)[keyof typeof AGY_BRID
 /** 会话适配层错误码。 */
 export const AGY_ADAPTER_ERROR = {
   SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
+  MCP_PRELOAD_FAILED: 'AGY_MCP_PRELOAD_FAILED',
 } as const
 
 export type AgyAdapterErrorCode = (typeof AGY_ADAPTER_ERROR)[keyof typeof AGY_ADAPTER_ERROR]

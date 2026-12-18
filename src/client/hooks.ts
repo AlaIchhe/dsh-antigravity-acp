@@ -15,7 +15,12 @@ import {
   type SettingsNamespaceLike,
 } from '../shared/rpc-contract.js'
 import type { TranslateFn } from './i18n.js'
-import { type AntigravityClientApi, type ClientContextLike, unwrapEnvelope } from './remote.js'
+import {
+  type AntigravityClientApi,
+  type ClientContextLike,
+  isTransientTransportError,
+  unwrapEnvelope,
+} from './remote.js'
 import {
   type AdvancedSettingsDraft,
   extractAdvancedSettings,
@@ -34,11 +39,23 @@ interface SettingsDocument {
  */
 export function mergeQuotaUpdate(prev: QuotaSnapshot | null, next: QuotaSnapshot): QuotaSnapshot {
   if (next.status === 'ok') return next
+  if (next.status === 'loading') {
+    if (prev && prev.groups.length > 0) {
+      return {
+        ...prev,
+        stale: true,
+        refreshing: true,
+      }
+    }
+    return next
+  }
   if (prev && prev.groups.length > 0) {
     return {
       ...prev,
       status: 'error',
       updatedAt: next.updatedAt,
+      stale: true,
+      refreshing: next.refreshing ?? false,
       error: next.error,
     }
   }
@@ -53,6 +70,9 @@ export interface UseQuotaSnapshotOptions {
   pollIntervalMs?: number
 }
 
+const FALLBACK_REFRESH_DELAYS_MS = [1_500, 2_500, 4_000, 4_000, 5_000, 5_000, 5_000, 5_000] as const
+const STREAM_SAFETY_RESYNC_MS = 20_000
+
 export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: UseQuotaSnapshotOptions): {
   data: QuotaSnapshot | null
   refreshing: boolean
@@ -63,7 +83,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
     [api, accountId],
   )
   const [data, setData] = React.useState<QuotaSnapshot | null>(() => readCached())
-  const [refreshing, setRefreshing] = React.useState(false)
+  const [localRefreshing, setLocalRefreshing] = React.useState(false)
   const seqRef = React.useRef(0)
   const aliveRef = React.useRef(true)
   const lastAttemptAtRef = React.useRef(0)
@@ -79,7 +99,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
     async (force = false) => {
       const seq = ++seqRef.current
       lastAttemptAtRef.current = Date.now()
-      if (force) setRefreshing(true)
+      if (force) setLocalRefreshing(true)
       try {
         const value = accountId ? await api.readAccountQuota(accountId, force) : await api.readCurrentQuota({ force })
         if (aliveRef.current && seq === seqRef.current) {
@@ -87,16 +107,22 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
         }
       } catch (error) {
         if (aliveRef.current && seq === seqRef.current) {
+          const transient = isTransientTransportError(error)
           const failure: QuotaSnapshot = {
             status: 'error',
             updatedAt: new Date().toISOString(),
             groups: [],
+            refreshing: false,
             error: { code: 'request-failed', message: errorMessage(error) },
           }
-          setData((prev) => mergeQuotaUpdate(prev, failure))
+          // 后台静默刷新遭遇瞬态传输抖动（如宿主短暂重启 HTTP 502）且已有有效缓存时，保持当前视图无闪烁，
+          // 等待 watchEvents 重连或下一轮静默恢复，不再把药丸染红。
+          setData((prev) =>
+            transient && !force && prev && prev.groups.length > 0 ? prev : mergeQuotaUpdate(prev, failure),
+          )
         }
       } finally {
-        if (aliveRef.current && seq === seqRef.current) setRefreshing(false)
+        if (aliveRef.current && seq === seqRef.current) setLocalRefreshing(false)
       }
     },
     [api, accountId],
@@ -107,18 +133,18 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
     setData(readCached())
 
     if (!enabled) {
-      setRefreshing(false)
+      setLocalRefreshing(false)
       const offQuota = accountId
         ? api.subscribeAccountQuota(accountId, (next) => {
-            if (alive) setData(next)
+            if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
           })
         : api.subscribeCurrentQuota((next) => {
-            if (alive) setData(next)
+            if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
           })
       const offAccount = api.subscribeAccountChanged(() => {
         if (!alive) return
         seqRef.current += 1
-        setRefreshing(false)
+        setLocalRefreshing(false)
         setData(readCached())
       })
       return () => {
@@ -133,16 +159,20 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
     void load(false)
     const offQuota = accountId
       ? api.subscribeAccountQuota(accountId, (next) => {
-          if (alive) setData(next)
+          if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
         })
       : api.subscribeCurrentQuota((next) => {
-          if (alive) setData(next)
+          if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
         })
     const offAccount = api.subscribeAccountChanged(() => {
       if (!alive) return
       seqRef.current += 1
-      setRefreshing(false)
+      setLocalRefreshing(false)
       setData(readCached())
+      void load(false)
+    })
+    const offReconnect = api.subscribeStreamReconnected?.(() => {
+      if (!alive || isPageHidden()) return
       void load(false)
     })
 
@@ -164,9 +194,10 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
     return () => {
       alive = false
       seqRef.current += 1
-      setRefreshing(false)
+      setLocalRefreshing(false)
       offQuota()
       offAccount()
+      offReconnect?.()
       if (timer !== undefined) clearInterval(timer)
       if (pollIntervalMs && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -174,7 +205,39 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
     }
   }, [api, accountId, enabled, pollIntervalMs, load, readCached])
 
-  return { data, refreshing, refresh: load }
+  const hostRefreshing = data?.refreshing === true
+
+  // 当 Host 正在后台刷新时：
+  // - watchEvents 已连接：由实时推送直接收敛，仅挂一个 20s 安全网防极小概率丢包卡在 refreshing；
+  // - watchEvents 未连接（如无流环境或重连空窗）：自动用轻量 SWR 短退避轮询直至收敛。
+  React.useEffect(() => {
+    if (!enabled || !hostRefreshing) return
+    let cancelled = false
+    let step = 0
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    const schedule = (): void => {
+      if (cancelled) return
+      const streamLive = api.isEventStreamConnected?.() === true
+      if (!streamLive && step >= FALLBACK_REFRESH_DELAYS_MS.length) return
+      const delay = streamLive ? STREAM_SAFETY_RESYNC_MS : FALLBACK_REFRESH_DELAYS_MS[step]!
+      if (!streamLive) step += 1
+      timer = setTimeout(() => {
+        if (cancelled) return
+        void load(false).finally(() => {
+          if (!cancelled && !streamLive) schedule()
+        })
+      }, delay)
+    }
+
+    schedule()
+    return () => {
+      cancelled = true
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [api, enabled, hostRefreshing, load])
+
+  return { data, refreshing: localRefreshing || hostRefreshing, refresh: load }
 }
 
 /** 订阅 `showComposerQuota` 热更新偏好（丢弃乱序返回的旧 describe 响应）。 */
