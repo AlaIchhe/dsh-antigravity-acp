@@ -4,6 +4,16 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.4.0 · 2026-12-18（MCP 工具预载就绪门禁与非阻塞 SWR 实时推送额度架构）
+
+- **修复：MCP 工具预载就绪门禁、两级自愈重试与桥侧 HTTP 诊断日志**（[src/bridge/mcp-types.ts](../src/bridge/mcp-types.ts)、[src/bridge/mcp-scope.ts](../src/bridge/mcp-scope.ts)、[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/core/errors.ts](../src/core/errors.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[docs/claims.md](../docs/claims.md) #70）：
+  - 针对上游 `agy` 在 `session/new` / `resume` / `fork` 期间 `preloadMCPServers` 静默吞错、随后执行期 `GetAccessorFromSpecs` 异步重试导致首轮以 0 MCP 工具发给模型的竞态，在 `McpToolBridge` 暴露 `hasListedCurrentTools()` 与 `scopeDiagnostics()`，并在 `SessionLifecycleService` 增加预载就绪门禁：未收到 `tools/list` 时依次执行「轮换 token 同链路重试 → 优雅退位旧进程冷启重试 → 抛出 `AGY_MCP_PRELOAD_FAILED` 阻断 0 工具空跑」。
+  - 补齐 `McpToolBridge.#handleHttp` 在 `401`、`404` 及 `>=400` 响应下的诊断记录与作用域 HTTP 状态观测。
+- **重构：Host 侧非阻塞 SWR + 持久化磁盘缓存 + `watchEvents` 实时推送额度架构，彻底消除 `/api/antigravity/readQuota` HTTP 502**（[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/remote/quota-store.ts](../src/remote/quota-store.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/index.ts](../src/index.ts)、[src/client/remote.ts](../src/client/remote.ts)、[src/client/hooks.ts](../src/client/hooks.ts)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：
+  - 拆分独立的 `QuotaStore` 状态机，支持 `mode: 'swr'` 毫秒级非阻塞返回内存/磁盘快照或 `status: 'loading'`，后台单飞异步执行 `agy usage --json`，完成后原子持久化至 `<cacheDir>/quota-snapshots.json` 并通过 `watchEvents` 实时广播 `quota-updated` 至全部在线标签页（同时保持默认 `mode: 'sync'` 兼容语义）；账号重登、删除或插件卸载时立即中止在途子进程并丢弃旧结果。
+  - Web Client 默认以 `mode: 'swr'` 读数并消费 `quota-updated` 推送（含 `accountId` 跨标签页切账号同步、断线重连自同步及无流环境轻量兜底轮询）；幂等读 RPC 遭遇 `HTTP 502/503/504` 等瞬态传输故障时短退避自动重试，后台静默刷新失败且已有有效缓存时无闪烁保态。
+- **验证**：`npm run check`（含离线 + 零 token 活体契约门禁，24 套件 312 passed / 4 skipped，零 React `act()` 警告）、`CI=true npm run check` 与真实本机 `agy 1.6.0` CLI 额度/模型测试（`AGY_REAL_ACP=1 tests/remote-and-plugin.test.ts`，13/13）全部通过。
+
 ## 2.3.1 · 2026-12-18（接入 `agy 1.6.0` 契约门禁基线与冗余防御性代码清理）
 
 - **契约门禁：接入离线机械契约门禁与零 token 真机活体契约门禁，并同步 `agy 1.6.0` 签名契约快照**（[scripts/check-contract-baseline.mjs](../scripts/check-contract-baseline.mjs)、[scripts/sync-agy-contract-fixtures.mjs](../scripts/sync-agy-contract-fixtures.mjs)、[tests/contract-gate.test.ts](../tests/contract-gate.test.ts)、[tests/contract-live.test.ts](../tests/contract-live.test.ts)、[docs/claims.md](../docs/claims.md) #69）：
