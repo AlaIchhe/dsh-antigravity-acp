@@ -394,9 +394,12 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(managed.agentName).toBe(MANAGED_CUSTOM_AGENT_NAME)
     expect(readFileSync(managed.agentFile, 'utf8')).toBe(MANAGED_CUSTOM_AGENT_MARKDOWN)
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('excludeDefaultComponents: true')
-    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- read_file')
-    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).not.toContain('- generate_image')
-    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- ../../hooks.json')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('inheritCustomizations: false')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('inheritMcp: false')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('description: Minimal DeepSeek Harness bridge agent')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN.endsWith('tools:\n  - read_file\nhooks:\n  - ../../hooks.json\n---\n')).toBe(
+      true,
+    )
     expect(JSON.parse(readFileSync(managed.hooksFile, 'utf8'))).toMatchObject({
       'dsh-read-gate': {
         PreToolUse: [
@@ -415,7 +418,11 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const managedGenImg = await ensureManagedCustomAgent(genImgCache, undefined, undefined, {
       enableNativeImageGeneration: true,
     })
-    expect(readFileSync(managedGenImg.agentFile, 'utf8')).toContain('- read_file\n  - generate_image')
+    expect(
+      readFileSync(managedGenImg.agentFile, 'utf8').endsWith(
+        'tools:\n  - read_file\n  - generate_image\nhooks:\n  - ../../hooks.json\n---\n',
+      ),
+    ).toBe(true)
     const managedGenImgOff = await ensureManagedCustomAgent(genImgCache, undefined, undefined, {
       enableNativeImageGeneration: false,
     })

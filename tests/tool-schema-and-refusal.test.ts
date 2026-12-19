@@ -1026,6 +1026,28 @@ describe('agy verification URL unescaping & refusal classification', () => {
     ).toContain('HTTP 403')
   })
 
+  it.each([
+    'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).',
+    'Resource has been exhausted (e.g. check quota).',
+    'Resource has been exhausted.',
+    'RESOURCE_EXHAUSTED (code 429): Check your quota or AI credits.',
+    'RESOURCE_EXHAUSTED (code 429): Try again later. Resets in 5m.',
+  ])('Issues #32/#33: reports an upstream failure without claiming quota exhaustion: %s', (notice) => {
+    const banner = `\n⚠ ${notice}\n`
+    const failure = classifyUpstreamErrorNotice(banner, false)
+    expect(failure?.code).toBe(AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE)
+    expect(failure?.message).toContain(notice.replace('RESOURCE_EXHAUSTED (code 429): ', ''))
+    expect(failure?.message).toContain('不一定')
+    if (notice.startsWith('RESOURCE_EXHAUSTED')) {
+      expect(failure?.status).toBe(429)
+      expect(failure?.message).toContain('HTTP 429')
+    } else {
+      expect(failure?.status).toBeUndefined()
+    }
+    expect(classifyUpstreamErrorNotice(banner, true)).toBeUndefined()
+    expect(classifyUpstreamErrorNotice(`${banner}这是对报错的解释`, false)).toBeUndefined()
+  })
+
   it('Issue #21: classifies all agy quota exhaustion banners as canonical QUOTA error code and intercepts high-traffic overload notices', () => {
     for (const banner of [
       '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 37m.\n',
@@ -1039,6 +1061,10 @@ describe('agy verification URL unescaping & refusal classification', () => {
       '⚠ Your organization is out of prepaid AI credits. Contact your administrator to add more credits.',
       '⚠ Organization prepaid AI credits are empty',
       '⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded',
+      '⚠ RESOURCE_EXHAUSTED (code 429): You have exhausted your quota on this model.',
+      '⚠ RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached. Resets in 2h.',
+      '⚠ RESOURCE_EXHAUSTED (code 429): Your AI credits balance is too low to continue.',
+      '⚠ RESOURCE_EXHAUSTED (code 429): Your organization is out of prepaid AI credits.',
       '⚠ Your image generation quota has been exceeded. Please try again later.',
     ]) {
       const classified = classifyUpstreamErrorNotice(banner, false)

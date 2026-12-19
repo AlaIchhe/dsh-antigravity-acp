@@ -57,6 +57,10 @@ npm run check:refactor      # 重构期锁定契约基线（禁止改动契约�
 确认可使用测试账号和额度后，显式运行真机集成回归：
 
 ```sh
+# 仅验收托管 Agent 能否实际推理：临时空工作目录、一次无工具请求，默认 Gemini Neon low。
+# 这不是零 token 契约检查；需系统账号已登录，确认该用例通过而不是 skipped。
+AGY_REAL_ACP=1 npx vitest run tests/real-session-core.test.ts -t 'managed agent smoke'
+# 完整实机套件：
 npm run test:real
 # 或按需指定真机套件：
 AGY_REAL_ACP=1 npx vitest run tests/integration-real-agent.test.ts tests/real-usage-accounting.test.ts

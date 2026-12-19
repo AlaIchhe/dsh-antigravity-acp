@@ -18,6 +18,22 @@ function clipNoticeDetail(raw: string): string {
   return trimmed.length > 200 ? `${trimmed.slice(0, 200)}…` : trimmed
 }
 
+// #32/#33：必须明确说耗尽的是额度或积分。不能把「Resource has been exhausted」
+// 和后面的举例「(e.g. check quota)」跨短语拼成额度耗尽，带状态前缀和裸通告使用同一规则。
+function isQuotaExhaustion(detail: string): boolean {
+  const normalized = detail.replace(/[ \t]+/g, ' ')
+  return (
+    /\b(?:quota(?: limit)?|usage limit|ai credits?(?: balance)?) (?:has been |have been |is |are )?(?:reached|exhausted|exceeded|empty|depleted|too low)\b/i.test(
+      normalized,
+    ) ||
+    /\b(?:reached|exhausted|exceeded|out of) (?:your |the )?(?:model |individual |prepaid )?(?:quota|usage limit|ai credits?)\b/i.test(
+      normalized,
+    )
+  )
+}
+
+const RESOURCE_HINT = '这不一定表示额度耗尽。请检查账号额度和官方客户端是否可用，或稍后重试。'
+
 /**
  * 识别 `agy acp` 的 `sendStepUpdatesForGen` 以 `\n⚠ %s\n` 正文 + `stopReason: "end_turn"`
  * 透出的上游错误通告，返回结构化 `LlmFailure`：
@@ -41,15 +57,18 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
       message: `上游返回了「${detail}」，当前模型已触及 5 小时滚动额度上限；请稍后重试或切换其它模型`,
     }
   }
-  const quotaExplicitMatch =
-    /^\s*⚠\s*((?:individual\s+quota\s+reached|(?:model\s+)?(?:quota|usage)\s+limit\s+reached|you\s+have\s+exhausted\s+your\s+quota|(?:your\s+organization\s+is\s+)?out\s+of\s+(?:prepaid\s+)?ai\s+credits|your\s+ai\s+credits\s+balance\s+is\s+too\s+low|organization\s+prepaid\s+ai\s+credits\b)[^\n]*?)\s*$/i.exec(
-      text,
-    )
-  if (quotaExplicitMatch !== null) {
-    const detail = clipNoticeDetail(quotaExplicitMatch[1] ?? '')
+  const warning = /^⚠[ \t]*([^\r\n]+)$/.exec(text.trim())?.[1]
+  const statusMatch = warning?.match(/^([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*(.*)$/)
+  if (statusMatch) {
+    const [, status, code, rawDetail = ''] = statusMatch
+    const isQuota = status === 'RESOURCE_EXHAUSTED' && isQuotaExhaustion(rawDetail)
+    const detail = clipNoticeDetail(rawDetail)
     return {
-      code: AGY_TURN_ERROR.QUOTA,
-      message: `上游返回了额度耗尽通告（${detail}），当前账号或模型可用额度已耗尽；请等待重置、切换其它模型或升级套餐后再继续`,
+      code: isQuota ? AGY_TURN_ERROR.QUOTA : AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
+      ...(code === '429' ? { status: 429 } : {}),
+      message:
+        `上游以 ${status} (HTTP ${code}) 结束了本轮，未产生有效回复：${detail} ` +
+        (code === '429' && !isQuota ? RESOURCE_HINT : '请根据上游提示处理或稍后重试。'),
     }
   }
   if (/^\s*⚠?\s*The requested model was not found,\s*or your project does not have access to it\.?\s*$/i.test(text)) {
@@ -87,31 +106,17 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
         ' 上游失败被 agent 当成正文返回，本轮没有任何产出；请稍后重试',
     }
   }
-  const statusMatch = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
-  if (statusMatch !== null) {
-    const status = statusMatch[1] ?? ''
-    const code = statusMatch[2] ?? ''
-    const rawDetail = statusMatch[3] ?? ''
-    const detail = clipNoticeDetail(rawDetail)
-    const isQuotaStatus =
-      status === 'RESOURCE_EXHAUSTED' && /\b(?:quota|usage\s+limit|ai\s+credits?|resets?\s+in)\b/i.test(rawDetail)
-    return {
-      code: isQuotaStatus ? AGY_TURN_ERROR.QUOTA : AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message:
-        `上游以 ${status} (HTTP ${code}) 结束了本轮，正文只有这条通告：${detail}` +
-        ' 上游失败被 agent 当成正文返回，本轮没有任何产出；先检查本轮注入的指令或稍后重试',
-    }
-  }
-  // 泛化单行 `⚠ ...` 额度/积分耗尽兜底（防上游调整文案再次漏判导致 /goal 死循环空转）
-  const genericQuotaMatch =
-    /^\s*⚠\s+([^\n]*(?:\b(?:quota|(?:prepaid\s+)?ai\s+credits?)\b[^\n]*(?:reached|exhausted|exceeded|empty|depleted|too\s+low|resets?\s+in)|\b(?:reached|exhausted|exceeded|out\s+of)\b[^\n]*\b(?:quota|usage\s+limit|(?:prepaid\s+)?ai\s+credits?)\b)[^\n]*?)\s*$/i.exec(
-      text,
-    )
-  if (genericQuotaMatch !== null) {
-    const detail = clipNoticeDetail(genericQuotaMatch[1] ?? '')
+  if (warning && isQuotaExhaustion(warning)) {
+    const detail = clipNoticeDetail(warning)
     return {
       code: AGY_TURN_ERROR.QUOTA,
       message: `上游返回了额度耗尽通告（${detail}），当前账号或模型可用额度已耗尽；请等待重置、切换其它模型或升级套餐后再继续`,
+    }
+  }
+  if (warning && /^Resource has been exhausted\b/i.test(warning)) {
+    return {
+      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
+      message: `上游返回资源耗尽通告，未产生有效回复：${clipNoticeDetail(warning)} ${RESOURCE_HINT}`,
     }
   }
   // 单行 `⚠ ...` 高流量/服务过载通告

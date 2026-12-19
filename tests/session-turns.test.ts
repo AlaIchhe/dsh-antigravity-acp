@@ -1301,7 +1301,10 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
       supported: false,
     })
     const normalText = normalBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
-    expect(normalText).toContain('<dsh-tool-policy>')
+    const bridgeInstruction =
+      'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.'
+    expect(normalText).toContain(`<dsh-tool-policy>${bridgeInstruction}\n`)
+    expect(normalText.split(bridgeInstruction)).toHaveLength(2)
     expect(normalText).toContain('<dsh-tool-signatures>')
     expect(normalText).toContain('read(file_path: string)')
     expect(normalText).toContain(
@@ -1338,6 +1341,7 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
     })
     const oneShotText = oneShotBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
     expect(oneShotText).not.toContain('<dsh-system>')
+    expect(oneShotText).toContain(`<dsh-tool-policy>${bridgeInstruction}\n`)
     expect(oneShotText).toContain('hello world')
 
     // 2. Adapter 端到端校验：确认常规对话与一次性请求的 session/new _meta 与 prompt 内容
@@ -2420,8 +2424,18 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
     }
   })
 
-  it('Issue #21: fails PromptTurn with canonical QUOTA code on Individual quota reached banner and treats source.kind=goal as direct user request', async () => {
-    // 1. PromptTurn 收到 agy acp 的 \n⚠ Individual quota reached...\n + end_turn 必须输出 finish.reason.kind=error & code=QUOTA
+  it.each([
+    {
+      parts: [
+        '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 37m.\n',
+      ],
+      failure: { code: 'QUOTA' },
+    },
+    {
+      parts: ['\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted ', '(e.g. check quota).\n'],
+      failure: { code: 'AGY_UPSTREAM_ERROR_NOTICE', status: 429 },
+    },
+  ])('Issues #21/#32/#33: end_turn produces one $failure.code failure', async ({ parts, failure }) => {
     let resolvePrompt!: (res: { stopReason: 'end_turn' }) => void
     const terminations: Array<{ reason: string; clean?: boolean }> = []
     const turn = new PromptTurn('sid-quota-goal', {
@@ -2439,16 +2453,12 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
       onTerminate: (reason, info) => terminations.push({ reason, clean: info?.clean }),
     })
     turn.startPrompt([{ type: 'text', text: 'continue goal round' }])
-    turn.handleSessionUpdate({
-      sessionId: 'sid-quota-goal',
-      update: {
-        sessionUpdate: 'agent_message_chunk',
-        content: {
-          type: 'text',
-          text: '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 37m.\n',
-        },
-      },
-    } as never)
+    for (const text of parts) {
+      turn.handleSessionUpdate({
+        sessionId: 'sid-quota-goal',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+      } as never)
+    }
     resolvePrompt({ stopReason: 'end_turn' })
 
     const chunks: StreamChunk[] = []
@@ -2457,19 +2467,13 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
       if (!c) break
       chunks.push(c)
     }
-    expect(chunks.at(-1)).toMatchObject({
-      type: 'finish',
-      reason: {
-        kind: 'error',
-        failure: {
-          code: 'QUOTA',
-        },
-      },
-    })
+    expect(chunks.filter((chunk) => chunk.type === 'finish')).toHaveLength(1)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure } })
     expect(terminations).toHaveLength(1)
     expect(terminations[0]?.clean).toBe(true)
+  })
 
-    // 2. source.kind === 'goal' 在 latestUserRequest、incrementalMessages、fitMessagesToBudget 与 ContinuationState 中均视为直接请求
+  it('Issue #21: treats source.kind=goal as a direct user request', () => {
     const sys = createSystemMessage('SYS')
     const goalReq = createUserMessage({
       content: [{ type: 'text', text: 'Goal round 2: finish remaining steps' }],

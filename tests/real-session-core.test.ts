@@ -72,7 +72,11 @@ interface RealStack {
   setAccount(next: ResolvedAccount): Promise<void>
 }
 
-async function createRealStack(initialAccount: ResolvedAccount, cancelGraceMs = 15_000): Promise<RealStack> {
+async function createRealStack(
+  initialAccount: ResolvedAccount,
+  cancelGraceMs = 15_000,
+  cwd = process.cwd(),
+): Promise<RealStack> {
   const cacheDir = mkdtempSync(join(tmpdir(), 'agy-real-stack-'))
   dirs.push(cacheDir)
   const { runtime: subprocess, killAll } = createRealSubprocessRuntime()
@@ -98,6 +102,7 @@ async function createRealStack(initialAccount: ResolvedAccount, cancelGraceMs = 
   const sessionStore = createFileSessionStore(cacheDir)
   const runtime = new AcpRuntimeManager({
     subprocess,
+    cacheDir,
     readConfig: () => ({ agyCliPath: REAL_AGY_BIN!, cancelGraceMs, idleRecycleMs: 0 }),
     resolveAccount: () => currentAccount,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
@@ -112,7 +117,7 @@ async function createRealStack(initialAccount: ResolvedAccount, cancelGraceMs = 
       void runtime.drainRetired().catch(() => undefined)
     },
     sessionStore,
-    cwd: process.cwd(),
+    cwd,
     readSettings: () => ({
       resumeSessions: true,
       cancelGraceMs,
@@ -178,6 +183,33 @@ function toResolvedAccount(probe: (typeof REAL_READY_ACCOUNTS)[number], revision
 describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)(
   'v1.0 real-ACP state-machine end-to-end regressions',
   () => {
+    const systemAccount = REAL_READY_ACCOUNTS.find((account) => account.system)
+    // 与零 Token initialize 门禁分开：显式启用、真实发送一次 session/prompt，不能把错误通告当作成功。
+    it.runIf(process.env.AGY_REAL_ACP === '1' && systemAccount !== undefined)(
+      'managed agent smoke: returns a real reply without tools',
+      async () => {
+        const cwd = mkdtempSync(join(tmpdir(), 'agy-managed-smoke-'))
+        dirs.push(cwd)
+        const stack = await createRealStack(toResolvedAccount(systemAccount!), 5_000, cwd)
+        const result = await runStream(stack.adapter, {
+          provider: 'antigravity-acp',
+          model: MODEL,
+          reasoningEffort: ReasoningEffortId('low'),
+          sessionId: `managed-smoke-${Date.now()}` as GenerateOptions['sessionId'],
+          tools: [],
+          messages: [
+            createUserMessage({
+              content: [{ type: 'text', text: '只回复 OK，不调用任何工具。' }],
+              source: { kind: 'user' },
+            }),
+          ],
+        })
+        expect(result.finishKind, result.failureCode).toBe('stop')
+        expect(result.text.trim()).toBe('OK')
+      },
+      240_000,
+    )
+
     it('isolates per-model thought_level, prevents defaultEffort pollution, and hot-switches effort in-place on reuse & resume without replay', async () => {
       const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!))
       await stack.catalog.refreshCliModels(true)
@@ -292,7 +324,9 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)(
     }, 240_000)
 
     it('transitions from no-tools to with-tools via reset-fresh and completes consecutive 2-step MCP tool calls', async () => {
-      const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!))
+      const cwd = mkdtempSync(join(tmpdir(), 'agy-managed-tools-'))
+      dirs.push(cwd)
+      const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!), 15_000, cwd)
       const sid = `real-tools-${Date.now()}` as GenerateOptions['sessionId']
 
       // 第 1 轮：无工具（usesTools = false）
@@ -340,7 +374,7 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)(
           tools: [TOOL],
           messages,
         })
-        expect(step.failureCode).toBeUndefined()
+        expect(step.failureCode, `MCP batches completed: ${toolBatches}`).toBeUndefined()
         messages.push(
           createAssistantMessage({ content: step.blocks, source: { provider: 'antigravity-acp', model: MODEL } }),
         )

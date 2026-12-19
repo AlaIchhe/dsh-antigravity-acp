@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.4.2 · 2026-12-19（修复托管新会话 429 与额度误报）
+
+- **调整托管 Agent 与会话指令的分工**（[#32](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/32)、[#33](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/33)）：`dsh-bridge` 保留原名称、描述、工具白名单和权限钩子，原正文逐字移入新会话的 `<dsh-tool-policy>`，不再作为自定义 Agent 系统提示段。新增[真实会话验收](development.md)，与只验证握手的契约检查分开。见[实机记录 #73–75](claims.md)。
+- **修复通用 429 被误报为额度耗尽**（[#32](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/32)、[#33](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/33)）：`Resource has been exhausted (e.g. check quota).` 无论是否带 `RESOURCE_EXHAUSTED (code 429)` 前缀，都按 `AGY_UPSTREAM_ERROR_NOTICE` 结束本轮。只有上游明确说明额度或积分耗尽时才返回 `QUOTA`。未新增重试或切换 Agent；此项修复不改变上游是否接受请求。
+
+- **升级后请新建对话验证**，无需删除旧会话或修改托管文件。`agy 1.6.1` 实测 Gemini Neon 新会话返回 `OK`，Claude Sonnet 5.5 连续两批 MCP 工具调用通过。原生读取拒绝后的续轮曾超时一次，同配置复测通过。真实的账号额度限制仍然有效。
+
 ## 2.4.1 · 2026-12-19（原生 `read_file`/`view_file` 带内拒绝加固与 `agy 1.6.1` 基线同步）
 
 - **修复：模型改用原生 `read_file`/`view_file` 时不再整轮中断，`AGY_NATIVE_ACTIVITY_REFUSED` 报错点名被拒的原生工具**（PR #31，[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[docs/claims.md](claims.md) #72）：

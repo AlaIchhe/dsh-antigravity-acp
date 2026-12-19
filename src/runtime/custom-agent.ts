@@ -41,6 +41,8 @@ export interface ManagedCustomAgentOptions {
 
 export function buildManagedCustomAgentMarkdown(options: ManagedCustomAgentOptions = {}): string {
   const tools = options.enableNativeImageGeneration === true ? ['read_file', 'generate_image'] : ['read_file']
+  // #32/#33：只声明 Agent 配置。正文会被 agy 解析成系统提示段；会话说明原文统一由
+  // transcript.ts 的 TOOL_POLICY_TEXT 发送，工具权限仍由白名单、Hook 和 ACP 审批控制。
   return [
     '---',
     `name: ${MANAGED_CUSTOM_AGENT_NAME}`,
@@ -55,7 +57,6 @@ export function buildManagedCustomAgentMarkdown(options: ManagedCustomAgentOptio
     'hooks:',
     '  - ../../hooks.json',
     '---',
-    'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
     '',
   ].join('\n')
 }

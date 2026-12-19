@@ -187,7 +187,7 @@ describe.skipIf(!REAL_TESTS_ENABLED)('真机回归：原生 read_file 被带内�
     // 没有 AGY_NATIVE_ACTIVITY_REFUSED，也没有被吞掉的异常结束。
     expect(
       finishes.filter((kind) => kind !== 'tool-calls' && kind !== 'stop'),
-      `回合出现了异常结束：${finishes.join(' | ')}\n${logs}`,
+      `回合出现了异常结束：${finishes.join(' | ')}\n${lastFailure}\n${logs}`,
     ).toEqual([])
     expect(finishes.at(-1), `回合没有正常收尾：${finishes.join(' | ')}\n${logs}`).toBe('stop')
     expect(logs).not.toContain('拒绝原生能力请求')
