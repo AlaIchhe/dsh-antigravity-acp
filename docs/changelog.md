@@ -4,15 +4,19 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
-## 未发布
+## 2.4.1 · 2026-12-19（原生 `read_file`/`view_file` 带内拒绝加固与 `agy 1.6.1` 基线同步）
 
 - **修复：模型改用原生 `read_file`/`view_file` 时不再整轮中断，`AGY_NATIVE_ACTIVITY_REFUSED` 报错点名被拒的原生工具**（PR #31，[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[docs/claims.md](claims.md) #72）：
   - 现象：2026-12-18/19 两次 `claude-opus-5-5` 会话在正常使用随会话工具若干步后，读文件时改用原生 `read_file`。托管钩子把它送进 `session/request_permission`，插件按红线拒绝；而 `agy` 在确认被拒的同一 goroutine 内即取消整轮——同批并行调用全部 `Step was canceled`、其后不再有模型请求，DSH 只看到一段 reasoning 后的 `AGY_NATIVE_ACTIVITY_REFUSED`。被拒的权限请求救不回来，能救的只有不让它走这条路。
   - 托管 `hooks/force-ask.mjs` 由恒返回 `force_ask` 改为门控：路径落在当前会话自己的 `brain/<conversationId>/` 目录内（`agy` 落盘的工具图片、原生生成的图片，插件可能放行）时仍 `force_ask`，交 `media-path-guard` 裁决；其余原生读取直接 `{"decision":"deny","reason":…}` 带内拒绝，原因写明只是这一次原生调用被拒、请改用 `mcp_dsh-tools_read` 继续。同一 matcher 里的 `generate_image`，以及认不出 `toolCall` 或路径参数的载荷，仍回落 `force_ask`（即原行为）；认不出会话 id 时，任何 `brain/<id>/` 目录内的路径都交插件裁决。钩子只看路径字符串、不做任何文件系统访问（同步 stat/realpath 在挂起的挂载上会拖过钩子超时，而超时即 fail-open），字面路径里不含 `brain/<id>/` 的软链接别名因此会被拒绝，模型改用随会话工具读图即可。没有扩大任何放行范围：钩子只会把原本要交插件裁决的请求提前拒掉；仍交插件裁决的请求被插件拒绝时，回合照旧结束。
   - 钩子按「`agy` 对出错或超时的用户/工作区钩子 fail-open」设计：任何异常都回落 `force_ask`、只输出一个 JSON 对象、以 0 退出；stdin 不关闭时在钩子超时前 5 秒主动回落，node 启动本身已经吃掉预算时立即回落。`DSH_READ_GATE_DEBUG=1` 时把被兜底的内部异常写到 stderr，测试据此断言没有用例是靠兜底通过的。
+  - **合并期契约加固**：对齐 `agy 1.6.1` `hooks.proto` / `media-path-guard.ts` 契约，直接拒绝含 `..` 穿越段的路径（避免原字符串误命中 `brain/<id>/` 退回 `force_ask`）；载荷提供权威 `artifactDirectoryPath` 时优先按精确目录前缀匹配以消除工作区伪造 `brain/<id>/` 误判；缺失显式会话 ID 时补充读取 `jsonhook.runCommandHook` 注入的 `ANTIGRAVITY_CONVERSATION_ID` 环境变量；将 `nativeReadToolLabel` 重命名为 `nativeToolLabel` 并补齐单测。
   - `turn-runner` 记录每次被拒的原生能力名称（工具名只收 snake_case、ACP 方法名只收 `fs/read_text_file` 这种两段式，`mcp_` 前缀的桥工具不点名），`AGY_NATIVE_ACTIVITY_REFUSED` 末尾追加「被拒的原生能力：…」；`onNativeRefusal` 回调与日志同步带上名称。
-  - **测试**：新增 [tests/managed-read-gate-hook.test.ts](../tests/managed-read-gate-hook.test.ts)（真实子进程跑钩子：35 个 stdin 载荷的决策表、stdin 不关闭时的看门狗、与 `media-path-guard` 及桥服务名的钉死、只导入 `node:path`、落盘一致）、[tests/native-refusal-message.test.ts](../tests/native-refusal-message.test.ts)（`PromptTurn` 报错文案，拒绝响应与输出块保持不变）与真机 [tests/real-native-read-gate.test.ts](../tests/real-native-read-gate.test.ts)。
+  - **测试**：新增 [tests/managed-read-gate-hook.test.ts](../tests/managed-read-gate-hook.test.ts)（真实子进程跑钩子：40 个 stdin 载荷决策表、看门狗、`..` 穿越、`artifactDirectoryPath` 与 `ANTIGRAVITY_CONVERSATION_ID` 兜底、与 `media-path-guard` 及桥服务名的钉死、只导入 `node:path`、落盘一致）、[tests/native-refusal-message.test.ts](../tests/native-refusal-message.test.ts)（`PromptTurn` 报错文案，拒绝响应与输出块保持不变）与真机 [tests/real-native-read-gate.test.ts](../tests/real-native-read-gate.test.ts)。
   - **真机验证**（`agy 1.5.32` 与 `agy 1.6.1`）：`claude-opus-5-5` 与 `gemini-4-neon` 均通过，最终版钩子在两版上各复跑一次、均未跳过——模型在同一步并行发出原生 `read_file` 与 `mcp_dsh-tools_read`，原生调用以 `tool call denied by pre-tool hook` 失败，同批桥调用照常完成，回合正常收尾并读出金丝雀串。模型若直接遵守工具策略、不碰原生工具，用例在基线断言后显式跳过。
+- **契约基线：同步 `agy 1.6.1` 契约快照并登记 `gemini-helium` 实测上限**（[tests/contracts/fixtures/agy-contract-snapshot.json](../tests/contracts/fixtures/agy-contract-snapshot.json)、[docs/claims.md](claims.md) #71、[README.md](../README.md)、[docs/reference.md](reference.md)）：
+  - 核验 `agy 1.6.1` 对 ACP 协议零破坏性变更，隔离真机探针证实新模型 `gemini-helium`（`low`/`medium`/`high`/`xhigh`）`usage_update.size = 1,048,576`、`maxOutputTokens = 262,144`，有效上限 `786,432` 与现有 `AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW` 一致。
+- **验证**：`npm run check`（含 `agy 1.6.1` 离线 + 零 token 活体契约门禁）与 `CI=true npm run check`（25 套件通过 / 1 跳过，323 passed / 6 skipped）全绿。
 
 ## 2.4.0 · 2026-12-18（MCP 工具预载就绪门禁与非阻塞 SWR 实时推送额度架构）
 
