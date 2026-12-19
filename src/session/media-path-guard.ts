@@ -11,10 +11,10 @@ import { fileURLToPath } from 'node:url'
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import { isRecord } from '../core/guards.js'
 
-const NATIVE_MEDIA_READ_TOOLS = new Set(['read_file', 'view_file'])
+export const NATIVE_MEDIA_READ_TOOLS = new Set(['read_file', 'view_file'])
 const NATIVE_IMAGE_GEN_TOOL = 'generate_image'
-const MEDIA_PATH_FIELDS = ['Path', 'path', 'file_path', 'filePath', 'AbsolutePath', 'absolute_path'] as const
-const OFFLOADED_MEDIA_TAIL_RE =
+export const MEDIA_PATH_FIELDS = ['Path', 'path', 'file_path', 'filePath', 'AbsolutePath', 'absolute_path'] as const
+export const OFFLOADED_MEDIA_TAIL_RE =
   /(?:^|\/)brain\/([^/]+)\/\.system_generated\/steps\/\d+\/media_\d+(?:_[0-9a-f]+)?\.(?:png|jpe?g|webp|gif)$/i
 const SAFE_GENERATED_IMAGE_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.(?:png|jpe?g|webp|gif)$/i
 const SAFE_IMAGE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
