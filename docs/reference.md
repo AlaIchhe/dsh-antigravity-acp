@@ -17,7 +17,7 @@
 
 ### CLI 能力与版本
 
-- 插件当前要求的官方 `agy` 最低基线为 `1.5.28`（依赖 `agy login --status` 登录态探测、原生 `session/resume` / `session/fork` 与逐轮 `messageId` 精确分叉），推荐基线为 `1.5.32+` 并已实测验证至 `1.6.0`（接通 ACP 侧 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，可将 Gemini 4 / Claude 5.5 / Argon 有效上下文上限分别释放至 `786,432` / `872,000` / `983,040`，证据见[上游行为记录](claims.md)第 68、69 项）。
+- 插件当前要求的官方 `agy` 最低基线为 `1.5.28`（依赖 `agy login --status` 登录态探测、原生 `session/resume` / `session/fork` 与逐轮 `messageId` 精确分叉），推荐基线为 `1.5.32+` 并已实测验证至 `1.6.1`（接通 ACP 侧 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，可将 Gemini 4 & Helium / Claude 5.5 / Argon 有效上下文上限分别释放至 `786,432` / `872,000` / `983,040`，证据见[上游行为记录](claims.md)第 68、69、71 项）。
 - `agy usage --json`（1.5.22 起）用于查询套餐额度，不新建对话。`session/fork`（1.5.23 起）允许符合条件的子会话继承上下文。这两个版本号只描述单项能力，不是插件的完整运行要求。
 - 插件默认使用 `--cli_dir_name` 隔离 CLI 设置。1.5.25 的帮助信息已包含该参数；1.5.30 起 `agy acp` 开始遵循 `settings.json` 的 `permissions` 规则。这是两项不同的变化，证据见[上游行为记录](claims.md)第 64、65 项。
 - DSH 的普通分叉与带有父会话标识的子会话并不等价。后者满足条件时可走 ACP `session/fork`，不能分叉时可能需要用已有历史重建。

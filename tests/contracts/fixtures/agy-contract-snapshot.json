@@ -1,11 +1,11 @@
 {
   "generatedBy": "scripts/sync-agy-contract-fixtures.mjs",
-  "capturedAt": "2026-12-18T02:56:13.430Z",
-  "contentSha256": "bc3c22e2d91ee26dd5ea4a48f07cb6c3b14b0ccb7a73873661187ccc64706542",
+  "capturedAt": "2026-12-19T04:26:40.501Z",
+  "contentSha256": "e1450ee5c2b4dc9d873620eb932876f64ad1f5b8e7ff4dea2f928c844dab46bc",
   "snapshot": {
     "schemaVersion": 1,
-    "agyVersion": "1.6.0",
-    "binarySha256": "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df",
+    "agyVersion": "1.6.1",
+    "binarySha256": "93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57",
     "cli": {
       "rootFlags": [
         "--add-dir",
@@ -318,7 +318,7 @@
         "usage": {
           "conversation_id": "",
           "status": "SUCCESS",
-          "response": "Gemini Models\tWeekly Limit Remaining\t1%\t2026-12-20T02:00:09Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-12-18T06:03:30Z\nClaude and GPT models\tWeekly Limit Remaining\t76%\t2026-12-21T09:42:40Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+          "response": "Gemini Models\tWeekly Limit Remaining\t1%\t2026-12-20T02:00:09Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-12-19T06:01:35Z\nClaude and GPT models\tWeekly Limit Remaining\t76%\t2026-12-21T09:42:40Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
           "duration_seconds": 0,
           "num_turns": 0,
           "usage": {
@@ -335,14 +335,14 @@
               "groups": [
                 {
                   "name": "Gemini Models",
-                  "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)",
+                  "description": "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)",
                   "buckets": [
                     {
                       "id": "gemini-weekly",
                       "name": "Weekly Limit Remaining",
-                      "description": "You have used some of your weekly limit, it will fully refresh in 2 days.",
+                      "description": "You have used some of your weekly limit, it will fully refresh in 1 day.",
                       "window": "weekly",
-                      "remaining_fraction": 0.008828633464872837,
+                      "remaining_fraction": 0.0066802664659917355,
                       "reset_time": "2026-12-20T02:00:09Z"
                     },
                     {
@@ -350,7 +350,7 @@
                       "name": "Five Hour Limit Remaining",
                       "window": "5h",
                       "remaining_fraction": 1,
-                      "reset_time": "2026-12-18T06:03:30Z"
+                      "reset_time": "2026-12-19T06:01:35Z"
                     }
                   ]
                 },
@@ -361,7 +361,7 @@
                     {
                       "id": "3p-weekly",
                       "name": "Weekly Limit Remaining",
-                      "description": "You have used some of your weekly limit, it will fully refresh in 3 days, 8 hours.",
+                      "description": "You have used some of your weekly limit, it will fully refresh in 2 days, 8 hours.",
                       "window": "weekly",
                       "remaining_fraction": 0.7641804814338684,
                       "reset_time": "2026-12-21T09:42:40Z"
@@ -381,7 +381,7 @@
         "model": {
           "conversation_id": "",
           "status": "SUCCESS",
-          "response": "gemini-4-neon-high\tGemini 4 Neon (High)\n",
+          "response": "gemini-4-neon-high\tGemini Neon (High)\n",
           "duration_seconds": 0,
           "num_turns": 0,
           "usage": {
@@ -395,7 +395,7 @@
             "name": "model",
             "data": {
               "id": "gemini-4-neon-high",
-              "label": "Gemini 4 Neon (High)",
+              "label": "Gemini Neon (High)",
               "effort": "high",
               "is_default": false
             }
@@ -509,7 +509,7 @@
           "requiredInAny": true
         },
         "Prompt": {
-          "occurrences": 6,
+          "occurrences": 7,
           "requiredInAny": true
         },
         "StartLine": {
@@ -581,7 +581,7 @@
         },
         "agentInfo": {
           "name": "Antigravity ACP Server",
-          "version": "1.6.0"
+          "version": "1.6.1"
         },
         "authMethods": [
           {
