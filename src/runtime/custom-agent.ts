@@ -41,10 +41,12 @@ export interface ManagedCustomAgentOptions {
 
 export function buildManagedCustomAgentMarkdown(options: ManagedCustomAgentOptions = {}): string {
   const tools = options.enableNativeImageGeneration === true ? ['read_file', 'generate_image'] : ['read_file']
+  // Issue #33：上游会对旧版的特定 agent.md 描述与正文组合返回 HTTP 429（RESOURCE_EXHAUSTED）。
+  // 展示描述与默认正文改用中性、通用的文案；下面的工具裁剪、权限 hook 与启动参数保持不变。
   return [
     '---',
     `name: ${MANAGED_CUSTOM_AGENT_NAME}`,
-    'description: Minimal DeepSeek Harness bridge agent with default prompt sections excluded and native tools strictly gated by PreToolUse hook',
+    'description: Helpful coding assistant.',
     'mainAgent: true',
     'subagent: false',
     'excludeDefaultComponents: true',
@@ -55,7 +57,7 @@ export function buildManagedCustomAgentMarkdown(options: ManagedCustomAgentOptio
     'hooks:',
     '  - ../../hooks.json',
     '---',
-    'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
+    'You are a helpful AI assistant operating in a coding environment. Follow the session instructions and use only the tools declared in this session.',
     '',
   ].join('\n')
 }

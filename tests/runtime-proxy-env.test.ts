@@ -393,6 +393,14 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const managed = await ensureManagedCustomAgent(dir)
     expect(managed.agentName).toBe(MANAGED_CUSTOM_AGENT_NAME)
     expect(readFileSync(managed.agentFile, 'utf8')).toBe(MANAGED_CUSTOM_AGENT_MARKDOWN)
+    // Issue #33：旧版的特定描述/正文组合会触发上游 HTTP 429；断言托管 Agent 保持经实测可用的中性文案。
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('description: Helpful coding assistant.')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain(
+      'You are a helpful AI assistant operating in a coding environment. Follow the session instructions and use only the tools declared in this session.',
+    )
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).not.toContain('Minimal DeepSeek Harness bridge agent')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).not.toContain('operating inside DeepSeek Harness (DSH)')
+    expect(MANAGED_CUSTOM_AGENT_MARKDOWN).not.toContain('native tools strictly gated by PreToolUse hook')
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('excludeDefaultComponents: true')
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).toContain('- read_file')
     expect(MANAGED_CUSTOM_AGENT_MARKDOWN).not.toContain('- generate_image')
