@@ -8,10 +8,13 @@
  *   并以官方 `--add-dir <dir> --agent dsh-bridge` 启动 `agy acp`，可零侵入用户工作区地剔除
  *   全部默认提示段与写/执行/搜索/子智能体内置工具，仅保留 `read_file` 用于 Issue #13 场景回读
  *   `agy` 无条件落盘的 MCP 工具图片（`brain/<sessionId>/.system_generated/steps/<N>/media_*`）；
- * - 同时通过同目录 `hooks.json` 挂载官方 `PreToolUse` hook（`matcher: "read_file|view_file"`，
- *   输出 `{"decision":"force_ask"}`），强制所有原生 `read_file`/`view_file`（含工作区内文件与
- *   `brain` 目录）一律进入 ACP `session/request_permission`，统一由插件侧四重锁死的
- *   `matchOffloadedMediaRead` 审决，彻底消除免审旁路读取风险。
+ * - 同时通过同目录 `hooks.json` 挂载官方 `PreToolUse` hook（`matcher: "read_file|view_file|generate_image"`）。
+ *   其中原生 `read_file`/`view_file` 由 `MANAGED_READ_GATE_HOOK_SCRIPT` 门控：目标落在当前会话自己的
+ *   `brain/<conversationId>/` 目录内（`agy` 落盘的工具图片与原生生成的图片，插件可能放行）时输出
+ *   `{"decision":"force_ask"}`，进入 ACP `session/request_permission` 交插件侧的路径守卫审决；
+ *   其余原生读取直接输出 `{"decision":"deny", "reason": …}` 带内拒绝并指向随会话工具。原因见
+ *   `docs/claims.md` #72：被插件拒绝的权限请求会让 `agy` 立即取消整轮，模型没有机会改用其它工具，
+ *   而带内拒绝只让这一次调用失败。钩子不会放行任何原本要交插件裁决的请求。
  * - 结合 `agy 1.5.27+` 对“无静态权限资源工具”生效的 `PreToolUse` 修复，额外为 `dsh-bridge`
  *   残余的 3 个内置工具（`manage_task` / `list_resources` / `read_resource`）挂载显式
  *   `{"decision":"deny"}` hook（上游 `CompileToolMatcher` 自动加 `\A(?:...)\z` 全串锚定，
@@ -59,7 +62,275 @@ export function buildManagedCustomAgentMarkdown(options: ManagedCustomAgentOptio
 
 export const MANAGED_CUSTOM_AGENT_MARKDOWN = buildManagedCustomAgentMarkdown()
 
-export const MANAGED_FORCE_ASK_HOOK_SCRIPT = 'process.stdout.write(\'{"decision":"force_ask"}\\n\')\n'
+/** 门控钩子带内拒绝的原生读文件工具（`view_file` 是 `read_file` 的调用别名）。 */
+export const MANAGED_READ_GATE_TOOLS = ['read_file', 'view_file'] as const
+/** 门控钩子读取目标路径的参数名，与 `src/session/media-path-guard.ts` 的字段表一致（由测试钉死，避免 runtime → session 依赖）。 */
+export const MANAGED_READ_GATE_PATH_FIELDS = [
+  'Path',
+  'path',
+  'file_path',
+  'filePath',
+  'AbsolutePath',
+  'absolute_path',
+] as const
+/** 门控钩子等待 stdin 时预留的余量：必须早于 agy 的钩子超时作出决定，否则 agy 会按钩子失败 fail-open 放行。 */
+export const MANAGED_READ_GATE_STDIN_MARGIN_MS = 5_000
+/** deny 原因里指向的随会话 MCP 服务名，与 `BRIDGE_MCP_SERVER_NAME` 一致（由测试钉死）。 */
+export const MANAGED_READ_GATE_BRIDGE_SERVER = 'dsh-tools'
+
+/**
+ * 生成落盘为 `hooks/force-ask.mjs` 的门控脚本。脚本在 agy 拉起的独立 node 进程里运行，必须自包含
+ * （只用 Node 内置模块），下面几个事实在生成时内联，不靠运行时导入：
+ * - `MANAGED_READ_GATE_TOOLS` / `MANAGED_READ_GATE_PATH_FIELDS`：拒绝范围与路径参数名；
+ * - `MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC`：agy 的钩子超时，stdin 看门狗必须早于它；
+ * - `MANAGED_READ_GATE_BRIDGE_SERVER`：deny 原因里指向的随会话工具。
+ *
+ * 脚本对 `agy` 载荷的读取保持宽容：认不出 `toolCall` 或路径参数时回落 `force_ask`（插件仍会按原逻辑拒绝）；
+ * 认不出会话 id 时，任何 `brain/<id>/` 目录内的路径都交插件裁决，工作区路径照样 `deny`。
+ */
+export function buildManagedReadGateHookScript(): string {
+  return String.raw`// dsh-bridge PreToolUse gate for native read_file / view_file (written by dsh-bundle-antigravity-acp).
+//
+// A native read that reaches session/request_permission and is refused by the DSH plugin ends the WHOLE
+// turn: agy cancels the cascade as soon as a confirmation is denied, so the model never gets to redo the
+// read with a session tool. An in-band deny only fails that one call and hands the model a reason it can act on.
+//
+// Verdicts:
+// - the target is inside the current conversation's own brain/<conversationId>/ directory (offloaded or
+//   generated images the plugin may allow) -> force_ask: the plugin stays the only authority;
+// - any other native read -> deny, in-band, pointing at the session tool;
+// - anything that cannot be decided (unreadable stdin, unknown payload shape, internal error) -> force_ask,
+//   which is exactly what this hook did before.
+//
+// agy fails OPEN when a workspace hook crashes or times out, so this script always prints exactly one JSON
+// decision and always exits 0. No code path here can print "allow". The script never touches the file system:
+// a blocking stat or realpath on a stalled mount would outlast the hook timeout, and agy would then fail open.
+import { isAbsolute, resolve } from 'node:path'
+
+const ASK = '{"decision":"force_ask"}\n'
+const NATIVE_READ_TOOLS = new Set(${JSON.stringify(MANAGED_READ_GATE_TOOLS)})
+const PATH_FIELDS = ${JSON.stringify(MANAGED_READ_GATE_PATH_FIELDS)}
+const ID_FIELDS = ['conversationId', 'sessionId', 'session_id']
+const WIN_DRIVE_RE = /^[A-Za-z]:\//
+const WIN_DRIVE_OR_ABS_RE = /^(?:[A-Za-z]:\/|\/)/
+const CONTROL_CHARS_RE = /[\x00-\x1f]/
+// agy aborts the hook after HOOK_TIMEOUT_MS and then fails open: decide well before that.
+const HOOK_TIMEOUT_MS = ${MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC * 1000}
+const STDIN_MARGIN_MS = ${MANAGED_READ_GATE_STDIN_MARGIN_MS}
+const MAX_STDIN_CHARS = 1000000
+// 测试用：把被兜底吞掉的内部异常写到 stderr，生产环境保持静默。
+const DEBUG = process.env.DSH_READ_GATE_DEBUG === '1'
+const BRIDGE_READ_TOOL = ${JSON.stringify(`mcp_${MANAGED_READ_GATE_BRIDGE_SERVER}_read`)}
+
+function isRecord(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+function report(error) {
+    if (!DEBUG) return
+    try {
+        process.stderr.write(String(error && error.stack ? error.stack : error) + '\n')
+    } catch {}
+}
+let emitted = false
+function emit(text) {
+    if (emitted) return
+    emitted = true
+    try {
+        process.stdout.write(text)
+    } catch (error) {
+        report(error)
+    }
+}
+function deny(toolName) {
+    return JSON.stringify({
+        decision: 'deny',
+        reason:
+            'The native tool "' + toolName + '" is disabled in the DeepSeek Harness integration. '
+            + 'Only this native call is refused; the file itself is not off limits. '
+            + 'Redo the same read with the session tool "read" of the ${MANAGED_READ_GATE_BRIDGE_SERVER} MCP server '
+            + '(tool name ' + BRIDGE_READ_TOOL + ', or ' + BRIDGE_READ_TOOL.replace('_read', '_<hash>_read')
+            + '; use the matching read_image tool for pictures), then carry on with the task.',
+    }) + '\n'
+}
+function stripFileUrl(raw) {
+    if (!/^file:\/\//i.test(raw)) return raw
+    let out = raw.replace(/^file:\/\//i, '')
+    if (/^localhost\//i.test(out)) out = out.slice('localhost'.length)
+    // 查询与片段不属于路径：先切掉再解码，解码失败按判不定处理。
+    out = out.split(/[?#]/)[0]
+    // file:///C:/… 去掉协议后剩 /C:/…，盘符前多出的那个斜杠不是路径的一部分。
+    out = out.replace(/^\/([A-Za-z]:\/)/, '$1')
+    try {
+        return decodeURIComponent(out)
+    } catch {
+        return undefined
+    }
+}
+function posixOf(pathText) {
+    return pathText.replace(/\\/g, '/')
+}
+/** Windows 盘符路径不区分大小写，其余原样比较。 */
+function pathKey(pathText) {
+    return WIN_DRIVE_RE.test(pathText)
+        ? (value) => value.toLowerCase()
+        : (value) => value
+}
+/** 路径里所有 brain/<id>/ 段的 id，按出现顺序；id 后面必须还有路径段。按段扫描而不是用正则：相邻的 brain/x/brain/y/ 共用斜杠，正则会漏掉内层。 */
+function brainDirIdsOf(pathText) {
+    const key = pathKey(pathText)
+    const segments = posixOf(pathText).split('/')
+    const ids = []
+    for (let i = 0; i + 2 < segments.length; i += 1) {
+        if (key(segments[i]) === 'brain' && segments[i + 1] !== '') ids.push(key(segments[i + 1]))
+    }
+    return ids
+}
+/** 拒绝含 .. 路径段的穿越拼法（与 media-path-guard.ts 的 hasUnsafePathSyntax 保持一致）。 */
+function hasDotDotSegment(pathText) {
+    return posixOf(pathText).split('/').some((segment) => segment === '..')
+}
+function normalizeComparable(pathText, cwd) {
+    const posix = posixOf(pathText)
+    const isWin = WIN_DRIVE_RE.test(posix)
+    let candidate = posix
+    if (!isWin && !isAbsolute(pathText) && typeof cwd === 'string' && cwd !== '') {
+        candidate = posixOf(resolve(cwd, pathText))
+    } else if (WIN_DRIVE_OR_ABS_RE.test(posix)) {
+        candidate = posix.replace(/\/+/g, '/')
+    }
+    if (candidate.length > 1) candidate = candidate.replace(/\/+$/, '')
+    return isWin ? candidate.toLowerCase() : candidate
+}
+/** 载荷里的会话 id：显式字段优先（它们就是 brain 目录的名字）；都没有时才取 transcriptPath 里离文件最近的那个 brain/<id>/ 段。 */
+function conversationIdsOf(input) {
+    const ids = new Set()
+    for (const field of ID_FIELDS) {
+        const value = input[field]
+        if (typeof value === 'string' && value.trim() !== '') ids.add(value.trim())
+    }
+    if (ids.size > 0) return [...ids]
+    const envConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID
+    if (typeof envConversationId === 'string' && envConversationId.trim() !== '') {
+        ids.add(envConversationId.trim())
+        return [...ids]
+    }
+    const transcriptPath = input.transcriptPath
+    if (typeof transcriptPath === 'string') {
+        const nested = brainDirIdsOf(transcriptPath)
+        if (nested.length > 0) ids.add(nested[nested.length - 1])
+    }
+    return [...ids]
+}
+/**
+ * 目标是否落在会话 brain 目录内。只看路径字符串：
+ * - 任何含控制字符或 .. 段的路径直接返回 false（带内 deny，与 media-path-guard.ts 契约一致）；
+ * - 载荷提供权威 artifactDirectoryPath（hooks.proto）时优先按精确目录前缀匹配，消除工作区伪造 brain/<id>/ 误命中；
+ * - 否则按原样与按 cwd 规范化两种拼法扫描 brain/<id>/ 段。ids 为空时任意会话目录都算，交插件按会话锁裁决。
+ */
+function insideConversationBrain(pathText, ids, cwd, artifactDir) {
+    if (CONTROL_CHARS_RE.test(pathText) || hasDotDotSegment(pathText)) return false
+    if (typeof artifactDir === 'string' && artifactDir.trim() !== '') {
+        const trimmedDir = artifactDir.trim()
+        if (!CONTROL_CHARS_RE.test(trimmedDir) && !hasDotDotSegment(trimmedDir)) {
+            const dirKey = normalizeComparable(trimmedDir, undefined)
+            const targetKey = normalizeComparable(pathText, cwd)
+            const isWin = WIN_DRIVE_RE.test(posixOf(trimmedDir))
+            const comparableTarget = isWin ? targetKey.toLowerCase() : targetKey
+            const comparableDir = isWin ? dirKey.toLowerCase() : dirKey
+            return comparableTarget.startsWith(comparableDir + '/')
+        }
+    }
+    const candidates = [posixOf(pathText)]
+    const base = isAbsolute(pathText)
+        ? pathText
+        : typeof cwd === 'string' && cwd !== ''
+          ? resolve(cwd, pathText)
+          : undefined
+    if (base !== undefined) candidates.push(posixOf(resolve(base)))
+    const key = pathKey(pathText)
+    const known = ids.map((id) => key(id))
+    for (const candidate of candidates) {
+        for (const id of brainDirIdsOf(candidate)) {
+            if (ids.length === 0 || known.includes(id)) return true
+        }
+    }
+    return false
+}
+/** 纯函数：agy 传给钩子的 JSON 文本 -> 要输出的决策文本。判不定的情形一律回落 force_ask。 */
+function decide(raw) {
+    let input
+    try {
+        input = JSON.parse(raw.replace(/^\uFEFF/, ''))
+    } catch {
+        return ASK
+    }
+    if (!isRecord(input)) return ASK
+    const call = input.toolCall
+    if (!isRecord(call)) return ASK
+    const toolName = typeof call.name === 'string' ? call.name : ''
+    // 只有读文件工具在这里拒绝；同一 matcher 里的其它工具（generate_image）与认不出名字的情形交插件裁决。
+    if (!NATIVE_READ_TOOLS.has(toolName)) return ASK
+    const args = call.args
+    if (!isRecord(args)) return ASK
+    const paths = PATH_FIELDS.map((field) => args[field]).filter((value) => typeof value === 'string' && value.trim() !== '')
+    // 判不出要读哪个路径：不猜，交插件按原逻辑裁决（它会拒绝）。
+    if (paths.length === 0) return ASK
+    const ids = conversationIdsOf(input)
+    const cwd = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : undefined
+    const artifactDir = typeof input.artifactDirectoryPath === 'string' && input.artifactDirectoryPath.trim() !== ''
+        ? input.artifactDirectoryPath.trim()
+        : undefined
+    for (const rawPath of paths) {
+        const stripped = stripFileUrl(rawPath.trim())
+        if (stripped === undefined || !insideConversationBrain(stripped, ids, cwd, artifactDir)) return deny(toolName)
+    }
+    return ASK
+}
+function decideSafe(raw) {
+    try {
+        return decide(raw)
+    } catch (error) {
+        report(error)
+        return ASK
+    }
+}
+
+let watchdog 
+let settled = false
+function settle(verdict) {
+    if (settled) return
+    settled = true
+    emit(verdict)
+    try {
+        clearTimeout(watchdog)
+        // stdin 迟迟不关（没有 EOF）时主动放开，否则进程退不出去；已 EOF 时调用无副作用。
+        process.stdin.destroy()
+    } catch {}
+}
+
+let raw = ''
+try {
+    process.stdin.setEncoding('utf8')
+    process.stdin.on('data', (chunk) => {
+        if (raw.length < MAX_STDIN_CHARS) raw += chunk
+    })
+    process.stdin.on('end', () => settle(decideSafe(raw)))
+    process.stdin.on('error', () => settle(ASK))
+    // 从 node 进程启动算起留出余量：拖过 agy 的钩子超时会被 agy 判为钩子失败并放行；
+    // node 启动本身已经吃掉预算时不再等 stdin，立即回落。
+    watchdog = setTimeout(
+        () => settle(ASK),
+        Math.max(0, HOOK_TIMEOUT_MS - STDIN_MARGIN_MS - process.uptime() * 1000),
+    )
+} catch (error) {
+    report(error)
+    settle(ASK)
+}
+`
+}
+
+/** 落盘为 `<cacheDir>/managed-agent/.agents/hooks/force-ask.mjs` 的门控脚本（见 `buildManagedReadGateHookScript`）。 */
+export const MANAGED_READ_GATE_HOOK_SCRIPT = buildManagedReadGateHookScript()
 
 export const MANAGED_DENY_NATIVE_HOOK_SCRIPT =
   'process.stdout.write(\'{"decision":"deny","reason":"Native agy tool is disabled in DSH; use DSH session tools instead."}\\n\')\n'
@@ -129,7 +400,7 @@ export interface ManagedCustomAgentProfile {
 }
 
 /**
- * 幂等准备插件托管的最小 `agent.md` 与 `PreToolUse` `force_ask` hook：
+ * 幂等准备插件托管的最小 `agent.md` 与 `PreToolUse` 门控钩子（`force-ask.mjs` / `deny-native.mjs`）：
  * - 位于 `<cacheDir>/managed-agent/.agents/` 下（目录权限 0700）；
  * - 若内容已一致则跳过写入，避免多余磁盘 I/O 与 mtime 抖动。
  */
@@ -150,7 +421,7 @@ export async function ensureManagedCustomAgent(
 
   await mkdir(agentDir, { recursive: true, mode: 0o700 })
   await mkdir(hooksDir, { recursive: true, mode: 0o700 })
-  await writeAtomicIfChanged(hookScriptFile, MANAGED_FORCE_ASK_HOOK_SCRIPT, 0o600)
+  await writeAtomicIfChanged(hookScriptFile, MANAGED_READ_GATE_HOOK_SCRIPT, 0o600)
   await writeAtomicIfChanged(denyHookScriptFile, MANAGED_DENY_NATIVE_HOOK_SCRIPT, 0o600)
   await writeAtomicIfChanged(hooksFile, buildManagedHooksJson(nodeExecutable, platform), 0o600)
   await writeAtomicIfChanged(agentFile, buildManagedCustomAgentMarkdown(options), 0o600)

@@ -56,6 +56,14 @@ interface OpenBlock {
 
 export type PromptContent = ContentBlock[]
 
+/** 一次被拒的非预期原生活动。`toolName` 只在能安全识别出程序化工具名时给出。 */
+export interface NativeRefusalInfo {
+  kind: 'permission' | 'request'
+  detail: string
+  count: number
+  toolName?: string
+}
+
 export interface PromptTurnOptions {
   link: AgentLink
   bridge: McpToolBridge
@@ -77,7 +85,7 @@ export interface PromptTurnOptions {
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
-  onNativeRefusal?(info: { kind: 'permission' | 'request'; detail: string; count: number }): void
+  onNativeRefusal?(info: NativeRefusalInfo): void
   onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
   onBridgePermission?(tool: string): void
@@ -119,6 +127,8 @@ export class PromptTurn {
   #hasDeliveredImage = false
   #hasGeneratedImage = false
   #nativeRefusals = 0
+  /** 当前步被拒的原生工具名（按首次出现去重），只用于 `AGY_NATIVE_ACTIVITY_REFUSED` 的报错文案。 */
+  readonly #refusedNativeTools: string[] = []
   #stepTextParts: string[] = []
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
@@ -270,7 +280,7 @@ export class PromptTurn {
       return { outcome: { outcome: 'selected', optionId: allowance.optionId } }
     }
     this.#reportPermissionDiagnostic(request)
-    this.#recordNativeRefusal('permission', 'session/request_permission')
+    this.#recordNativeRefusal('permission', 'session/request_permission', nativeToolLabel(request))
     return rejection
       ? { outcome: { outcome: 'selected', optionId: rejection.optionId } }
       : { outcome: { outcome: 'cancelled' } }
@@ -278,7 +288,7 @@ export class PromptTurn {
 
   handleUnexpectedNativeRequest(method: string): void {
     if (this.terminated || this.#promptSettled) return
-    this.#recordNativeRefusal('request', method)
+    this.#recordNativeRefusal('request', method, nativeMethodLabel(method))
   }
 
   handleParkedCall(call: BridgeParkedCall): void {
@@ -333,6 +343,7 @@ export class PromptTurn {
     this.#stepTextParts = []
     this.#hasOutput = false
     this.#nativeRefusals = 0
+    this.#refusedNativeTools.length = 0
     this.#lastMessageId = undefined
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
@@ -426,9 +437,17 @@ export class PromptTurn {
     this.#parkTimer.unref?.()
   }
 
-  #recordNativeRefusal(kind: 'permission' | 'request', detail: string): void {
+  #recordNativeRefusal(kind: 'permission' | 'request', detail: string, toolName?: string): void {
     this.#nativeRefusals += 1
-    this.#callbacks.onNativeRefusal?.({ kind, detail, count: this.#nativeRefusals })
+    if (toolName !== undefined && !this.#refusedNativeTools.includes(toolName)) {
+      this.#refusedNativeTools.push(toolName)
+    }
+    this.#callbacks.onNativeRefusal?.({
+      kind,
+      detail,
+      count: this.#nativeRefusals,
+      ...(toolName !== undefined ? { toolName } : {}),
+    })
   }
 
   #reportPermissionDiagnostic(request: RequestPermissionRequest): void {
@@ -504,7 +523,11 @@ export class PromptTurn {
         this.#fail(
           {
             code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
-            message: `Antigravity ACP 本轮因拒绝了 ${this.#nativeRefusals} 次非预期原生能力或未识别工具权限请求而空结束回合`,
+            // 被插件拒绝的权限请求会让 agy 直接结束回合（docs/claims.md #72）：报错里点名被拒的工具，
+            // 用户才知道是模型改用了原生工具，而不是桥工具出错。
+            message:
+              `Antigravity ACP 本轮因拒绝了 ${this.#nativeRefusals} 次非预期原生能力或未识别工具权限请求而空结束回合` +
+              describeRefusedNativeTools(this.#refusedNativeTools),
           },
           true,
         )
@@ -682,6 +705,36 @@ export class PromptTurn {
     signal.addEventListener('abort', onAbort, { once: true })
     this.#abortCleanup = () => signal.removeEventListener('abort', onAbort)
   }
+}
+
+/**
+ * 可以原样写进报错的名称，各自只收程序化标识符的字符：原生工具名是 snake_case（`read_file`、`view_file`），
+ * ACP 方法名是 `fs/read_text_file` 这种带斜杠的两段式。title、参数、路径一律进不来。
+ */
+const NATIVE_TOOL_NAME_RE = /^[A-Za-z0-9_]{1,64}$/
+const ACP_METHOD_NAME_RE = /^[a-z][a-z0-9_]*(?:\/[a-z][a-z0-9_]*)+$/
+
+function safeNativeLabel(name: unknown, pattern: RegExp): string | undefined {
+  // 正则的行尾锚点会匹配结尾换行之前的位置，所以另外把换行排除掉。
+  return typeof name === 'string' && !/[\r\n]/.test(name) && pattern.test(name) ? name : undefined
+}
+
+/** 权限请求里的工具名；`mcp_` 前缀的是桥工具（哪怕没匹配上），不能当成原生工具点名。 */
+function nativeToolLabel(request: RequestPermissionRequest): string | undefined {
+  const label = safeNativeLabel(request.toolCall.name, NATIVE_TOOL_NAME_RE)
+  return label !== undefined && !label.startsWith('mcp_') ? label : undefined
+}
+
+function nativeMethodLabel(method: string): string | undefined {
+  return safeNativeLabel(method, ACP_METHOD_NAME_RE)
+}
+
+function describeRefusedNativeTools(toolNames: readonly string[]): string {
+  if (toolNames.length === 0) return ''
+  return (
+    `（被拒的原生能力：${toolNames.join('、')}。` +
+    `这类原生调用在本集成中不受支持，模型需改用随会话工具 mcp_${BRIDGE_MCP_SERVER_NAME}_*；agy 在权限请求被拒后会直接结束回合）`
+  )
 }
 
 function readErrorCode(error: unknown): string {

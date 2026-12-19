@@ -597,7 +597,9 @@ export class RoundOrchestrator {
         this.#deps.log?.warn(`antigravity-acp: 权限请求诊断 ${JSON.stringify(diag)}`)
       },
       onNativeRefusal: (info) => {
-        this.#deps.log?.warn(`antigravity-acp: 拒绝原生能力请求 ${info.detail}（第 ${info.count} 次）`)
+        this.#deps.log?.warn(
+          `antigravity-acp: 拒绝原生能力请求 ${info.detail}${info.toolName ? `（${info.toolName}）` : ''}（第 ${info.count} 次）`,
+        )
       },
       onNativeAutoApproved: (info) => {
         this.#deps.log?.warn(
