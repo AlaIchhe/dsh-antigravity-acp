@@ -4,6 +4,15 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.4.4 · 2026-12-21（适配 dsh-provider-ui@1.2.2 与模型选择器账号/额度子面板）
+
+- 将构建期依赖 `dsh-provider-ui` 从 `^1.2.0` 升级至 `^1.2.2`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），纳入 `Modal` 的 `showClose`/`headerAction` 扩展（1.2.1）、`readTurnTailData` 安全读取辅助与 9 个 DSH 0.3.x 槽位的完整编译期契约校验（1.2.2）。
+- 新增模型选择器扩展（[src/client/model-menu.tsx](../src/client/model-menu.tsx)、[src/client/index.tsx](../src/client/index.tsx)）：接入 `conversation.input.model.options` 与 `conversation.input.model.pane`，在选中 `antigravity-acp` 的会话中提供「账号与额度」子面板。
+  - 根菜单入口无包裹 DOM，直接渲染 `role="menuitem"` 且带 `data-model-menu-pane` 以满足方向键/Tab 导航及退出子面板后的焦点还原；仅同步读取客户端额度缓存，打开根菜单零额外 RPC。
+  - 子面板按需拉取账号列表并订阅 `watchEvents` 与 SWR 额度，支持一键切换账号（`notifyAccountChanged` 实时联动药丸与设置页）、手动刷新额度、一次性 `ref` 初始焦点、`locked` 禁用态与宿主 `reportFailure` toast 错误提示；复用 `QuotaDetails`、`useSelectedModel` 与 `summarizeModelQuota`（[src/client/quota-view.tsx](../src/client/quota-view.tsx)）。
+- 补齐中英文词条（[locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json) 共新增 7 个 `modelMenu.*` 键），同步客户端源码注释、[开发与验证文档](development.md) 及测试版本引用；补充 `tests/client-ui.test.ts` 与 `tests/client-bundle.test.ts` 对模型菜单双槽位与 6 槽位生命周期的断言。
+- 验证：`npm run check` 全绿（`check:baseline` 通过 `agy 1.6.1`；`biome check` 119 文件零错误；`tsc` 双配置零错误；`dist/client.js` 265,559 bytes；26 个测试文件 334 passed / 4 skipped，零 React `act()` 警告）。
+
 ## 2.4.3 · 2026-12-20（适配 dsh-provider-ui@1.2.0）
 
 - 将构建期依赖 `dsh-provider-ui` 从 `^1.1.2` 升级到 `^1.2.0`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），兼容泛型化的 `DshClientContext` / `DshSlotRegistry` 契约与新版浮层头部原语。
