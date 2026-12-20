@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.1.2`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.2.0`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -131,7 +131,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.0)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -236,7 +236,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.1.2 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.2.0 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',
@@ -506,10 +506,12 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
     }
   })
 
-  it('AgYQuotaPill renders multi-bucket inline miniBars and hides bars when unavailable (dsh-provider-ui v1.1.2)', async () => {
+  it('AgYQuotaPill renders multi-bucket inline miniBars, hides bars when unavailable, and uses 1.2.0 header refresh without close button', async () => {
     const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
     const settings = createFakeSettingsRemote({ showComposerQuota: true })
+    const refreshCalls: Array<Record<string, unknown>> = []
     let currentQuota: QuotaSnapshot = makeQuota({
+      plan: 'Google AI Ultra for Developers — Extended Workspace Plan',
       groups: [
         {
           id: 'gemini',
@@ -524,7 +526,10 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
       ],
     })
     const face = {
-      readQuota: async () => currentQuota,
+      readQuota: async (req?: Record<string, unknown>) => {
+        refreshCalls.push(req ?? {})
+        return currentQuota
+      },
       listModels: async () => ({ status: 'ok', models: [] }),
       listAccounts: async () => makeAccounts(),
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
@@ -548,6 +553,33 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
       expect(bars[1]?.getAttribute('data-tone')).toBe('warn')
       expect(bars[1]?.querySelector<HTMLElement>('.dp2-quota-mini-fill')?.style.width).toBe('25%')
       expect(bars[2]?.getAttribute('data-disabled')).toBe('true')
+
+      // Open popover and verify dsh-provider-ui 1.2.0 header refresh + no close button + title tooltip + Escape close
+      document.body.setAttribute('data-dpui-motion', 'reduced')
+      const pillTrigger = mounted.container.querySelector<HTMLButtonElement>('.antigravity-usage-pill')
+      expect(pillTrigger).not.toBeNull()
+      await clickElement(pillTrigger)
+      await mounted.flush(20)
+      const popover = document.querySelector('.dp2-popover')
+      expect(popover).not.toBeNull()
+      expect(popover?.querySelector('.dp2-overlay-close')).toBeNull()
+      expect(popover?.querySelector('.dp2-quota-popover-footer')).toBeNull()
+      const titleEl = popover?.querySelector('.dp2-overlay-title')
+      expect(titleEl?.getAttribute('title')).toContain('Google AI Ultra for Developers')
+      const headerRefresh = popover?.querySelector<HTMLButtonElement>('.dp2-overlay-actions .dp2-button') ?? null
+      expect(headerRefresh).not.toBeNull()
+      expect(headerRefresh?.getAttribute('data-variant')).toBe('subtle')
+      const beforeClicks = refreshCalls.length
+      await clickElement(headerRefresh)
+      await mounted.flush(40)
+      expect(refreshCalls.length).toBeGreaterThan(beforeClicks)
+      expect(refreshCalls.at(-1)?.force).toBe(true)
+
+      await React.act(async () => {
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      })
+      await mounted.flush(20)
+      expect(document.querySelector('.dp2-popover')).toBeNull()
 
       // When unavailable (error with no cached groups), inline bars must not render
       currentQuota = {

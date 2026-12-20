@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.4.3 · 2026-12-20（适配 dsh-provider-ui@1.2.0）
+
+- 将构建期依赖 `dsh-provider-ui` 从 `^1.1.2` 升级到 `^1.2.0`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），兼容泛型化的 `DshClientContext` / `DshSlotRegistry` 契约与新版浮层头部原语。
+- 适配新版 `ComposerQuotaPill` 浮层头部控制（[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：启用 `showClose={false}` 与 `refreshPlacement="header"`，移除冗余底部刷新行与顶部关闭按钮（保留 `Escape` 与点击外部关闭），长标题自动单行省略并保留悬停全称，刷新按钮自动采用 `subtle` 样式。`quota.close` 仍保留用于 `UiMessages.close`。
+- 同步客户端源码注释、[开发与验证文档](development.md) 及测试版本引用；补充 `tests/client-ui.test.ts` 与 `tests/client-bundle.test.ts` 对 `1.2.0` 浮层头部刷新按钮、无关闭按钮、标题悬停提示与 `Escape` 关闭的断言。
+- 验证：`npm run check` 全绿（26 个测试文件，332 passed / 4 skipped，零 React `act()` 警告；`dist/client.js` 248,853 bytes）。
+
 ## 2.4.2 · 2026-12-19（修复托管新会话 429 与额度误报）
 
 - **调整托管 Agent 与会话指令的分工**（[#32](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/32)、[#33](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/33)）：`dsh-bridge` 保留原名称、描述、工具白名单和权限钩子，原正文逐字移入新会话的 `<dsh-tool-policy>`，不再作为自定义 Agent 系统提示段。新增[真实会话验收](development.md)，与只验证握手的契约检查分开。见[实机记录 #73–75](claims.md)。

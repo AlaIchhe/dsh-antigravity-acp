@@ -1,9 +1,10 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.1.2`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.2.0`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
- *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`。
+ *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`；
+ * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，标题单行省略并保留悬停全称，刷新按钮自动采用 `subtle` 样式。
  */
 
 import {
@@ -297,12 +298,13 @@ export function AgYQuotaPill({
         tone={tone}
         stale={stale}
         unavailable={unavailable}
+        showClose={false}
+        refreshPlacement="header"
         onRefresh={() => {
           void refresh(true)
         }}
         refreshing={refreshing}
         refreshLabel={t('quota.refresh')}
-        closeLabel={t('quota.close')}
       >
         <QuotaDetails data={data} t={t} />
       </ComposerQuotaPill>
