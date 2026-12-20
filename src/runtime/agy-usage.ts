@@ -1,9 +1,12 @@
 /**
  * 官方 `agy` CLI 只读额度与模型清单查询（`usage --json`、`models`）。
  */
+import { withAbort } from '../core/abort.js'
 import { asRecord } from '../core/guards.js'
 import type { CliModelEntry } from '../shared/model-families.js'
 import { foldCliModelFamilies, parseAgyModels } from '../shared/model-families.js'
+import type { QuotaAllowance } from '../shared/model-groups.js'
+import { quotaAllowanceForModel } from '../shared/model-groups.js'
 import type { QuotaBucket, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { classifyAgyAccountRefusal, refusalToQuotaError } from './account-refusal.js'
 import type { CliRun } from './cli-runner.js'
@@ -12,6 +15,9 @@ import { redactSensitiveText } from './redact.js'
 
 /** Host 侧额度快照缓存有效期（CLI 单次冷启约 6–7s，2 分钟缓存 + SWR 兼顾实时性与流畅度）。 */
 export const QUOTA_CACHE_MS = 120_000
+
+/** 429 交叉校验的额度探测时限。CLI 单次冷启约 6–7s；超时或出错一律按「未知」处理，不拖住失败收尾。 */
+export const QUOTA_PROBE_TIMEOUT_MS = 12_000
 
 /** `agy 1.5.30+` 在额度 bucket 上新增的稳定 `id` 字段（兼容 `QuotaBucket`）。 */
 export interface AgyUsageBucket extends QuotaBucket {
@@ -210,5 +216,39 @@ export async function fetchAgyUsage(
         message,
       },
     }
+  }
+}
+
+/**
+ * 强制跑一次 `agy usage --json` 并判定指定模型是否还有额度。不走 Host 侧 2 分钟缓存：
+ * 调用方刚收到上游 429，缓存里的旧读数正是这次要核对的对象。
+ * 任何失败（CLI 缺失、超时、账号拒绝、输出不合预期）都返回 `unknown`，绝不抛出。
+ */
+export async function probeQuotaAllowance(
+  run: CliRun,
+  cliPath: string,
+  model: string | undefined,
+  homeDir?: string,
+  parentSignal?: AbortSignal,
+): Promise<QuotaAllowance> {
+  const controller = new AbortController()
+  const onAbort = (): void => controller.abort(parentSignal?.reason)
+  if (parentSignal?.aborted) onAbort()
+  else parentSignal?.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => controller.abort(new Error('额度探测超时')), QUOTA_PROBE_TIMEOUT_MS)
+  try {
+    // `withAbort` 限制的是等待时间：执行器收到中止后还要等子进程退出（另有终止宽限），
+    // 只发中止信号而不限等待的话，迟到的成功结果仍会被当成有效结论。
+    const snapshot = await withAbort(
+      fetchAgyUsage(run, cliPath, homeDir, controller.signal),
+      controller.signal,
+      '额度探测已中止',
+    )
+    return quotaAllowanceForModel(snapshot, model)
+  } catch {
+    return 'unknown'
+  } finally {
+    clearTimeout(timer)
+    parentSignal?.removeEventListener('abort', onAbort)
   }
 }

@@ -264,3 +264,49 @@ export function matchQuotaGroupForModel(
 ): GroupedQuotaEntry | undefined {
   return resolveQuotaGroupForModel(groups, model)?.group
 }
+
+/**
+ * 429 交叉校验：模型所属额度组的每个已知窗口至少要有这么多剩余，才判定「额度仍有余量」。
+ * 取 2% 是为了不把贴着上限的尾巴当成余量。
+ */
+export const QUOTA_ALLOWANCE_MIN_FRACTION = 0.02
+
+/**
+ * 额度交叉校验结论：
+ * - `remaining`：模型所属额度组的每个已知窗口都有余量；
+ * - `exhausted`：至少一个窗口不高于 {@link QUOTA_ALLOWANCE_MIN_FRACTION}；
+ * - `unknown`：快照不可用、没有匹配的额度组，或有启用窗口拿不出能证明高于阈值的读数。
+ */
+export type QuotaAllowance = 'remaining' | 'exhausted' | 'unknown'
+
+/**
+ * 从额度快照判定指定模型是否还有额度（纯函数，无 IO）。
+ * 上游 429 的文案分不清「套餐额度耗尽」与「按分钟的速率限制」，这里以额度组各窗口的剩余比例为准。
+ */
+export function quotaAllowanceForModel(snapshot: QuotaSnapshot, model: string | undefined): QuotaAllowance {
+  if (snapshot.status !== 'ok') return 'unknown'
+  const group = resolveQuotaGroupForModel(groupedQuotas(snapshot), model)?.group
+  if (!group) return 'unknown'
+  let exhausted = false
+  let unknown = false
+  let considered = 0
+  for (const bucket of group.buckets) {
+    if (bucket.disabled === true) continue
+    considered += 1
+    if (typeof bucket.remainingFraction === 'number') {
+      // 生产入口（`parseAgyUsage`）已过滤非法比例；这里是纯函数，手工构造的快照同样不能被当成余量。
+      if (!Number.isFinite(bucket.remainingFraction) || bucket.remainingFraction < 0 || bucket.remainingFraction > 1) {
+        unknown = true
+        continue
+      }
+      if (bucket.remainingFraction <= QUOTA_ALLOWANCE_MIN_FRACTION) exhausted = true
+      continue
+    }
+    // 没有剩余比例的窗口（例如按次数计的额度）：明确为零即耗尽；其余读数证明不了有余量，保守按未知。
+    if (bucket.remainingAmount === 0 || bucket.remainingPct === 0) exhausted = true
+    else unknown = true
+  }
+  if (considered === 0) return 'unknown'
+  if (exhausted) return 'exhausted'
+  return unknown ? 'unknown' : 'remaining'
+}

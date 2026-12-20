@@ -137,3 +137,13 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
 export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
   return classifyUpstreamErrorNotice(text, toolCallSeen)?.message
 }
+
+/**
+ * 提取单行 `⚠ …` 通告里紧跟警示符的原文（警示符后允许换行；去掉首尾空白，最长 200 字符）；
+ * 不是这种形状时返回 `undefined`。
+ * 供调用方在推翻文案分类后，仍然只转述上游原话而不带上已被否定的判断。
+ */
+export function upstreamNoticeDetail(text: string): string | undefined {
+  const warning = /^⚠[ \t]*\r?\n?[ \t]*([^\r\n]+)$/.exec(text.trim())?.[1]
+  return warning === undefined ? undefined : clipNoticeDetail(warning)
+}

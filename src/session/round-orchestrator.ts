@@ -16,6 +16,7 @@ import type { BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { withAbort } from '../core/abort.js'
 import type { AgentLink } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
+import type { QuotaAllowance } from '../shared/model-groups.js'
 import type { CatalogStore } from './catalog-store.js'
 import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
 import type { LiveSession, SessionCoordinator, TurnDeliveryOutcome } from './session-coordinator.js'
@@ -64,6 +65,15 @@ export interface RoundOrchestratorDeps {
     enableNativeImageGeneration?: boolean
   }
   readonly resolveAccount?: () => LifecycleAccountRef | undefined
+  /**
+   * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
+   * 未提供时保持按文案分类的结果。
+   */
+  readonly probeQuotaAllowance?: (
+    model: string | undefined,
+    account: LifecycleAccountRef | undefined,
+    signal?: AbortSignal,
+  ) => Promise<QuotaAllowance>
   readonly isSeededSession?: (dshSessionId: string) => boolean
   readonly resolveParentSessionId?: (dshSessionId: string) => string | undefined
   readonly imageOptions: (signal?: AbortSignal) => ImageContentOptions
@@ -453,6 +463,9 @@ export class RoundOrchestrator {
       enableNativeImageGeneration: nativeImageGenEnabled,
       workspaceCwd: sessionCwd,
       resolveWorkspaceCwd: () => this.#resolveSessionCwd(options.sessionId),
+      probeQuotaAllowance: this.#deps.probeQuotaAllowance
+        ? (signal) => this.#deps.probeQuotaAllowance!(options.model, account, signal)
+        : undefined,
       usage: {
         // 复用/恢复/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
         initialContextTokens:
@@ -705,7 +718,7 @@ export class RoundOrchestrator {
       }
     } finally {
       if (!sawFinish) {
-        if (!turn.terminated && !turn.promptSettled) {
+        if (!turn.terminated && (!turn.promptSettled || turn.quotaProbePending)) {
           turn.abort('消费者提前关闭流，取消未完成回合')
         }
         if (chatKey !== undefined && active.checkpointDirty) {
@@ -842,6 +855,7 @@ export class RoundOrchestrator {
         const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
           reused,
           consecutiveErrors: live.consecutiveErrors,
+          retryable: chunk.reason.kind === 'error' && chunk.reason.failure.code === RETRYABLE_NOTICE_CODE,
         })
         if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
           live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
@@ -888,14 +902,20 @@ async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {
   }
 }
 
+/** 额度交叉校验改判出的 DSH 标准码：DSH 会原样重试同一步，见 `classifyTurnOutcome`。 */
+const RETRYABLE_NOTICE_CODE = 'RATE_LIMIT'
+
 export function classifyTurnOutcome(
   kind: Extract<StreamChunk, { type: 'finish' }>['reason']['kind'],
   promptSettled: boolean,
-  context?: { reused?: boolean; consecutiveErrors?: number },
+  context?: { reused?: boolean; consecutiveErrors?: number; retryable?: boolean },
 ): TurnDeliveryOutcome {
   if (kind === 'aborted') return 'cancelled'
   if (kind === 'error') {
     if (!promptSettled) return 'failed'
+    // DSH 会原样重试同一步（没有新输入）。`cancelled` 会保留旧会话并推进发送游标，重试就被判成
+    // 「没有严格追加的新输入」而 unrecoverable；按 `failed` 丢弃映射，重试走冷重放。
+    if (context?.retryable === true) return 'failed'
     // 新建会话首轮即以 error 结束（例如冷重放超大历史触发 429 UPSTREAM_ERROR_NOTICE）：
     // 该 ACP 会话从未成功建立有效状态，绝不保留复用，避免下一轮「继续」重复踩坑。
     if (context?.reused === false) return 'failed'
