@@ -24,7 +24,7 @@ import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import { throwIfAborted, withAbort } from '../core/abort.js'
 import { toLlmError } from '../core/errors.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
-import type { QuotaAllowance } from '../shared/model-groups.js'
+import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import type { CatalogStore } from './catalog-store.js'
 import { classifyTurnOutcome, RoundOrchestrator } from './round-orchestrator.js'
@@ -69,6 +69,7 @@ export interface AntigravityAdapterOptions {
     model: string | undefined,
     account?: AdapterAccountRef,
     signal?: AbortSignal,
+    options?: QuotaProbeOptions,
   ) => Promise<QuotaAllowance>
   /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
   isSeededSession?: (dshSessionId: string) => boolean

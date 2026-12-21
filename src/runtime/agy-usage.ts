@@ -5,8 +5,8 @@ import { withAbort } from '../core/abort.js'
 import { asRecord } from '../core/guards.js'
 import type { CliModelEntry } from '../shared/model-families.js'
 import { foldCliModelFamilies, parseAgyModels } from '../shared/model-families.js'
-import type { QuotaAllowance } from '../shared/model-groups.js'
-import { quotaAllowanceForModel } from '../shared/model-groups.js'
+import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
+import { checkQuotaAllowanceForModel } from '../shared/model-groups.js'
 import type { QuotaBucket, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { classifyAgyAccountRefusal, refusalToQuotaError } from './account-refusal.js'
 import type { CliRun } from './cli-runner.js'
@@ -230,6 +230,7 @@ export async function probeQuotaAllowance(
   model: string | undefined,
   homeDir?: string,
   parentSignal?: AbortSignal,
+  options?: QuotaProbeOptions,
 ): Promise<QuotaAllowance> {
   const controller = new AbortController()
   const onAbort = (): void => controller.abort(parentSignal?.reason)
@@ -244,7 +245,11 @@ export async function probeQuotaAllowance(
       controller.signal,
       '额度探测已中止',
     )
-    return quotaAllowanceForModel(snapshot, model)
+    const checked = checkQuotaAllowanceForModel(snapshot, model)
+    if (options?.allowFamilyFallback === false && checked.matchKind === 'family-fallback') {
+      return 'unknown'
+    }
+    return checked.allowance
   } catch {
     return 'unknown'
   } finally {

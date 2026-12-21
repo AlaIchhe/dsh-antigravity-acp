@@ -22,9 +22,11 @@ import { AGY_TURN_ERROR, PromptTurn } from '../src/session/turn-runner.js'
 import {
   QUOTA_ALLOWANCE_MIN_FRACTION,
   type QuotaAllowance,
+  type QuotaProbeOptions,
   quotaAllowanceForModel,
 } from '../src/shared/model-groups.js'
 import type { QuotaSnapshot } from '../src/shared/rpc-contract.js'
+import { createStrictUsageEnvelope, loadVerifiedContractEnvelope } from './contracts/snapshot-loader.js'
 import { configOptionsFor, createMockAgentLink, type GenerateOptions } from './helpers/session-fixtures.js'
 
 /** 2026-12-20 本机 `agy usage --json` 的真实形状（组不带 `models`，靠组名匹配模型家族）。 */
@@ -284,25 +286,59 @@ describe('probeQuotaAllowance', () => {
     expect(await probe).toBe('unknown')
     expect(seen.signal?.aborted).toBe(true)
   })
+
+  it('validates against real agy 1.6.1 L3 usage contract snapshot and respects allowFamilyFallback', async () => {
+    const { snapshot } = loadVerifiedContractEnvelope()
+    // 真实 agy 1.6.1 slash-usage.json：gemini-weekly=0.00668 (<2% 应判 exhausted)，3p-weekly=0.764 / 3p-5h=1 (remaining)。
+    const realSample = createStrictUsageEnvelope(snapshot)
+    const realRun = async () => ({ exitCode: 0, stdout: JSON.stringify(realSample), stderr: '' })
+    expect(await probeQuotaAllowance(realRun, '/bin/agy', 'gemini-4-neon-high')).toBe('exhausted')
+    expect(await probeQuotaAllowance(realRun, '/bin/agy', 'claude-sonnet-5-5-high')).toBe('remaining')
+
+    // 未知子模型仅靠 family-fallback 命中主家族组：通用 429 允许回退，显式 QUOTA 文案禁止回退覆盖。
+    const fullGemini = createStrictUsageEnvelope(snapshot, {
+      groups: realSample.command.data.groups.map((group, idx) =>
+        idx === 0
+          ? { ...group, buckets: group.buckets.map((bucket) => ({ ...bucket, remaining_fraction: 1 })) }
+          : group,
+      ),
+    })
+    const fullRun = async () => ({ exitCode: 0, stdout: JSON.stringify(fullGemini), stderr: '' })
+    expect(await probeQuotaAllowance(fullRun, '/bin/agy', 'gemini-future-ultra')).toBe('remaining')
+    expect(
+      await probeQuotaAllowance(fullRun, '/bin/agy', 'gemini-future-ultra', undefined, undefined, {
+        allowFamilyFallback: false,
+      }),
+    ).toBe('unknown')
+    // 明确出现在组描述中的模型（specific 命中）在 allowFamilyFallback: false 下仍可正常判定。
+    expect(
+      await probeQuotaAllowance(fullRun, '/bin/agy', 'gemini-4-neon-high', undefined, undefined, {
+        allowFamilyFallback: false,
+      }),
+    ).toBe('remaining')
+  })
 })
 
 const NOTICE_429 = '\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n'
+const NOTICE_BARE_RESOURCE_EXHAUSTED = '\n⚠ Resource has been exhausted (e.g. check quota).\n'
 const NOTICE_QUOTA = '\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 37m.\n'
 
 async function runNoticeTurn(options: {
   text: string
-  probe?: (signal?: AbortSignal) => Promise<'remaining' | 'exhausted' | 'unknown'>
+  probe?: (signal?: AbortSignal, probeOptions?: QuotaProbeOptions) => Promise<'remaining' | 'exhausted' | 'unknown'>
 }): Promise<{
   finish: LlmFailure | undefined
   terminations: Array<{ clean?: boolean }>
   probeSignal: AbortSignal | undefined
+  probeOptions: QuotaProbeOptions | undefined
+  chunks: StreamChunk[]
   finishes: StreamChunk[]
   promptSettledCalls: number
 }> {
   let resolvePrompt!: (res: { stopReason: 'end_turn' }) => void
   const terminations: Array<{ clean?: boolean }> = []
   let promptSettledCalls = 0
-  const probeState: { signal?: AbortSignal } = {}
+  const probeState: { signal?: AbortSignal; options?: QuotaProbeOptions } = {}
   const caller = new AbortController()
   const turn = new PromptTurn('sid-quota-probe', {
     link: {
@@ -318,9 +354,10 @@ async function runNoticeTurn(options: {
     parkSettleMs: 1,
     // 不包 async：同步抛错必须原样到达生产代码，才能验到微任务兜底。
     probeQuotaAllowance: options.probe
-      ? (signal) => {
+      ? (signal, probeOptions) => {
           probeState.signal = signal
-          return options.probe!(signal)
+          probeState.options = probeOptions
+          return options.probe!(signal, probeOptions)
         }
       : undefined,
     onTerminate: (_reason, info) => terminations.push({ clean: info?.clean }),
@@ -336,26 +373,37 @@ async function runNoticeTurn(options: {
   resolvePrompt({ stopReason: 'end_turn' })
 
   let finish: LlmFailure | undefined
+  const chunks: StreamChunk[] = []
   const finishes: StreamChunk[] = []
   for (;;) {
     const chunk = await turn.nextChunk()
     if (!chunk) break
+    chunks.push(chunk)
     if (chunk.type === 'finish') {
       finishes.push(chunk)
       if (chunk.reason.kind === 'error') finish = chunk.reason.failure
     }
   }
-  return { finish, terminations, probeSignal: probeState.signal, finishes, promptSettledCalls }
+  return {
+    finish,
+    terminations,
+    probeSignal: probeState.signal,
+    probeOptions: probeState.options,
+    chunks,
+    finishes,
+    promptSettledCalls,
+  }
 }
 
 describe('PromptTurn quota cross-check on upstream notices', () => {
   it('reclassifies a generic 429 as RATE_LIMIT when the probe shows allowance, keeping HTTP 429', async () => {
     const caller = new AbortController()
     const callerAborted = caller.signal.aborted
-    const { finish, terminations, probeSignal, finishes, promptSettledCalls } = await runNoticeTurn({
-      text: NOTICE_429,
-      probe: async () => 'remaining',
-    })
+    const { finish, terminations, probeSignal, probeOptions, chunks, finishes, promptSettledCalls } =
+      await runNoticeTurn({
+        text: NOTICE_429,
+        probe: async () => 'remaining',
+      })
     expect(finish?.code).toBe('RATE_LIMIT')
     expect(finish?.status).toBe(429)
     expect(finish?.message).toContain('RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).')
@@ -364,17 +412,93 @@ describe('PromptTurn quota cross-check on upstream notices', () => {
     expect(terminations).toEqual([{ clean: true }])
     expect(finishes).toHaveLength(1)
     expect(promptSettledCalls).toBe(1)
+    expect(probeOptions).toEqual({ allowFamilyFallback: true })
+    // 单行错误通告在确认后直接丢弃，不向流发射 text-delta，避免探测期闪现报错或中止时污染对话历史。
+    expect(chunks.some((c) => c.type === 'text-delta' || c.type === 'block-start')).toBe(false)
     // 探测结束时回合已收尾，专用中止控制器随之中止；调用方的信号没有被占用。
     expect(probeSignal?.aborted).toBe(true)
     expect(callerAborted).toBe(false)
   })
 
   it('reclassifies an explicit quota notice too, because the probe outranks the wording', async () => {
-    const { finish } = await runNoticeTurn({ text: NOTICE_QUOTA, probe: async () => 'remaining' })
+    const { finish, probeOptions, chunks } = await runNoticeTurn({ text: NOTICE_QUOTA, probe: async () => 'remaining' })
     expect(finish?.code).toBe('RATE_LIMIT')
     expect(finish?.message).toContain('Individual quota reached')
     expect(finish?.message).not.toContain('可用额度已耗尽')
     expect(finish?.message).not.toContain('升级套餐')
+    // 显式 QUOTA 文案禁止仅靠宽泛 family-fallback 推翻。
+    expect(probeOptions).toEqual({ allowFamilyFallback: false })
+    expect(chunks.some((c) => c.type === 'text-delta' || c.type === 'block-start')).toBe(false)
+  })
+
+  it('probes bare Resource has been exhausted notices without an HTTP status prefix', async () => {
+    const { finish, probeOptions, chunks } = await runNoticeTurn({
+      text: NOTICE_BARE_RESOURCE_EXHAUSTED,
+      probe: async () => 'remaining',
+    })
+    expect(finish?.code).toBe('RATE_LIMIT')
+    expect(finish?.status).toBeUndefined()
+    expect(finish?.message).toContain('Resource has been exhausted (e.g. check quota).')
+    expect(probeOptions).toEqual({ allowFamilyFallback: true })
+    expect(chunks.some((c) => c.type === 'text-delta' || c.type === 'block-start')).toBe(false)
+  })
+
+  it('preserves ordinary single-line and multi-line warning replies without losing or stalling text', async () => {
+    // 1. 普通单行 ⚠ 回复在 end_turn 确认非错误通告后完整透传。
+    const single = await runNoticeTurn({
+      text: '⚠ 注意：请先备份数据库再执行迁移。',
+      probe: async () => 'remaining',
+    })
+    expect(single.finish).toBeUndefined()
+    expect(single.probeSignal).toBeUndefined()
+    expect(
+      single.chunks
+        .filter((c): c is Extract<StreamChunk, { type: 'text-delta' }> => c.type === 'text-delta')
+        .map((c) => c.text)
+        .join(''),
+    ).toBe('⚠ 注意：请先备份数据库再执行迁移。')
+    expect(single.chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+
+    // 2. 多行 ⚠ 正常回复在第二行非空文本到来时立刻实时流式外发，不等到 end_turn。
+    let resolvePrompt!: (res: { stopReason: 'end_turn' }) => void
+    const turn = new PromptTurn('sid-multiline-warn', {
+      link: {
+        prompt: () =>
+          new Promise<{ stopReason: 'end_turn' }>((r) => {
+            resolvePrompt = r
+          }),
+        cancel: async () => undefined,
+      } as never,
+      bridge: { hasPending: () => false, deliverResults: async () => undefined } as never,
+      bridgeOwner: 'sid-multiline-warn',
+      promptTimeoutMs: 10_000,
+      parkSettleMs: 1,
+      onTerminate: () => undefined,
+    })
+    turn.startPrompt([{ type: 'text', text: 'warn me' }])
+    turn.handleSessionUpdate({
+      sessionId: 'sid-multiline-warn',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ 注意：\n' } },
+    } as never)
+    turn.handleSessionUpdate({
+      sessionId: 'sid-multiline-warn',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '1. 先备份数据库' } },
+    } as never)
+    // prompt 尚未结算，多行文本已经立刻流出。
+    const c1 = await turn.nextChunk()
+    const c2 = await turn.nextChunk()
+    const c3 = await turn.nextChunk()
+    expect(c1).toMatchObject({ type: 'block-start', blockType: 'text' })
+    expect(c2).toMatchObject({ type: 'text-delta', text: '⚠ 注意：\n' })
+    expect(c3).toMatchObject({ type: 'text-delta', text: '1. 先备份数据库' })
+    resolvePrompt({ stopReason: 'end_turn' })
+    const tail: StreamChunk[] = []
+    for (;;) {
+      const chunk = await turn.nextChunk()
+      if (!chunk) break
+      tail.push(chunk)
+    }
+    expect(tail.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
   })
 
   it.each(['exhausted', 'unknown'] as const)(
@@ -534,10 +658,12 @@ describe('PromptTurn quota cross-check on upstream notices', () => {
     expect(turn.quotaProbePending).toBe(false)
     release('remaining')
     const finishes: StreamChunk[] = []
+    const emittedChunks: StreamChunk[] = []
     let pendingAfter = false
     for (;;) {
       const chunk = await turn.nextChunk()
       if (!chunk) break
+      emittedChunks.push(chunk)
       if (chunk.type === 'finish') {
         finishes.push(chunk)
         pendingAfter = turn.quotaProbePending
@@ -547,6 +673,8 @@ describe('PromptTurn quota cross-check on upstream notices', () => {
     expect(finishes[0]).toMatchObject({ type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED' } } })
     expect(pendingAfter).toBe(false)
     expect(terminations).toBe(1)
+    // 探测期间用户中止时，流中未发过任何 text-delta，确保 dsh-agent-loop 不会经 interruptedBlocks 污染会话历史。
+    expect(emittedChunks.some((c) => c.type === 'text-delta' || c.type === 'block-start')).toBe(false)
   })
 })
 
@@ -612,7 +740,7 @@ async function runAdapterRequest(adapter: AntigravityAcpAdapter, messages: Gener
 
 type AdapterProbe = NonNullable<AntigravityAdapterOptions['probeQuotaAllowance']>
 
-function createNoticeAdapter(dir: string, options: { probe: AdapterProbe }) {
+function createNoticeAdapter(dir: string, options: { probe: AdapterProbe; thoughtBeforeNotice?: string }) {
   const store = createFileSessionStore(dir)
   const prompts: string[] = []
   let newSessions = 0
@@ -624,6 +752,15 @@ function createNoticeAdapter(dir: string, options: { probe: AdapterProbe }) {
     },
     prompt: async (req: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
       const count = prompts.push(req.sessionId)
+      if (count === 2 && options.thoughtBeforeNotice) {
+        handlers?.onSessionUpdate?.({
+          sessionId: req.sessionId,
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: options.thoughtBeforeNotice },
+          },
+        } as never)
+      }
       const text = count === 2 ? NOTICE_429 : `reply-${count}`
       handlers?.onSessionUpdate?.({
         sessionId: req.sessionId,
@@ -685,6 +822,7 @@ describe('adapter-level regression for the quota cross-check', () => {
     let release: (() => void) | undefined
     let probeSignal: AbortSignal | undefined
     const { adapter, store, prompts } = createNoticeAdapter(dir, {
+      thoughtBeforeNotice: 'thinking before 429',
       probe: (_model, _account, signal) => {
         probeSignal = signal
         return new Promise<QuotaAllowance>((resolve) => {
@@ -696,21 +834,24 @@ describe('adapter-level regression for the quota cross-check', () => {
       const u1 = createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
       const first = await runAdapterRequest(adapter, [u1])
       expect(first.reason?.kind).toBe('stop')
-      // 第二次请求先收到通告正文，消费者在探测进行中就关掉流（没有调用 abort）。
+      // 第二次请求先收到思考块后触发 429 通告（通告本身被缓冲不透传），消费者在探测进行中关流（没有调用 abort）。
       const a1 = createAssistantMessage({
         content: first.blocks,
         source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
       })
       const u2 = createUserMessage({ content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } })
       const secondMessages = [u1, a1, u2]
-      for await (const _chunk of adapter.stream({
+      const seenChunks: StreamChunk[] = []
+      for await (const chunk of adapter.stream({
         provider: 'antigravity-acp',
         model: 'gemini-4-neon',
         sessionId: 'dsh-quota-session' as GenerateOptions['sessionId'],
         messages: secondMessages,
       })) {
+        seenChunks.push(chunk)
         break
       }
+      expect(seenChunks.some((c) => c.type === 'text-delta')).toBe(false)
       // 关流时探测已在进行：回合被中止，专用探测信号随之中止，迟到的结论作废。
       await vi.waitFor(() => expect(probeSignal).toBeDefined())
       expect(probeSignal?.aborted).toBe(true)

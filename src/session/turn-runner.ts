@@ -21,7 +21,7 @@ import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { QuotaAllowance } from '../shared/model-groups.js'
+import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
 import {
   describePermissionRequest,
@@ -35,6 +35,8 @@ import {
   AGY_TURN_ERROR,
   AGY_TURN_UNEXPECTED,
   classifyUpstreamErrorNotice,
+  couldBeSingleLineWarningNotice,
+  isQuotaCrossCheckCandidate,
   upstreamNoticeDetail,
 } from './upstream-errors.js'
 import type { TurnUsageAccountingOptions } from './usage-accounting.js'
@@ -95,7 +97,7 @@ export interface PromptTurnOptions {
    * 额度交叉校验：回合以 429 或额度耗尽通告收尾时，强制探测一次所选模型是否还有额度。
    * 返回 `remaining` 则改按 `RATE_LIMIT`（DSH 默认重试集合内的标准码）结束本轮，由重试策略退避重发。
    */
-  probeQuotaAllowance?: (signal?: AbortSignal) => Promise<QuotaAllowance>
+  probeQuotaAllowance?: (signal?: AbortSignal, options?: QuotaProbeOptions) => Promise<QuotaAllowance>
   onNativeRefusal?(info: NativeRefusalInfo): void
   onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
@@ -149,6 +151,10 @@ export class PromptTurn {
   /** 当前步被拒的原生工具名（按首次出现去重），只用于 `AGY_NATIVE_ACTIVITY_REFUSED` 的报错文案。 */
   readonly #refusedNativeTools: string[] = []
   #stepTextParts: string[] = []
+  /** 当前步疑似单行 `⚠ …` 通告的暂缓文本碎片（确认为正常回复时完整回放，确认为错误通告时丢弃）。 */
+  #pendingNotice: Array<{ messageId: string | undefined; text: string }> | undefined
+  /** 当前步是否已经向流外发过正文 `text` 块。 */
+  #stepTextEmitted = false
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
@@ -361,6 +367,8 @@ export class PromptTurn {
     this.#stepToolCallIds.clear()
     this.#stepToolCallSeen = false
     this.#stepTextParts = []
+    this.#pendingNotice = undefined
+    this.#stepTextEmitted = false
     this.#hasOutput = false
     this.#nativeRefusals = 0
     this.#refusedNativeTools.length = 0
@@ -568,12 +576,15 @@ export class PromptTurn {
       return
     }
     if (response.stopReason === 'end_turn') {
-      const notice = classifyUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)
+      const stepText = this.#stepTextParts.join('')
+      const notice = classifyUpstreamErrorNotice(stepText, this.#stepToolCallSeen)
       if (notice !== undefined) {
-        this.#failNotice(notice)
+        this.#pendingNotice = undefined
+        this.#failNotice(notice, stepText)
         return
       }
     }
+    this.#flushPendingNotice()
     this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
   }
 
@@ -587,10 +598,10 @@ export class PromptTurn {
    * 只在本次 `PromptTurn` 尚未交付任何工具调用时才改判：已经回喂过工具结果的回合重发整次请求，
    * 会让宿主历史与 ACP 会话历史分叉，这种情况维持原判定。
    */
-  #failNotice(notice: LlmFailure): void {
+  #failNotice(notice: LlmFailure, stepText: string): void {
     const probe = this.#callbacks.probeQuotaAllowance
-    const quotaLike = notice.code === AGY_TURN_ERROR.QUOTA || notice.status === 429
-    if (!probe || !quotaLike || this.#turnToolCallDelivered) {
+    const quotaCandidate = isQuotaCrossCheckCandidate(stepText, notice)
+    if (!probe || !quotaCandidate || this.#turnToolCallDelivered) {
       this.#fail(notice, true)
       return
     }
@@ -603,9 +614,13 @@ export class PromptTurn {
     this.#quotaProbeAbort = probeAbort
     this.#quotaProbePending = true
     const probeSignal = this.#abortSignal ? AbortSignal.any([this.#abortSignal, probeAbort.signal]) : probeAbort.signal
+    // 显式额度耗尽文案只接受 exact / specific 精确组匹配推翻，禁止仅靠宽泛 family-fallback 误改判。
+    const probeOptions: QuotaProbeOptions = {
+      allowFamilyFallback: notice.code !== AGY_TURN_ERROR.QUOTA,
+    }
     // 经微任务调用：注入的探测同步抛错时也走同一条兜底，而不是逃进 `#drive` 的 catch 丢失原分类。
     void Promise.resolve()
-      .then(() => probe(probeSignal))
+      .then(() => probe(probeSignal, probeOptions))
       .then(
         (allowance) => {
           if (this.terminated) return
@@ -613,7 +628,7 @@ export class PromptTurn {
             this.#fail(notice, true)
             return
           }
-          const detail = upstreamNoticeDetail(this.#stepTextParts.join(''))
+          const detail = upstreamNoticeDetail(stepText)
           this.#fail(
             {
               ...notice,
@@ -657,6 +672,7 @@ export class PromptTurn {
   #fail(failure: LlmFailure, clean = false, resourceNotFound = false): void {
     if (this.#failure) return
     this.#failure = failure
+    this.#pendingNotice = undefined
     // 回合一旦收尾（含探测期间被取消），迟到的探测结论一律作废，不再算「探测进行中」。
     this.#quotaProbePending = false
     this.#quotaProbeAbort?.abort()
@@ -721,6 +737,7 @@ export class PromptTurn {
         if (toolCallId !== undefined && this.#priorStepToolCallIds.has(toolCallId)) return
         if (toolCallId !== undefined) this.#stepToolCallIds.add(toolCallId)
         this.#stepToolCallSeen = true
+        this.#flushPendingNotice()
         return
       }
       default:
@@ -740,6 +757,28 @@ export class PromptTurn {
     }
     if (blockType === 'text') this.#stepTextParts.push(text)
     if (blockType === 'text' && text.trim().length > 0) this.#hasOutput = true
+    if (blockType === 'text' && !this.#stepTextEmitted && !this.#stepToolCallSeen) {
+      if (couldBeSingleLineWarningNotice(this.#stepTextParts.join(''))) {
+        this.#pendingNotice ??= []
+        this.#pendingNotice.push({ messageId, text })
+        return
+      }
+      this.#flushPendingNotice()
+    } else if (blockType === 'reasoning') {
+      this.#flushPendingNotice()
+    }
+    this.#emitText(blockType, messageId, text)
+  }
+
+  #flushPendingNotice(): void {
+    const buffered = this.#pendingNotice
+    if (!buffered) return
+    this.#pendingNotice = undefined
+    for (const part of buffered) this.#emitText('text', part.messageId, part.text)
+  }
+
+  #emitText(blockType: 'text' | 'reasoning', messageId: string | undefined, text: string): void {
+    if (blockType === 'text') this.#stepTextEmitted = true
     if (this.#open && (this.#open.blockType !== blockType || this.#open.messageId !== messageId)) {
       this.closeOpenBlock()
     }
@@ -756,6 +795,7 @@ export class PromptTurn {
   }
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
+    this.#flushPendingNotice()
     this.#hasOutput = true
     this.#turnToolCallDelivered = true
     this.#stepToolCallSeen = true

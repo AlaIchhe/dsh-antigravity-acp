@@ -147,3 +147,39 @@ export function upstreamNoticeDetail(text: string): string | undefined {
   const warning = /^⚠[ \t]*\r?\n?[ \t]*([^\r\n]+)$/.exec(text.trim())?.[1]
   return warning === undefined ? undefined : clipNoticeDetail(warning)
 }
+
+/** 单行 `⚠ …` 通告缓冲上限：超出即判定为正常回复并立即透传流式文本。 */
+const MAX_SINGLE_LINE_WARNING_BUFFER_CHARS = 1024
+
+/**
+ * 判断本步迄今累积的文本是否仍可能是一条单行 `⚠ …` 上游错误通告。
+ *
+ * 用于在 `end_turn` 结算前轻量暂缓可疑的 `⚠` 单行碎片：
+ * - 首非空字符不是 `⚠` 的普通正文立即返回 `false`（零流式延迟）；
+ * - 出现第二行非空正文或超长时立即返回 `false` 并透传；
+ * - 确认是错误通告后丢弃暂缓文本，避免探测挂起期间聊天区闪现原文或用户取消时经宿主 `interruptedBlocks()` 写入正式对话历史。
+ */
+export function couldBeSingleLineWarningNotice(text: string): boolean {
+  if (text.length > MAX_SINGLE_LINE_WARNING_BUFFER_CHARS) return false
+  const trimmedStart = text.trimStart()
+  if (trimmedStart.length === 0) return true
+  if (!trimmedStart.startsWith('⚠')) return false
+  const afterMark = trimmedStart.slice(1).replace(/^[ \t]*\r?\n?[ \t]*/, '')
+  const nlIdx = afterMark.search(/[\r\n]/)
+  if (nlIdx === -1) return true
+  return afterMark.slice(nlIdx + 1).trim().length === 0
+}
+
+/**
+ * 判断已分类的上游错误通告是否属于「429 / 额度 / 资源耗尽」候选，需在收尾前做一次实时额度交叉校验。
+ * 覆盖：
+ * - 显式 `QUOTA` 通告；
+ * - 带 `status: 429` 的状态前缀通告（如 `RESOURCE_EXHAUSTED (code 429): ...`）；
+ * - 不带状态前缀的裸 `⚠ Resource has been exhausted ...` 通告。
+ */
+export function isQuotaCrossCheckCandidate(text: string, notice: LlmFailure): boolean {
+  if (notice.code === AGY_TURN_ERROR.QUOTA || notice.status === 429) return true
+  if (notice.code !== AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE) return false
+  const detail = upstreamNoticeDetail(text)
+  return detail !== undefined && /^Resource has been exhausted\b/i.test(detail)
+}

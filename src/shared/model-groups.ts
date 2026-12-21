@@ -279,14 +279,31 @@ export const QUOTA_ALLOWANCE_MIN_FRACTION = 0.02
  */
 export type QuotaAllowance = 'remaining' | 'exhausted' | 'unknown'
 
+/** 额度交叉校验选项。 */
+export interface QuotaProbeOptions {
+  /**
+   * 是否允许仅靠主家族词元回退（`family-fallback`）命中的额度组推翻上游通告；默认 `true`。
+   * 对上游显式 `QUOTA` 耗尽文案（如 `Individual quota reached` / `5-hour usage limit reached`）设为 `false`，
+   * 避免未知子模型因主家族组仍有余量而误把真实子限额耗尽改判为 `RATE_LIMIT`。
+   */
+  readonly allowFamilyFallback?: boolean
+}
+
+/** 额度交叉校验的详细判定结果（保留额度组命中层级）。 */
+export interface QuotaAllowanceCheck {
+  readonly allowance: QuotaAllowance
+  readonly matchKind?: QuotaMatchKind
+}
+
 /**
- * 从额度快照判定指定模型是否还有额度（纯函数，无 IO）。
+ * 从额度快照判定指定模型是否还有额度并返回命中层级（纯函数，无 IO）。
  * 上游 429 的文案分不清「套餐额度耗尽」与「按分钟的速率限制」，这里以额度组各窗口的剩余比例为准。
  */
-export function quotaAllowanceForModel(snapshot: QuotaSnapshot, model: string | undefined): QuotaAllowance {
-  if (snapshot.status !== 'ok') return 'unknown'
-  const group = resolveQuotaGroupForModel(groupedQuotas(snapshot), model)?.group
-  if (!group) return 'unknown'
+export function checkQuotaAllowanceForModel(snapshot: QuotaSnapshot, model: string | undefined): QuotaAllowanceCheck {
+  if (snapshot.status !== 'ok') return { allowance: 'unknown' }
+  const matched = resolveQuotaGroupForModel(groupedQuotas(snapshot), model)
+  if (!matched) return { allowance: 'unknown' }
+  const { group, matchKind } = matched
   let exhausted = false
   let unknown = false
   let considered = 0
@@ -306,7 +323,15 @@ export function quotaAllowanceForModel(snapshot: QuotaSnapshot, model: string | 
     if (bucket.remainingAmount === 0 || bucket.remainingPct === 0) exhausted = true
     else unknown = true
   }
-  if (considered === 0) return 'unknown'
-  if (exhausted) return 'exhausted'
-  return unknown ? 'unknown' : 'remaining'
+  if (considered === 0) return { allowance: 'unknown', matchKind }
+  if (exhausted) return { allowance: 'exhausted', matchKind }
+  return { allowance: unknown ? 'unknown' : 'remaining', matchKind }
+}
+
+/**
+ * 从额度快照判定指定模型是否还有额度（纯函数，无 IO）。
+ * 需区分命中层级时请用 {@link checkQuotaAllowanceForModel}。
+ */
+export function quotaAllowanceForModel(snapshot: QuotaSnapshot, model: string | undefined): QuotaAllowance {
+  return checkQuotaAllowanceForModel(snapshot, model).allowance
 }

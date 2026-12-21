@@ -16,7 +16,7 @@ import type { BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { withAbort } from '../core/abort.js'
 import type { AgentLink } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { QuotaAllowance } from '../shared/model-groups.js'
+import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import type { CatalogStore } from './catalog-store.js'
 import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
 import type { LiveSession, SessionCoordinator, TurnDeliveryOutcome } from './session-coordinator.js'
@@ -73,6 +73,7 @@ export interface RoundOrchestratorDeps {
     model: string | undefined,
     account: LifecycleAccountRef | undefined,
     signal?: AbortSignal,
+    options?: QuotaProbeOptions,
   ) => Promise<QuotaAllowance>
   readonly isSeededSession?: (dshSessionId: string) => boolean
   readonly resolveParentSessionId?: (dshSessionId: string) => string | undefined
@@ -464,7 +465,7 @@ export class RoundOrchestrator {
       workspaceCwd: sessionCwd,
       resolveWorkspaceCwd: () => this.#resolveSessionCwd(options.sessionId),
       probeQuotaAllowance: this.#deps.probeQuotaAllowance
-        ? (signal) => this.#deps.probeQuotaAllowance!(options.model, account, signal)
+        ? (signal, probeOptions) => this.#deps.probeQuotaAllowance!(options.model, account, signal, probeOptions)
         : undefined,
       usage: {
         // 复用/恢复/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
