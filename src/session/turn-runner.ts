@@ -21,6 +21,7 @@ import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
+import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
 import {
   describePermissionRequest,
@@ -30,7 +31,14 @@ import {
   matchOffloadedMediaRead,
   parsePermissionHandoff,
 } from './permission.js'
-import { AGY_TURN_ERROR, AGY_TURN_UNEXPECTED, classifyUpstreamErrorNotice } from './upstream-errors.js'
+import {
+  AGY_TURN_ERROR,
+  AGY_TURN_UNEXPECTED,
+  classifyUpstreamErrorNotice,
+  couldBeSingleLineWarningNotice,
+  isQuotaCrossCheckCandidate,
+  upstreamNoticeDetail,
+} from './upstream-errors.js'
 import type { TurnUsageAccountingOptions } from './usage-accounting.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
 
@@ -85,6 +93,11 @@ export interface PromptTurnOptions {
   onUsageUpdate?(size: number | undefined, used: number | undefined): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
+  /**
+   * 额度交叉校验：回合以 429 或额度耗尽通告收尾时，强制探测一次所选模型是否还有额度。
+   * 返回 `remaining` 则改按 `RATE_LIMIT`（DSH 默认重试集合内的标准码）结束本轮，由重试策略退避重发。
+   */
+  probeQuotaAllowance?: (signal?: AbortSignal, options?: QuotaProbeOptions) => Promise<QuotaAllowance>
   onNativeRefusal?(info: NativeRefusalInfo): void
   onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
   onPermissionDiagnostic?(diagnostic: PermissionDiagnostic): void
@@ -123,13 +136,25 @@ export class PromptTurn {
   #parkTimer: ReturnType<typeof setTimeout> | undefined
   #promptTimer: RequestTimerControl | undefined
   #abortCleanup: (() => void) | undefined
+  /** 当前回合的调用方中止信号（额度探测期间沿用，取消时探测随之中止）。 */
+  #abortSignal: AbortSignal | undefined
   #hasOutput = false
   #hasDeliveredImage = false
   #hasGeneratedImage = false
+  /** 本次 `PromptTurn` 生命周期内是否交付过工具调用（跨步累计，`resume` 不重置）。 */
+  #turnToolCallDelivered = false
+  /** 额度交叉校验进行中：prompt 已结算但回合尚未收尾，消费者提前关流时仍须中止本回合。 */
+  #quotaProbePending = false
+  /** 额度探测专用的中止控制器：回合收尾即中止后台探测，不占用调用方的信号。 */
+  #quotaProbeAbort: AbortController | undefined
   #nativeRefusals = 0
   /** 当前步被拒的原生工具名（按首次出现去重），只用于 `AGY_NATIVE_ACTIVITY_REFUSED` 的报错文案。 */
   readonly #refusedNativeTools: string[] = []
   #stepTextParts: string[] = []
+  /** 当前步疑似单行 `⚠ …` 通告的暂缓文本碎片（确认为正常回复时完整回放，确认为错误通告时丢弃）。 */
+  #pendingNotice: Array<{ messageId: string | undefined; text: string }> | undefined
+  /** 当前步是否已经向流外发过正文 `text` 块。 */
+  #stepTextEmitted = false
   #stepToolCallSeen = false
   readonly #stepToolCallIds = new Set<string>()
   readonly #priorStepToolCallIds = new Set<string>()
@@ -142,6 +167,7 @@ export class PromptTurn {
     | 'onUsageUpdate'
     | 'onTerminate'
     | 'onPromptSettled'
+    | 'probeQuotaAllowance'
     | 'onNativeRefusal'
     | 'onNativeAutoApproved'
     | 'onPermissionDiagnostic'
@@ -341,6 +367,8 @@ export class PromptTurn {
     this.#stepToolCallIds.clear()
     this.#stepToolCallSeen = false
     this.#stepTextParts = []
+    this.#pendingNotice = undefined
+    this.#stepTextEmitted = false
     this.#hasOutput = false
     this.#nativeRefusals = 0
     this.#refusedNativeTools.length = 0
@@ -377,6 +405,11 @@ export class PromptTurn {
     if (this.terminated) return
     this.#aborted = true
     this.#fail({ code: AGY_TURN_ERROR.ABORTED, message: reason })
+  }
+
+  /** 额度交叉校验进行中（此时 `promptSettled` 已为真，但回合还没有收尾）。 */
+  get quotaProbePending(): boolean {
+    return this.#quotaProbePending
   }
 
   async nextChunk(): Promise<StreamChunk | undefined> {
@@ -543,13 +576,76 @@ export class PromptTurn {
       return
     }
     if (response.stopReason === 'end_turn') {
-      const notice = classifyUpstreamErrorNotice(this.#stepTextParts.join(''), this.#stepToolCallSeen)
+      const stepText = this.#stepTextParts.join('')
+      const notice = classifyUpstreamErrorNotice(stepText, this.#stepToolCallSeen)
       if (notice !== undefined) {
-        this.#fail(notice, true)
+        this.#pendingNotice = undefined
+        this.#failNotice(notice, stepText)
         return
       }
     }
+    this.#flushPendingNotice()
     this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
+  }
+
+  /**
+   * 上游错误通告收尾。`agy` 对上游 429 会自行连试多次后才把通告写成正文（docs/changelog.md 1.3.x），
+   * 而 gRPC `RESOURCE_EXHAUSTED` 同时覆盖套餐额度与按分钟的速率限制，单凭文案分不清。
+   * 这里用一次强制额度探测交叉校验：所选模型所属额度组每个窗口都有余量，就不是额度耗尽，
+   * 改按 `RATE_LIMIT` 结束，交给 DSH 重试策略（默认 5 次、指数退避）吸收；
+   * 探测结论为 `exhausted` / `unknown`，或没有配置探测时，保持文案分类不变。
+   *
+   * 只在本次 `PromptTurn` 尚未交付任何工具调用时才改判：已经回喂过工具结果的回合重发整次请求，
+   * 会让宿主历史与 ACP 会话历史分叉，这种情况维持原判定。
+   */
+  #failNotice(notice: LlmFailure, stepText: string): void {
+    const probe = this.#callbacks.probeQuotaAllowance
+    const quotaCandidate = isQuotaCrossCheckCandidate(stepText, notice)
+    if (!probe || !quotaCandidate || this.#turnToolCallDelivered) {
+      this.#fail(notice, true)
+      return
+    }
+    // prompt 结算时 `dispose()` 已摘掉调用方的中止监听；探测期间（最长 `QUOTA_PROBE_TIMEOUT_MS`）
+    // 用户仍可能点停止，重新挂上，让「已取消」压过探测结论。
+    if (this.#abortSignal) this.#attachAbort(this.#abortSignal)
+    // 重新挂载时信号可能已中止：`#attachAbort` 会同步收尾本回合，此后不再启动探测。
+    if (this.terminated) return
+    const probeAbort = new AbortController()
+    this.#quotaProbeAbort = probeAbort
+    this.#quotaProbePending = true
+    const probeSignal = this.#abortSignal ? AbortSignal.any([this.#abortSignal, probeAbort.signal]) : probeAbort.signal
+    // 显式额度耗尽文案只接受 exact / specific 精确组匹配推翻，禁止仅靠宽泛 family-fallback 误改判。
+    const probeOptions: QuotaProbeOptions = {
+      allowFamilyFallback: notice.code !== AGY_TURN_ERROR.QUOTA,
+    }
+    // 经微任务调用：注入的探测同步抛错时也走同一条兜底，而不是逃进 `#drive` 的 catch 丢失原分类。
+    void Promise.resolve()
+      .then(() => probe(probeSignal, probeOptions))
+      .then(
+        (allowance) => {
+          if (this.terminated) return
+          if (allowance !== 'remaining') {
+            this.#fail(notice, true)
+            return
+          }
+          const detail = upstreamNoticeDetail(stepText)
+          this.#fail(
+            {
+              ...notice,
+              code: 'RATE_LIMIT',
+              // 只保留上游原文：原分类附带的「额度已耗尽、请升级套餐」等判断已被探测否定。
+              message: `上游返回了「${detail ?? notice.message}」。额度探测显示所选模型仍有余量，按上游限流处理。`,
+            },
+            true,
+          )
+        },
+        () => {
+          if (!this.terminated) this.#fail(notice, true)
+        },
+      )
+      .finally(() => {
+        this.#quotaProbePending = false
+      })
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
@@ -576,6 +672,10 @@ export class PromptTurn {
   #fail(failure: LlmFailure, clean = false, resourceNotFound = false): void {
     if (this.#failure) return
     this.#failure = failure
+    this.#pendingNotice = undefined
+    // 回合一旦收尾（含探测期间被取消），迟到的探测结论一律作废，不再算「探测进行中」。
+    this.#quotaProbePending = false
+    this.#quotaProbeAbort?.abort()
     this.finishRound(undefined, true)
     this.dispose()
     this.#deferred = []
@@ -637,6 +737,7 @@ export class PromptTurn {
         if (toolCallId !== undefined && this.#priorStepToolCallIds.has(toolCallId)) return
         if (toolCallId !== undefined) this.#stepToolCallIds.add(toolCallId)
         this.#stepToolCallSeen = true
+        this.#flushPendingNotice()
         return
       }
       default:
@@ -656,6 +757,28 @@ export class PromptTurn {
     }
     if (blockType === 'text') this.#stepTextParts.push(text)
     if (blockType === 'text' && text.trim().length > 0) this.#hasOutput = true
+    if (blockType === 'text' && !this.#stepTextEmitted && !this.#stepToolCallSeen) {
+      if (couldBeSingleLineWarningNotice(this.#stepTextParts.join(''))) {
+        this.#pendingNotice ??= []
+        this.#pendingNotice.push({ messageId, text })
+        return
+      }
+      this.#flushPendingNotice()
+    } else if (blockType === 'reasoning') {
+      this.#flushPendingNotice()
+    }
+    this.#emitText(blockType, messageId, text)
+  }
+
+  #flushPendingNotice(): void {
+    const buffered = this.#pendingNotice
+    if (!buffered) return
+    this.#pendingNotice = undefined
+    for (const part of buffered) this.#emitText('text', part.messageId, part.text)
+  }
+
+  #emitText(blockType: 'text' | 'reasoning', messageId: string | undefined, text: string): void {
+    if (blockType === 'text') this.#stepTextEmitted = true
     if (this.#open && (this.#open.blockType !== blockType || this.#open.messageId !== messageId)) {
       this.closeOpenBlock()
     }
@@ -672,7 +795,9 @@ export class PromptTurn {
   }
 
   #emitToolCallBlock(call: BridgeParkedCall): void {
+    this.#flushPendingNotice()
     this.#hasOutput = true
+    this.#turnToolCallDelivered = true
     this.#stepToolCallSeen = true
     this.closeOpenBlock()
     const index = this.#nextIndex++
@@ -697,6 +822,7 @@ export class PromptTurn {
   }
 
   #attachAbort(signal: AbortSignal): void {
+    this.#abortSignal = signal
     if (signal.aborted) {
       this.abort(String(signal.reason ?? 'aborted'))
       return

@@ -28,6 +28,7 @@ import {
   fetchAgyModels,
 } from './runtime/agy-cli.js'
 import { installAgyCli } from './runtime/agy-cli-install.js'
+import { probeQuotaAllowance } from './runtime/agy-usage.js'
 import { resolveCacheDir } from './runtime/binary.js'
 import type { ProxySettings } from './runtime/proxy.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
@@ -155,6 +156,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     resolveAccount: () => accounts.active(),
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)
+    },
+    // 429 / 额度耗尽通告的交叉校验：绕开 Host 侧 2 分钟额度缓存，现场强制读一次 `agy usage --json`。
+    probeQuotaAllowance: (model, account, signal, probeOptions) => {
+      const cliPath = findCli()
+      if (!cliPath) return Promise.resolve('unknown')
+      return probeQuotaAllowance(cliRun, cliPath, model, account?.dir, signal, probeOptions)
     },
     isSeededSession: (dshSessionId) => {
       const sessions = ctx.get('sessions') as

@@ -4,6 +4,16 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 未发布
+
+- **429 与额度类通告在收尾前做一次额度交叉校验，探测有余量时按 `RATE_LIMIT` 重试**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/runtime/agy-usage.ts](../src/runtime/agy-usage.ts)、[docs/claims.md](claims.md) #76）：
+  - 现象：2026-12-20 22:07（HKT）本机 `gemini-4-neon` 新会话首轮以 `RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).` 收尾，而 7 分钟后 `agy usage --json` 显示 Gemini 周额度与 5 小时额度均剩 100%。gRPC `RESOURCE_EXHAUSTED` 同时覆盖套餐额度与按分钟的速率限制，2.4.2 的文案分类只能做到「不误报为额度耗尽」，这种瞬时 429 仍然一次就结束本轮。
+  - 处理：通告为 HTTP 429、额度类或不带状态前缀的裸 `Resource has been exhausted` 时，强制跑一次 `agy usage --json`（绕开 Host 侧 2 分钟缓存，最多等 12 秒）。所选模型所属额度组的每个启用窗口都能证明剩余高于 2% 时，改按 DSH 标准 `RATE_LIMIT` 结束本轮——它在默认重试策略的可重试码里（最多 5 次、指数退避），由 DSH 重试吸收。其余情况维持 2.4.2 的文案分类：任一窗口不高于 2%、按次数计的窗口为 0、有窗口拿不出读数（`unknown`）、探测失败、超时、CLI 缺失或模型没有匹配的额度组；显式 `QUOTA` 耗尽文案还额外禁止仅靠宽泛 `family-fallback` 推翻原判定。改判后的报错只转述上游原话，不再附带「额度已耗尽、请升级套餐」这类已被探测否定的判断。
+  - 让重试真正成立：DSH 重试的是同一步、同一段输入。`classifyTurnOutcome` 原先把复用会话首次「已结算的 error」判为 `cancelled`，会保留旧会话并推进发送游标，原样重试随即被判成「没有严格追加的新输入」（`AGY_SESSION_UNRECOVERABLE`）。改判出的 `RATE_LIMIT` 现在一律按 `failed` 丢弃映射，重试走冷重放（新增回归用例固定这两种结局）。
+  - 边界与合并期契约加固：只对本次请求尚未交付任何工具调用的回合改判，已回喂工具结果的回合重发整次请求会让宿主历史与 ACP 会话历史分叉；对首块疑似单行 `⚠ …` 通告做轻量暂缓发射（普通正文零延迟，确认非错误通告或出现多行/工具时立即原样透传，确认错误通告后丢弃），既避免探测挂起期聊天区闪现原文，也防止探测期间用户取消时经 `dsh-agent-loop` 的 `interruptedBlocks()` 把 429 通告写入正式 `assistant/message`；探测期间用户取消仍按 `ABORTED` 收尾，消费者在探测期间提前关流也会中止本回合，迟到的探测结论作废（否则会经 `onTerminate` 按同一个桥作用域取消下一轮的挂起工具调用）；额度组判定沿用设置页的 4 级匹配（显式 `QUOTA` 文案仅接受 `exact`/`specific` 命中）；探测的等待时间以 12 秒为上限，执行器来不及退出时不再采纳迟到的结果。
+  - 代价：出错路径多一次 CLI 冷启（约 6–7 秒）；`agy` 自身对上游 429 已连试多次，DSH 的 5 次重试是其后的补充，真实限流持续时最终仍会以 `RATE_LIMIT` 失败并显示通告原文。
+  - 验证：新增 [tests/quota-probe-retry.test.ts](../tests/quota-probe-retry.test.ts)（23 例，含真实 `agy 1.6.1` L3 契约快照用例、单行/多行 `⚠` 通告缓冲回归、裸资源耗尽与 `family-fallback` 保护，以及两个走真实适配器的回归：复用会话原样重试、探测期间提前关流）；`npm run check` 27 套件（357 passed / 4 skipped）全绿。真实的 429 无法按需复现，未做真机验证。
+
 ## 2.4.4 · 2026-12-21（适配 dsh-provider-ui@1.2.2 与模型选择器账号/额度子面板）
 
 - 将构建期依赖 `dsh-provider-ui` 从 `^1.2.0` 升级至 `^1.2.2`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），纳入 `Modal` 的 `showClose`/`headerAction` 扩展（1.2.1）、`readTurnTailData` 安全读取辅助与 9 个 DSH 0.3.x 槽位的完整编译期契约校验（1.2.2）。

@@ -24,6 +24,7 @@ import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import { throwIfAborted, withAbort } from '../core/abort.js'
 import { toLlmError } from '../core/errors.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
+import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import type { CatalogStore } from './catalog-store.js'
 import { classifyTurnOutcome, RoundOrchestrator } from './round-orchestrator.js'
@@ -60,6 +61,16 @@ export interface AntigravityAdapterOptions {
   /** 是否在 `session/new` / `resume` / `fork` 后校验 MCP 桥已收到 `tools/list`；默认对真实 `AgentLink` 开启。 */
   verifyMcpPreload?: boolean
   resolveAccount?: () => AdapterAccountRef
+  /**
+   * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
+   * 返回 `remaining` 时改按 DSH 标准 `RATE_LIMIT` 结束本轮（默认重试集合内）。
+   */
+  probeQuotaAllowance?: (
+    model: string | undefined,
+    account?: AdapterAccountRef,
+    signal?: AbortSignal,
+    options?: QuotaProbeOptions,
+  ) => Promise<QuotaAllowance>
   /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
   isSeededSession?: (dshSessionId: string) => boolean
   /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
@@ -172,6 +183,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       readSettings: options.readSettings,
       resolveAccount: options.resolveAccount,
       isSeededSession: options.isSeededSession,
+      probeQuotaAllowance: options.probeQuotaAllowance,
       resolveParentSessionId: options.resolveParentSessionId,
       imageOptions: (signal) => this.#imageOptions(signal),
       isDisposed: () => this.#disposed,
@@ -367,7 +379,9 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     } finally {
       if (!handedOff) {
         const active = this.#registry.getByKey(lockKey)
-        if (active && !active.turn.terminated && !active.turn.promptSettled) {
+        // `quotaProbePending`：prompt 已结算但回合还在等额度探测收尾，同样必须中止，否则迟到的探测
+        // 结论会经 `onTerminate` 按同一个桥作用域取消下一轮的挂起工具调用。
+        if (active && !active.turn.terminated && (!active.turn.promptSettled || active.turn.quotaProbePending)) {
           active.turn.abort('消费者提前关闭流，取消未完成回合')
         }
       }
