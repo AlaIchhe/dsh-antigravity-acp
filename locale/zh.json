@@ -140,6 +140,14 @@
     "quota.openVerification": "前往 Google 完成账号验证",
     "quota.separator": "：",
 
+    "modelMenu.optionLabel": "账号与额度",
+    "modelMenu.paneTitle": "Antigravity 账号与额度",
+    "modelMenu.accountsTitle": "切换账号",
+    "modelMenu.accountsLoading": "正在读取账号列表…",
+    "modelMenu.accountsEmpty": "暂无可用账号，请前往设置页登录。",
+    "modelMenu.quotaTitle": "当前额度",
+    "modelMenu.switching": "切换中…",
+
     "remote.methodUnavailable": "远程方法不可用",
     "remote.requestTimeout": "请求 Host 超时，请稍后重试",
     "remote.unknownError": "未知错误"

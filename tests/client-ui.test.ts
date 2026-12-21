@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.1.2`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.2.2`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -8,6 +8,7 @@ import { UiProvider } from 'dsh-provider-ui'
 import React from 'react'
 import { describe, expect, it } from 'vitest'
 import { CLIENT_LOCALE_EN, CLIENT_LOCALE_ZH, createStaticTranslator } from '../src/client/i18n.js'
+import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from '../src/client/model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from '../src/client/quota-view.js'
 import { type ClientContextLike, createAntigravityClientApi } from '../src/client/remote.js'
 import { AntigravitySettingsCard } from '../src/client/settings/SettingsCard.js'
@@ -131,7 +132,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.2)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -236,7 +237,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.1.2 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.2.2 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',
@@ -506,10 +507,12 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
     }
   })
 
-  it('AgYQuotaPill renders multi-bucket inline miniBars and hides bars when unavailable (dsh-provider-ui v1.1.2)', async () => {
+  it('AgYQuotaPill renders multi-bucket inline miniBars, hides bars when unavailable, and uses 1.2.0 header refresh without close button', async () => {
     const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
     const settings = createFakeSettingsRemote({ showComposerQuota: true })
+    const refreshCalls: Array<Record<string, unknown>> = []
     let currentQuota: QuotaSnapshot = makeQuota({
+      plan: 'Google AI Ultra for Developers — Extended Workspace Plan',
       groups: [
         {
           id: 'gemini',
@@ -524,7 +527,10 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
       ],
     })
     const face = {
-      readQuota: async () => currentQuota,
+      readQuota: async (req?: Record<string, unknown>) => {
+        refreshCalls.push(req ?? {})
+        return currentQuota
+      },
       listModels: async () => ({ status: 'ok', models: [] }),
       listAccounts: async () => makeAccounts(),
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
@@ -548,6 +554,33 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
       expect(bars[1]?.getAttribute('data-tone')).toBe('warn')
       expect(bars[1]?.querySelector<HTMLElement>('.dp2-quota-mini-fill')?.style.width).toBe('25%')
       expect(bars[2]?.getAttribute('data-disabled')).toBe('true')
+
+      // Open popover and verify dsh-provider-ui 1.2.0 header refresh + no close button + title tooltip + Escape close
+      document.body.setAttribute('data-dpui-motion', 'reduced')
+      const pillTrigger = mounted.container.querySelector<HTMLButtonElement>('.antigravity-usage-pill')
+      expect(pillTrigger).not.toBeNull()
+      await clickElement(pillTrigger)
+      await mounted.flush(20)
+      const popover = document.querySelector('.dp2-popover')
+      expect(popover).not.toBeNull()
+      expect(popover?.querySelector('.dp2-overlay-close')).toBeNull()
+      expect(popover?.querySelector('.dp2-quota-popover-footer')).toBeNull()
+      const titleEl = popover?.querySelector('.dp2-overlay-title')
+      expect(titleEl?.getAttribute('title')).toContain('Google AI Ultra for Developers')
+      const headerRefresh = popover?.querySelector<HTMLButtonElement>('.dp2-overlay-actions .dp2-button') ?? null
+      expect(headerRefresh).not.toBeNull()
+      expect(headerRefresh?.getAttribute('data-variant')).toBe('subtle')
+      const beforeClicks = refreshCalls.length
+      await clickElement(headerRefresh)
+      await mounted.flush(40)
+      expect(refreshCalls.length).toBeGreaterThan(beforeClicks)
+      expect(refreshCalls.at(-1)?.force).toBe(true)
+
+      await React.act(async () => {
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      })
+      await mounted.flush(20)
+      expect(document.querySelector('.dp2-popover')).toBeNull()
 
       // When unavailable (error with no cached groups), inline bars must not render
       currentQuota = {
@@ -669,6 +702,214 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.1.2)', () => {
     } finally {
       stopStream()
       await mounted.unmount()
+    }
+  })
+
+  it('AgYModelMenuOption stays hidden for other providers, avoids eager RPCs, and matches DSH root-menu contract', async () => {
+    const store = createModelStore({ provider: 'deepseek', model: 'deepseek-chat' })
+    let listAccountsCalls = 0
+    let readQuotaCalls = 0
+    let openedPane: { key: string; title: string } | null = null
+    const face = {
+      readQuota: async () => {
+        readQuotaCalls += 1
+        return makeQuota({
+          groups: [
+            {
+              id: 'gemini',
+              name: 'Gemini',
+              models: ['gemini-4-neon'],
+              buckets: [{ name: '5h', window: '5h', remainingPct: 82, disabled: false }],
+            },
+          ],
+        })
+      },
+      listModels: async () => ({ status: 'ok', models: [] }),
+      listAccounts: async () => {
+        listAccountsCalls += 1
+        return makeAccounts()
+      },
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+    }
+    const api = createAntigravityClientApi({
+      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+    })
+
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AgYModelMenuOption, {
+          store,
+          api,
+          openPane: (pane) => {
+            openedPane = pane
+          },
+        }),
+      ),
+    )
+    try {
+      await mounted.flush(20)
+      expect(mounted.container.children).toHaveLength(0)
+
+      // Populate cache, switch to antigravity-acp, and verify direct button child with no eager listAccounts/readQuota
+      await api.readCurrentQuota()
+      expect(readQuotaCalls).toBe(1)
+      await React.act(async () => {
+        store.set({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+      })
+      await mounted.flush(20)
+      expect(listAccountsCalls).toBe(0)
+      expect(readQuotaCalls).toBe(1)
+
+      const firstChild = mounted.container.firstElementChild as HTMLButtonElement | null
+      expect(firstChild?.tagName).toBe('BUTTON')
+      expect(firstChild?.getAttribute('role')).toBe('menuitem')
+      expect(firstChild?.getAttribute('data-model-menu-pane')).toBe(MODEL_MENU_PANE_KEY)
+      expect(firstChild?.textContent).toContain('账号与额度')
+      expect(firstChild?.textContent).toContain('82%')
+
+      await clickElement(firstChild)
+      expect(openedPane).toEqual({ key: MODEL_MENU_PANE_KEY, title: 'Antigravity 账号与额度' })
+    } finally {
+      await mounted.unmount()
+    }
+  })
+
+  it('AgYModelMenuPane loads accounts & quota, switches active account, refreshes quota, respects locked, and reports failures', async () => {
+    let activeId = 'acc-1'
+    let failSwitch = false
+    const activateCalls: string[] = []
+    const quotaRequests: Array<Record<string, unknown>> = []
+    const reportedFailures: string[] = []
+    const buildAccounts = (): AccountsResult => ({
+      accounts: [
+        {
+          id: 'acc-1',
+          alias: 'Primary',
+          email: 'one@example.com',
+          system: true,
+          active: activeId === 'acc-1',
+          ready: true,
+          createdAt: 1,
+        },
+        {
+          id: 'acc-2',
+          alias: 'Backup',
+          email: 'two@example.com',
+          system: false,
+          active: activeId === 'acc-2',
+          ready: true,
+          createdAt: 2,
+        },
+      ],
+      activeAccountId: activeId,
+      auth: { phase: 'idle' },
+      cliInstalled: true,
+    })
+    const face = {
+      readQuota: async (req?: Record<string, unknown>) => {
+        quotaRequests.push(req ?? {})
+        return makeQuota({
+          plan: activeId === 'acc-1' ? 'Pro' : 'Ultra',
+          groups: [
+            {
+              id: 'gemini',
+              name: 'Gemini',
+              models: ['gemini-4-neon'],
+              buckets: [{ name: '5h', window: '5h', remainingPct: activeId === 'acc-1' ? 40 : 95, disabled: false }],
+            },
+          ],
+        })
+      },
+      listModels: async () => ({ status: 'ok', models: [] }),
+      listAccounts: async () => buildAccounts(),
+      activateAccount: async ({ id }: { id: string }) => {
+        activateCalls.push(id)
+        if (failSwitch) throw new Error('switch denied')
+        activeId = id
+        return buildAccounts()
+      },
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+    }
+    const api = createAntigravityClientApi({
+      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+    })
+
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AgYModelMenuPane, {
+          api,
+          locked: false,
+          reportFailure: (msg) => {
+            reportedFailures.push(msg)
+          },
+        }),
+      ),
+    )
+    try {
+      await mounted.flush(40)
+      const rows = [...mounted.container.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]')]
+      expect(rows).toHaveLength(2)
+      expect(rows[0]?.getAttribute('aria-checked')).toBe('true')
+      expect(rows[1]?.getAttribute('aria-checked')).toBe('false')
+      expect(mounted.container.textContent).toContain('40%')
+
+      // Clicking already-active row does not trigger RPC
+      await clickElement(rows[0] ?? null)
+      await mounted.flush(20)
+      expect(activateCalls).toEqual([])
+
+      // Clicking inactive account switches account and updates quota
+      await clickElement(rows[1] ?? null)
+      await mounted.flush(50)
+      expect(activateCalls).toEqual(['acc-2'])
+      const updatedRows = [...mounted.container.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]')]
+      expect(updatedRows[1]?.getAttribute('aria-checked')).toBe('true')
+      expect(mounted.container.textContent).toContain('95%')
+      expect(mounted.container.textContent).toContain('Ultra')
+
+      // Failed switch calls reportFailure and shows inline Notice
+      failSwitch = true
+      await clickElement(updatedRows[0] ?? null)
+      await mounted.flush(40)
+      expect(reportedFailures).toEqual(['switch denied'])
+      expect(mounted.container.textContent).toContain('switch denied')
+
+      // Force refresh calls readQuota({ force: true })
+      const refreshBtn =
+        [...mounted.container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+          b.textContent?.includes('刷新'),
+        ) ?? null
+      expect(refreshBtn).not.toBeNull()
+      await clickElement(refreshBtn)
+      await mounted.flush(40)
+      expect(quotaRequests.at(-1)?.force).toBe(true)
+    } finally {
+      await mounted.unmount()
+    }
+
+    // Locked mode disables account switch buttons
+    const lockedMount = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AgYModelMenuPane, {
+          api,
+          locked: true,
+          reportFailure: () => undefined,
+        }),
+      ),
+    )
+    try {
+      await lockedMount.flush(40)
+      const lockedRows = [...lockedMount.container.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]')]
+      expect(lockedRows.length).toBe(2)
+      expect(lockedRows.every((btn) => btn.disabled)).toBe(true)
+    } finally {
+      await lockedMount.unmount()
     }
   })
 })

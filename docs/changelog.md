@@ -14,6 +14,22 @@
   - 代价：出错路径多一次 CLI 冷启（约 6–7 秒）；`agy` 自身对上游 429 已连试多次，DSH 的 5 次重试是其后的补充，真实限流持续时最终仍会以 `RATE_LIMIT` 失败并显示通告原文。
   - 验证：新增 [tests/quota-probe-retry.test.ts](../tests/quota-probe-retry.test.ts)（20 例，含两个走真实适配器的回归：复用会话原样重试、探测期间提前关流）；`npm run check` 27 套件全绿。真实的 429 无法按需复现，未做真机验证。
 
+## 2.4.4 · 2026-12-21（适配 dsh-provider-ui@1.2.2 与模型选择器账号/额度子面板）
+
+- 将构建期依赖 `dsh-provider-ui` 从 `^1.2.0` 升级至 `^1.2.2`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），纳入 `Modal` 的 `showClose`/`headerAction` 扩展（1.2.1）、`readTurnTailData` 安全读取辅助与 9 个 DSH 0.3.x 槽位的完整编译期契约校验（1.2.2）。
+- 新增模型选择器扩展（[src/client/model-menu.tsx](../src/client/model-menu.tsx)、[src/client/index.tsx](../src/client/index.tsx)）：接入 `conversation.input.model.options` 与 `conversation.input.model.pane`，在选中 `antigravity-acp` 的会话中提供「账号与额度」子面板。
+  - 根菜单入口无包裹 DOM，直接渲染 `role="menuitem"` 且带 `data-model-menu-pane` 以满足方向键/Tab 导航及退出子面板后的焦点还原；仅同步读取客户端额度缓存，打开根菜单零额外 RPC。
+  - 子面板按需拉取账号列表并订阅 `watchEvents` 与 SWR 额度，支持一键切换账号（`notifyAccountChanged` 实时联动药丸与设置页）、手动刷新额度、一次性 `ref` 初始焦点、`locked` 禁用态与宿主 `reportFailure` toast 错误提示；复用 `QuotaDetails`、`useSelectedModel` 与 `summarizeModelQuota`（[src/client/quota-view.tsx](../src/client/quota-view.tsx)）。
+- 补齐中英文词条（[locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json) 共新增 7 个 `modelMenu.*` 键），同步客户端源码注释、[开发与验证文档](development.md) 及测试版本引用；补充 `tests/client-ui.test.ts` 与 `tests/client-bundle.test.ts` 对模型菜单双槽位与 6 槽位生命周期的断言。
+- 验证：`npm run check` 全绿（`check:baseline` 通过 `agy 1.6.1`；`biome check` 119 文件零错误；`tsc` 双配置零错误；`dist/client.js` 265,559 bytes；26 个测试文件 334 passed / 4 skipped，零 React `act()` 警告）。
+
+## 2.4.3 · 2026-12-20（适配 dsh-provider-ui@1.2.0）
+
+- 将构建期依赖 `dsh-provider-ui` 从 `^1.1.2` 升级到 `^1.2.0`（[package.json](../package.json)、[package-lock.json](../package-lock.json)），兼容泛型化的 `DshClientContext` / `DshSlotRegistry` 契约与新版浮层头部原语。
+- 适配新版 `ComposerQuotaPill` 浮层头部控制（[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：启用 `showClose={false}` 与 `refreshPlacement="header"`，移除冗余底部刷新行与顶部关闭按钮（保留 `Escape` 与点击外部关闭），长标题自动单行省略并保留悬停全称，刷新按钮自动采用 `subtle` 样式。`quota.close` 仍保留用于 `UiMessages.close`。
+- 同步客户端源码注释、[开发与验证文档](development.md) 及测试版本引用；补充 `tests/client-ui.test.ts` 与 `tests/client-bundle.test.ts` 对 `1.2.0` 浮层头部刷新按钮、无关闭按钮、标题悬停提示与 `Escape` 关闭的断言。
+- 验证：`npm run check` 全绿（26 个测试文件，332 passed / 4 skipped，零 React `act()` 警告；`dist/client.js` 248,853 bytes）。
+
 ## 2.4.2 · 2026-12-19（修复托管新会话 429 与额度误报）
 
 - **调整托管 Agent 与会话指令的分工**（[#32](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/32)、[#33](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/33)）：`dsh-bridge` 保留原名称、描述、工具白名单和权限钩子，原正文逐字移入新会话的 `<dsh-tool-policy>`，不再作为自定义 Agent 系统提示段。新增[真实会话验收](development.md)，与只验证握手的契约检查分开。见[实机记录 #73–75](claims.md)。

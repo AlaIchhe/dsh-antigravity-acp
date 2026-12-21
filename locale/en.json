@@ -140,6 +140,14 @@
     "quota.openVerification": "Verify account with Google",
     "quota.separator": ": ",
 
+    "modelMenu.optionLabel": "Account & quota",
+    "modelMenu.paneTitle": "Antigravity accounts & quota",
+    "modelMenu.accountsTitle": "Switch account",
+    "modelMenu.accountsLoading": "Loading accounts…",
+    "modelMenu.accountsEmpty": "No accounts available. Sign in from Settings.",
+    "modelMenu.quotaTitle": "Current quota",
+    "modelMenu.switching": "Switching…",
+
     "remote.methodUnavailable": "Remote method unavailable",
     "remote.requestTimeout": "Host request timed out; please retry",
     "remote.unknownError": "Unknown error"

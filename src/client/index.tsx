@@ -1,25 +1,31 @@
 /**
  * Web Client 插件入口（经 rolldown 打包成单文件 `dist/client.js`）。
  *
- * 全面适配 `dsh-provider-ui@1.1.2`：
+ * 全面适配 `dsh-provider-ui@1.2.2`：
  * - 通过 `registerProviderSettings` 完成双槽位注册（`settings.section` + `plugins.bundle.config`，
  *   遵循联合类型 `DshSettingsPageProps` 与内部 `ctx.inject(['slots', 'theme', 'uiResponsive'])` 生命周期契约）；
  * - 通过 `registerComposerQuotaSlot` 自动桥接 `DocumentPortal` / `DocumentViewport` / `Theme` / `Mobile`；
+ * - 通过 `registerModelMenuOptionSlot` + `registerModelMenuPaneSlot` 在模型选择器内提供 Antigravity 账号切换与额度子面板；
  * - `remote.antigravity` 绝不写进 `inject`，采用共享 `startConflictRetry` 挂载并启动 `watchEvents` 实时流。
  */
 import {
   type Disposer,
   type DshClientContext,
   type DshComposerSlotProps,
+  type DshModelMenuOptionsSlotProps,
+  type DshModelMenuPaneSlotProps,
   type DshSettingsPageProps,
   type DshSettingsSectionIconProps,
   type DshSlotRegistry,
   registerComposerQuotaSlot,
+  registerModelMenuOptionSlot,
+  registerModelMenuPaneSlot,
   registerProviderSettings,
 } from 'dsh-provider-ui'
 import { startConflictRetry } from '../shared/retry.js'
 import { PACKAGE_NAME } from '../shared/rpc-contract.js'
 import { type ClientLocaleServiceLike, registerClientLocales, resolveProviderUiMessages } from './i18n.js'
+import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from './model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from './quota-view.js'
 import { type ClientContextLike, createAntigravityClientApi, mountAntigravityRemote } from './remote.js'
 import { AntigravitySettingsCard } from './settings/SettingsCard.js'
@@ -113,6 +119,45 @@ const clientPlugin = {
             renderQuotaPill,
           ),
         'antigravity-acp: composer quota slot',
+      )
+
+      const renderModelMenuOption = (props: DshModelMenuOptionsSlotProps) => {
+        const sessionId = props.sessionId
+        const store = sessionId ? scope.modelDirectories?.directoryFor(sessionId)?.store : undefined
+        return <AgYModelMenuOption openPane={props.openPane} store={store} api={api} locale={getLocale()} />
+      }
+      renderModelMenuOption.displayName = 'AntigravityBoundModelMenuOption'
+
+      scope.effect(
+        () =>
+          registerModelMenuOptionSlot(
+            scope,
+            {
+              id: 'antigravity-account-quota',
+              order: 100,
+              messages: () => resolveProviderUiMessages(getLocale()),
+            },
+            renderModelMenuOption,
+          ),
+        'antigravity-acp: model menu option slot',
+      )
+
+      const renderModelMenuPane = (props: DshModelMenuPaneSlotProps) => (
+        <AgYModelMenuPane locked={props.locked} reportFailure={props.reportFailure} api={api} locale={getLocale()} />
+      )
+      renderModelMenuPane.displayName = 'AntigravityBoundModelMenuPane'
+
+      scope.effect(
+        () =>
+          registerModelMenuPaneSlot(
+            scope,
+            {
+              key: MODEL_MENU_PANE_KEY,
+              messages: () => resolveProviderUiMessages(getLocale()),
+            },
+            renderModelMenuPane,
+          ),
+        'antigravity-acp: model menu pane slot',
       )
     })
   },

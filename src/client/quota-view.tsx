@@ -1,9 +1,10 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.1.2`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.2.2`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
- *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`。
+ *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`；
+ * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，标题单行省略并保留悬停全称，刷新按钮自动采用 `subtle` 样式。
  */
 
 import {
@@ -187,7 +188,7 @@ export interface ModelDirectoryStoreLike {
 const NOOP_SUBSCRIBE = () => () => undefined
 const EMPTY_DIRECTORY_SNAPSHOT: ModelDirectorySnapshotLike | undefined = undefined
 
-function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string; model?: string } {
+export function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string; model?: string } {
   const subscribe = React.useCallback(
     (onStoreChange: () => void) => (store ? store.subscribe(onStoreChange) : NOOP_SUBSCRIBE()),
     [store],
@@ -203,30 +204,27 @@ function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string;
   return { provider, model }
 }
 
-export function AgYQuotaPill({
-  store,
-  api,
-  remote,
-  locale,
-}: {
-  store?: ModelDirectoryStoreLike
-  api: AntigravityClientApi
-  remote?: ClientContextLike['remote']
-  locale?: ClientLocaleServiceLike
-}) {
-  const t = useClientTranslator(locale)
-  const uiMessages = React.useMemo(() => buildProviderUiMessages(t), [t])
-  const { provider, model } = useSelectedModel(store)
-  const isAcp = provider === PROVIDER_ID
-  const pillEnabled = useComposerQuotaVisibility(remote, api, isAcp)
-  const { data, refreshing, refresh } = useQuotaSnapshot({
-    api,
-    enabled: isAcp && pillEnabled === true,
-    pollIntervalMs: POLL_INTERVAL_MS,
-  })
+export interface ModelQuotaSummary {
+  readonly groups: GroupedQuotaEntry[]
+  readonly matched: ReturnType<typeof resolveQuotaGroupForModel>
+  readonly group: GroupedQuotaEntry | undefined
+  readonly buckets: QuotaBucket[]
+  readonly worst: number | undefined
+  readonly worstCount: number | undefined
+  readonly failed: boolean
+  readonly stale: boolean
+  readonly unavailable: boolean
+  readonly loading: boolean
+  readonly familyName: string
+  readonly value: string
+  readonly tone: ReturnType<typeof resolveQuotaTone> | 'error'
+}
 
-  if (!isAcp || pillEnabled !== true) return null
-
+export function summarizeModelQuota(
+  data: QuotaSnapshot | null | undefined,
+  model: string | undefined,
+  t: TranslateFn = DEFAULT_T,
+): ModelQuotaSummary {
   const groups = groupedQuotas(data, t)
   const activeModel = model ?? data?.requestedModel
   const matched = resolveQuotaGroupForModel(groups, activeModel)
@@ -266,6 +264,50 @@ export function AgYQuotaPill({
         ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
         : resolveQuotaTone(undefined)
 
+  return {
+    groups,
+    matched,
+    group,
+    buckets,
+    worst,
+    worstCount,
+    failed,
+    stale,
+    unavailable,
+    loading,
+    familyName,
+    value,
+    tone,
+  }
+}
+
+export function AgYQuotaPill({
+  store,
+  api,
+  remote,
+  locale,
+}: {
+  store?: ModelDirectoryStoreLike
+  api: AntigravityClientApi
+  remote?: ClientContextLike['remote']
+  locale?: ClientLocaleServiceLike
+}) {
+  const t = useClientTranslator(locale)
+  const uiMessages = React.useMemo(() => buildProviderUiMessages(t), [t])
+  const { provider, model } = useSelectedModel(store)
+  const isAcp = provider === PROVIDER_ID
+  const pillEnabled = useComposerQuotaVisibility(remote, api, isAcp)
+  const { data, refreshing, refresh } = useQuotaSnapshot({
+    api,
+    enabled: isAcp && pillEnabled === true,
+    pollIntervalMs: POLL_INTERVAL_MS,
+  })
+
+  if (!isAcp || pillEnabled !== true) return null
+
+  const { matched, buckets, worst, worstCount, failed, stale, unavailable, familyName, value, tone } =
+    summarizeModelQuota(data, model, t)
+
   const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
   const ariaLabel = failed
     ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `${t('quota.separator')}${data.error.message}` : ''}`
@@ -297,12 +339,13 @@ export function AgYQuotaPill({
         tone={tone}
         stale={stale}
         unavailable={unavailable}
+        showClose={false}
+        refreshPlacement="header"
         onRefresh={() => {
           void refresh(true)
         }}
         refreshing={refreshing}
         refreshLabel={t('quota.refresh')}
-        closeLabel={t('quota.close')}
       >
         <QuotaDetails data={data} t={t} />
       </ComposerQuotaPill>

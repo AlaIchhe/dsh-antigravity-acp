@@ -4,7 +4,7 @@
  * 验证：
  * 1. `dist/client.js` 注册到 `window.__ModuleLoader__.load`，不含任何 Node 原生模块导入；
  * 2. 客户端导出严格符合 DSH Typert Gateway 的 13 个方法 arity 与深层严格 codec 契约；
- * 3. `dsh-provider-ui@1.1.2` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
+ * 3. `dsh-provider-ui@1.2.2` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
  *    严格校验 DSH 0.3.0 `slots.register(options, component)` 签名）
  *    与 `conversation.input.right` 额度药丸自动桥接 `UiProvider`（portal/viewport/theme selector/mobile）；
  * 4. 客户端 `$mount` 遇 HMR `already registered` 冲突自动退避重试，遇致命错误不崩溃。
@@ -25,7 +25,7 @@ import {
   PROVIDER_ID,
   SETTINGS_ENTRY_ID,
 } from '../src/shared/rpc-contract.js'
-import { mountInDom } from './helpers/dom-env.js'
+import { clickElement, mountInDom } from './helpers/dom-env.js'
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..')
 const BUNDLE_PATH = join(ROOT, 'dist', 'client.js')
@@ -107,6 +107,7 @@ function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code
     clearTimeout,
     setInterval,
     clearInterval,
+    queueMicrotask,
     URL,
     Promise,
   }
@@ -124,7 +125,7 @@ function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code
   return { id: loadedId, plugin: factory(requireShim) as LoadedClientPlugin, code }
 }
 
-describe('dist/client.js bundle contract & dsh-provider-ui v1.1.2 smoke', () => {
+describe('dist/client.js bundle contract & dsh-provider-ui v1.2.2 smoke', () => {
   it('registers under package name, forbids Node builtins, and declares valid DSH client inject list', () => {
     const { id, plugin, code } = loadBuiltClientPlugin()
     expect(id).toBe(PACKAGE_NAME)
@@ -245,11 +246,16 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.1.2 smoke', () => 
     expect(slotNames).toContain('settings.section.icon')
     expect(slotNames).toContain('plugins.bundle.config')
     expect(slotNames).toContain('conversation.input.right')
+    expect(slotNames).toContain('conversation.input.model.options')
+    expect(slotNames).toContain('conversation.input.model.pane')
 
     const SettingsComponent = slots.find((s) => s.slot === 'settings.section')!.component
     const BundleConfigComponent = slots.find((s) => s.slot === 'plugins.bundle.config')!.component
     const PillComponent = slots.find((s) => s.slot === 'conversation.input.right')!.component
     const IconComponent = slots.find((s) => s.slot === 'settings.section.icon')!.component
+    const ModelOptionComponent = slots.find((s) => s.slot === 'conversation.input.model.options')!.component
+    const ModelPaneComponent = slots.find((s) => s.slot === 'conversation.input.model.pane')!.component
+    let openedPane: { key: string; title: string } | null = null
 
     let portalHookCalled = 0
     let viewportHookCalled = 0
@@ -284,6 +290,23 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.1.2 smoke', () => 
         React.createElement(SettingsComponent, { close: () => undefined, ...standardSlotProps }),
         React.createElement(BundleConfigComponent, { view: 'page', ...standardSlotProps }),
         React.createElement(BundleConfigComponent, { view: 'summary', ...standardSlotProps }),
+        React.createElement(ModelOptionComponent, {
+          sessionId: 'sess-1',
+          locked: false,
+          dismiss: () => undefined,
+          reportFailure: () => undefined,
+          openPane: (pane: { key: string; title: string }) => {
+            openedPane = pane
+          },
+          ...standardSlotProps,
+        }),
+        React.createElement(ModelPaneComponent, {
+          sessionId: 'sess-1',
+          locked: false,
+          dismiss: () => undefined,
+          reportFailure: () => undefined,
+          ...standardSlotProps,
+        }),
       ),
     )
     try {
@@ -295,17 +318,35 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.1.2 smoke', () => 
       expect(mounted.container.textContent).toContain('75%')
       expect(mounted.container.textContent).toContain('System')
       expect(mounted.container.querySelector('svg')).not.toBeNull()
-      // ComposerQuotaPill 1.1.2 renders inline mini quota bars inside the pill trigger
+      // ComposerQuotaPill 1.1.2+ renders inline mini quota bars inside the pill trigger
       const miniBars = mounted.container.querySelectorAll('.antigravity-usage-pill .dp2-quota-mini-bar')
       expect(miniBars).toHaveLength(1)
-      // SettingsPage 1.1.x uses <div role="heading" aria-level="2"> instead of <h2>
+      // ComposerQuotaPill 1.2.0 uses showClose={false} + refreshPlacement="header" (subtle header refresh, no footer)
+      const pillBtn = mounted.container.querySelector<HTMLButtonElement>('.antigravity-usage-pill')
+      expect(pillBtn).not.toBeNull()
+      await clickElement(pillBtn)
+      await mounted.flush(20)
+      expect(document.querySelector('.dp2-popover .dp2-overlay-close')).toBeNull()
+      expect(document.querySelector('.dp2-popover .dp2-quota-popover-footer')).toBeNull()
+      expect(
+        document.querySelector('.dp2-popover .dp2-overlay-actions .dp2-button')?.getAttribute('data-variant'),
+      ).toBe('subtle')
+      // Model menu option & pane contract smoke
+      const menuOptionBtn = mounted.container.querySelector<HTMLButtonElement>(
+        'button[role="menuitem"][data-model-menu-pane="antigravity-account-quota"]',
+      )
+      expect(menuOptionBtn).not.toBeNull()
+      await clickElement(menuOptionBtn)
+      expect(openedPane).toEqual({ key: 'antigravity-account-quota', title: 'Antigravity 账号与额度' })
+      expect(mounted.container.querySelector('.antigravity-model-menu-pane')).not.toBeNull()
+      // SettingsPage 1.1.x+ uses <div role="heading" aria-level="2"> instead of <h2>
       expect(mounted.container.querySelector('[role="heading"][aria-level="2"]')).not.toBeNull()
       expect(mounted.container.querySelector('[data-variant="embedded"]')).not.toBeNull()
     } finally {
       await mounted.unmount()
       for (const cleanup of effects.reverse()) await cleanup()
     }
-    expect(disposedSlots).toBe(4)
+    expect(disposedSlots).toBe(6)
   })
 
   it('retries $mount when HMR previous instance still owns the package namespace', async () => {
