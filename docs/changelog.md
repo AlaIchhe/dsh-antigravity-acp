@@ -4,9 +4,9 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
-## 未发布
+## 2.4.5 · 2026-12-21（429 与额度通告交叉校验并按 `RATE_LIMIT` 重试）
 
-- **429 与额度类通告在收尾前做一次额度交叉校验，探测有余量时按 `RATE_LIMIT` 重试**（[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/runtime/agy-usage.ts](../src/runtime/agy-usage.ts)、[docs/claims.md](claims.md) #76）：
+- **429 与额度类通告在收尾前做一次额度交叉校验，探测有余量时按 `RATE_LIMIT` 重试**（[#35](https://github.com/AlaIchhe/dsh-antigravity-acp/pull/35)，[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/runtime/agy-usage.ts](../src/runtime/agy-usage.ts)、[docs/claims.md](claims.md) #76）：
   - 现象：2026-12-20 22:07（HKT）本机 `gemini-4-neon` 新会话首轮以 `RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).` 收尾，而 7 分钟后 `agy usage --json` 显示 Gemini 周额度与 5 小时额度均剩 100%。gRPC `RESOURCE_EXHAUSTED` 同时覆盖套餐额度与按分钟的速率限制，2.4.2 的文案分类只能做到「不误报为额度耗尽」，这种瞬时 429 仍然一次就结束本轮。
   - 处理：通告为 HTTP 429、额度类或不带状态前缀的裸 `Resource has been exhausted` 时，强制跑一次 `agy usage --json`（绕开 Host 侧 2 分钟缓存，最多等 12 秒）。所选模型所属额度组的每个启用窗口都能证明剩余高于 2% 时，改按 DSH 标准 `RATE_LIMIT` 结束本轮——它在默认重试策略的可重试码里（最多 5 次、指数退避），由 DSH 重试吸收。其余情况维持 2.4.2 的文案分类：任一窗口不高于 2%、按次数计的窗口为 0、有窗口拿不出读数（`unknown`）、探测失败、超时、CLI 缺失或模型没有匹配的额度组；显式 `QUOTA` 耗尽文案还额外禁止仅靠宽泛 `family-fallback` 推翻原判定。改判后的报错只转述上游原话，不再附带「额度已耗尽、请升级套餐」这类已被探测否定的判断。
   - 让重试真正成立：DSH 重试的是同一步、同一段输入。`classifyTurnOutcome` 原先把复用会话首次「已结算的 error」判为 `cancelled`，会保留旧会话并推进发送游标，原样重试随即被判成「没有严格追加的新输入」（`AGY_SESSION_UNRECOVERABLE`）。改判出的 `RATE_LIMIT` 现在一律按 `failed` 丢弃映射，重试走冷重放（新增回归用例固定这两种结局）。
