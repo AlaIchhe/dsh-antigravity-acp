@@ -21,7 +21,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgyAuthDriver, AgyInteractiveLoginSession } from '../src/accounts/agy-auth-driver.js'
 import { createAgyAuthDriver } from '../src/accounts/agy-auth-driver.js'
 import {
@@ -193,7 +193,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     mgr.submitCallback('https://antigravity.google/oauth-callback?code=4/0A-demo-code')
     expect(submittedCode).toBe('https://antigravity.google/oauth-callback?code=4/0A-demo-code')
 
-    await new Promise((r) => setTimeout(r, 30))
+    await vi.waitFor(() => expect(mgr.snapshot().auth.phase).toBe('done'))
     const snap = mgr.snapshot()
     expect(snap.auth.phase).toBe('done')
     expect(snap.activeAccountId).toBe('acc_test_1')
@@ -206,7 +206,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     const mgr2 = new AccountsManager({ baseDir, homeDir: sysHome, authDriver: driver, randomId: () => 'acc_leak' })
     await mgr2.startLogin({ mode: 'add', alias: '泄露测试' })
     mgr2.submitCallback('4/0A-leak-code')
-    await new Promise((r) => setTimeout(r, 30))
+    await vi.waitFor(() => expect(mgr2.snapshot().auth.phase).toBe('failed'))
     const snap2 = mgr2.snapshot()
     expect(snap2.auth.phase).toBe('failed')
     expect(snap2.auth.message).toContain('隔离')
@@ -352,7 +352,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     mode = 'leak'
     await mgr.startLogin({ mode: 'relogin', id: accId })
     mgr.submitCallback('4/0A-leak-relogin')
-    await new Promise((r) => setTimeout(r, 30))
+    await vi.waitFor(() => expect(mgr.snapshot().auth.phase).toBe('failed'))
     expect(mgr.snapshot().auth.phase).toBe('failed')
     expect(mgr.snapshot().auth.message).toContain('隔离')
     expect(hasVerifiedIsolatedSignIn(accDir)).toBe(true)
@@ -367,7 +367,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     process.on('unhandledRejection', onUnhandled)
     try {
       await mgr.startLogin({ mode: 'relogin', id: accId })
-      await new Promise((r) => setTimeout(r, 40))
+      await vi.waitFor(() => expect(mgr.snapshot().auth.phase).toBe('failed'))
       expect(unhandled).toBeUndefined()
       expect(mgr.snapshot().auth.phase).toBe('failed')
       expect(hasVerifiedIsolatedSignIn(accDir)).toBe(true)
@@ -379,7 +379,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     mode = 'success'
     await mgr.startLogin({ mode: 'relogin', id: accId })
     mgr.submitCallback('4/0A-ok-relogin')
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => expect(mgr.snapshot().auth.phase).toBe('done'))
     expect(mgr.snapshot().auth.phase).toBe('done')
     expect(mgr.snapshot().accounts.find((a) => a.id === accId)?.email).toBe('new@example.com')
     expect(hasVerifiedIsolatedSignIn(accDir)).toBe(true)
@@ -626,7 +626,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
 
     // 4. 第二次登录仍持有锁，可以正常 submitCallback 并完成落盘
     mgr.submitCallback('4/0A-second')
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => expect(mgr.snapshot().auth.phase).toBe('done'))
     expect(mgr.snapshot().auth.phase).toBe('done')
     expect(mgr.snapshot().accounts.some((a) => a.id === 'acc_login_1')).toBe(false)
     expect(mgr.snapshot().accounts.some((a) => a.id === 'acc_login_2')).toBe(true)
@@ -830,7 +830,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     // 钩子尚未放行，目录仍保留旧凭据
     expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('1//0g-initial-token-12345')
     releaseHook!()
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => expect(mgr.snapshot().auth.phase).toBe('done'))
     expect(mgr.snapshot().auth.phase).toBe('done')
     expect(readFileSync(join(accDir, ...CLI_TOKEN_SUBPATH), 'utf8')).toContain('interactive-rt-1')
 
