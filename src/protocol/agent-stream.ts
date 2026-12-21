@@ -1,16 +1,14 @@
 /**
- * ACP 子进程 stdio 帧流封装与进程启动桥接。
+ * ACP 子进程 stdio 有界 NDJSON 帧流封装与进程启动桥接。
  *
  * 进程启动不在此文件内触碰 child_process：所有子进程均经宿主注入的
- * `ctx.subprocess`（`SubprocessRuntime`）启动，stdout 经有界帧检查后交由
- * `@agentclientprotocol/sdk` 的 `ndJsonStream` 编解码。
+ * `ctx.subprocess`（`SubprocessRuntime`）启动，stdout / stdin 直接由原生 Node 流
+ * 做有界 NDJSON 编解码（无需 `@agentclientprotocol/sdk` 运行时 `ndJsonStream`）。
  */
 import { dirname } from 'node:path'
-import { Readable, Writable } from 'node:stream'
-import { ndJsonStream } from '@agentclientprotocol/sdk'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { buildSubprocessEnv, DEFAULT_ACP_AUTO_COMPACT_OVERRIDE } from '../runtime/process-env.js'
-import type { LaunchAcpAgentOptions, OfficialAgentEnvOptions, Stream } from './acp-types.js'
+import type { AnyMessage, LaunchAcpAgentOptions, OfficialAgentEnvOptions, Stream } from './acp-types.js'
 import { AGY_LINK_ERROR, AgentLinkError, readPackageVersion } from './acp-types.js'
 
 export { readPackageVersion }
@@ -19,9 +17,8 @@ export { readPackageVersion }
  * ACP 单帧上限（字节）。
  *
  * 对端若吐出一条永远不换行的超长行（畸形输出、二进制垃圾、被劫持的 stdout），
- * SDK 的行缓冲没有上限，内存会一路涨到宿主被杀。这里设一个远大于任何合法
- * 消息的上限（对齐社区 magpie / agy bridge 的 64 MiB 口径），超限即按协议
- * 违规让链路失败——有界 + 可诊断，而不是静默无界增长。
+ * 内存会一路涨到宿主被杀。这里设一个远大于任何合法消息的上限（64 MiB），
+ * 超限即按协议违规让链路失败——有界 + 可诊断，而不是静默无界增长。
  */
 export const ACP_MAX_FRAME_BYTES = 64 * 1024 * 1024
 
@@ -66,6 +63,170 @@ export function boundedFrameStream(
   )
 }
 
+/**
+ * 直接在 Node stdio 上构建有界 NDJSON `Stream`（兼容 ACP `Stream` 接口）：
+ * - 读端按 `\n` 切分并实时约束单帧上限（默认 64 MiB），超限立即以 `AGY_PROTOCOL_VIOLATION` 报错；
+ * - 写端直接将 JSON-RPC 消息按行写出并正确传播背压与关闭错误。
+ */
+export function ndjsonStreamFromStdio(
+  stdin: NodeJS.WritableStream,
+  stdout: NodeJS.ReadableStream,
+  limitBytes: number = ACP_MAX_FRAME_BYTES,
+): Stream {
+  let cleanupRead: (() => void) | undefined
+
+  const readable = new ReadableStream<AnyMessage>({
+    start(controller) {
+      let chunks: Buffer[] = []
+      let pendingBytes = 0
+      let closed = false
+
+      const detach = () => {
+        stdout.off('data', onData)
+        stdout.off('end', onEnd)
+        stdout.off('error', onError)
+        stdout.off('close', onClose)
+      }
+      cleanupRead = () => {
+        if (closed) return
+        closed = true
+        detach()
+        ;(stdout as { pause?: () => void }).pause?.()
+      }
+
+      const fail = (error: unknown) => {
+        if (closed) return
+        closed = true
+        detach()
+        chunks = []
+        pendingBytes = 0
+        controller.error(error)
+      }
+
+      const closeNormally = () => {
+        if (closed) return
+        closed = true
+        detach()
+        chunks = []
+        pendingBytes = 0
+        controller.close()
+      }
+
+      const emitLine = (lineBuf: Buffer): boolean => {
+        const text = lineBuf.toString('utf8').trim()
+        if (text.length === 0) return true
+        try {
+          controller.enqueue(JSON.parse(text) as AnyMessage)
+          return true
+        } catch (error) {
+          fail(error)
+          return false
+        }
+      }
+
+      const onData = (raw: Buffer | Uint8Array | string) => {
+        if (closed) return
+        const buf = Buffer.isBuffer(raw) ? raw : typeof raw === 'string' ? Buffer.from(raw, 'utf8') : Buffer.from(raw)
+        let start = 0
+        for (let i = 0; i < buf.byteLength; i += 1) {
+          if (buf[i] !== 0x0a) continue
+          const sliceLen = i - start
+          if (pendingBytes + sliceLen > limitBytes) {
+            fail(createFrameLimitError(limitBytes))
+            return
+          }
+          const slice = buf.subarray(start, i)
+          const lineBuf = chunks.length > 0 ? Buffer.concat([...chunks, slice], pendingBytes + sliceLen) : slice
+          chunks = []
+          pendingBytes = 0
+          start = i + 1
+          if (!emitLine(lineBuf)) return
+        }
+        const remLen = buf.byteLength - start
+        if (remLen > 0) {
+          pendingBytes += remLen
+          if (pendingBytes > limitBytes) {
+            fail(createFrameLimitError(limitBytes))
+            return
+          }
+          chunks.push(buf.subarray(start))
+        }
+      }
+
+      const onEnd = () => {
+        if (closed) return
+        if (pendingBytes > 0) {
+          const tail = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, pendingBytes)
+          if (!emitLine(tail)) return
+        }
+        closeNormally()
+      }
+
+      const onError = (error: Error) => {
+        fail(error)
+      }
+
+      const onClose = () => {
+        closeNormally()
+      }
+
+      stdout.on('data', onData)
+      stdout.once('end', onEnd)
+      stdout.once('error', onError)
+      stdout.once('close', onClose)
+    },
+    cancel() {
+      cleanupRead?.()
+    },
+  })
+
+  const writable = new WritableStream<AnyMessage>({
+    write(message) {
+      return new Promise<void>((resolve, reject) => {
+        const target = stdin as NodeJS.WritableStream & { destroyed?: boolean; writableEnded?: boolean }
+        if (target.destroyed || target.writableEnded) {
+          reject(new Error('ACP 子进程 stdin 已关闭'))
+          return
+        }
+        const payload = `${JSON.stringify(message)}\n`
+        let settled = false
+        const done = (fn: () => void) => {
+          if (settled) return
+          settled = true
+          stdin.off('error', onError)
+          stdin.off('close', onClose)
+          stdin.off('drain', onDrain)
+          fn()
+        }
+        const onError = (error: Error) => done(() => reject(error))
+        const onClose = () => done(() => reject(new Error('ACP 子进程 stdin 已关闭')))
+        const onDrain = () => done(resolve)
+        stdin.once('error', onError)
+        stdin.once('close', onClose)
+        const ok = stdin.write(payload, 'utf8', (error) => {
+          if (error) done(() => reject(error))
+          else if (ok) done(resolve)
+        })
+        if (!ok) {
+          stdin.once('drain', onDrain)
+        }
+      })
+    },
+    close() {
+      const target = stdin as NodeJS.WritableStream & { destroyed?: boolean; writableEnded?: boolean }
+      if (target.destroyed || target.writableEnded) return
+      return new Promise<void>((resolve) => {
+        stdin.end(() => resolve())
+      })
+    },
+    abort() {
+      ;(stdin as { destroy?: () => void }).destroy?.()
+    },
+  })
+
+  return { readable, writable }
+}
+
 /** 把由 ctx.subprocess 启动的子进程 stdio 包装成 ACP JSON-RPC 双向流。 */
 export function agentStreamFromSubprocess(handle: SubprocessHandle): Stream {
   if (!handle.stdin || !handle.stdout) {
@@ -74,9 +235,7 @@ export function agentStreamFromSubprocess(handle: SubprocessHandle): Stream {
       '子进程 stdio 不完整（需要 stdin/stdout 均为 pipe），无法建立 ACP 链路',
     )
   }
-  const stdinWeb = Writable.toWeb(handle.stdin) as WritableStream<Uint8Array>
-  const stdoutWeb = boundedFrameStream(Readable.toWeb(handle.stdout) as ReadableStream<Uint8Array>)
-  return ndJsonStream(stdinWeb, stdoutWeb)
+  return ndjsonStreamFromStdio(handle.stdin, handle.stdout, ACP_MAX_FRAME_BYTES)
 }
 
 /** 委托统一子进程环境构造（供 ACP server 使用）。 */

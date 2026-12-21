@@ -35,10 +35,12 @@ import type {
   SetSessionModeResponse,
   Stream,
 } from '@agentclientprotocol/sdk'
-import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { isRecord } from '../core/guards.js'
 import type { SubprocessOtelEnvConfig } from '../runtime/process-env.js'
 import type { ProxySettings } from '../runtime/proxy.js'
+
+/** ACP v1 协议版本号（对齐 `@agentclientprotocol/sdk` 与 `agy 1.6.1` `acp-initialize.json`）。 */
+export const PROTOCOL_VERSION = 1 as const
 
 export type {
   AnyMessage,
@@ -71,7 +73,7 @@ export type {
 
 import { AGY_LINK_ERROR, type AgyLinkErrorCode } from '../core/errors.js'
 
-export { AGY_LINK_ERROR, type AgyLinkErrorCode, PROTOCOL_VERSION }
+export { AGY_LINK_ERROR, type AgyLinkErrorCode }
 
 /** ACP / JSON-RPC 标准资源不存在错误码（`agy 1.5.20+` 对失效或跨应用会话返回 `-32002`）。 */
 export const ACP_JSONRPC_RESOURCE_NOT_FOUND = -32002

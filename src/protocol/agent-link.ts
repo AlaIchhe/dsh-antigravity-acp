@@ -1,11 +1,10 @@
 /**
  * ACP v1 stdio 客户端链接层（原创实现）。
  *
- * 以官方 `@agentclientprotocol/sdk` 的 transport 原语（`ndJsonStream`、
- * `Stream`、JSON-RPC 消息类型与 schema 类型）为基础，自写客户端侧的
- * 请求多路复用、超时/取消、通知分发与协议方法封装。SDK 1.4.0 的高层
- * `ClientApp` 面向一次性 `connectWith` 工作流，不适合长生命周期 adapter，
- * 因此不复用其连接编排，仅用其帧协议原语与类型。
+ * 以官方 `@agentclientprotocol/sdk` 的纯类型契约（`Stream`、JSON-RPC 消息类型与
+ * schema 类型）为基础，配合 `agent-stream.ts` 的原生有界 NDJSON 流实现，自写客户端侧的
+ * 请求多路复用、超时/取消、通知分发与协议方法封装。SDK 1.4.0 仅保留为编译期类型依赖，
+ * 零运行时开销。
  *
  * 进程启动不在此文件内触碰 child_process：stdio 通道由调用方注入
  * （生产路径经宿主注入的 ctx.subprocess，测试路径注入 fake 双向流）。

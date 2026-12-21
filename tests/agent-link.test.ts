@@ -5,6 +5,7 @@
  */
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import type { AnyMessage, Stream } from '@agentclientprotocol/sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -22,6 +23,7 @@ import {
   officialAgentEnv,
   readPackageVersion,
 } from '../src/protocol/agent-link.js'
+import { ndjsonStreamFromStdio } from '../src/protocol/agent-stream.js'
 
 /** client 侧 Stream 与 fake agent 侧读写端的交叉连接。 */
 function fakePair(): {
@@ -1230,5 +1232,64 @@ describe('AgentLink AsyncDisposable 与定时器清理加固', () => {
     } finally {
       await link.close()
     }
+  })
+
+  it('ndjsonStreamFromStdio 支持跨 chunk UTF-8 切帧、空行跳过、单帧超限拦截与写端背压', async () => {
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const stream = ndjsonStreamFromStdio(stdin, stdout, 64)
+    const reader = stream.readable.getReader()
+    const writer = stream.writable.getWriter()
+
+    // 1. 跨 chunk UTF-8 多字节字符 + 空行 + 尾部无换行收尾
+    const utf8Line = Buffer.from('{"jsonrpc":"2.0","id":1,"result":{"msg":"你好世界"}}\n', 'utf8')
+    stdout.write(utf8Line.subarray(0, 38)) // 刻意从多字节中文中间切断
+    stdout.write(utf8Line.subarray(38))
+    stdout.write('\n   \n{"jsonrpc":"2.0","id":2,"result":{"ok":true}}')
+    stdout.end()
+
+    const first = await reader.read()
+    const second = await reader.read()
+    const end = await reader.read()
+    expect(first.value).toEqual({ jsonrpc: '2.0', id: 1, result: { msg: '你好世界' } })
+    expect(second.value).toEqual({ jsonrpc: '2.0', id: 2, result: { ok: true } })
+    expect(end.done).toBe(true)
+
+    // 2. 写端按行写出 NDJSON 并正常关闭
+    const written: string[] = []
+    stdin.on('data', (chunk: Buffer) => written.push(chunk.toString('utf8')))
+    await writer.write({ jsonrpc: '2.0', id: 7, method: 'ping', params: {} })
+    await writer.close()
+    expect(written.join('')).toBe('{"jsonrpc":"2.0","id":7,"method":"ping","params":{}}\n')
+
+    // 3. 单帧超限立即抛 AGY_PROTOCOL_VIOLATION
+    const stdout2 = new PassThrough()
+    const bounded = ndjsonStreamFromStdio(new PassThrough(), stdout2, 16)
+    const reader2 = bounded.readable.getReader()
+    stdout2.write('{"jsonrpc":"2.0","long":"0123456789abcdef"}\n')
+    await expect(reader2.read()).rejects.toMatchObject({ code: AGY_LINK_ERROR.PROTOCOL_VIOLATION })
+
+    // 4. 写端背压等待 drain 后再 resolve，已关闭 stdin 立即 reject
+    let releaseWrite: (() => void) | undefined
+    const slowStdin = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _enc, cb) {
+        releaseWrite = cb
+      },
+    })
+    const bpStream = ndjsonStreamFromStdio(slowStdin, new PassThrough())
+    const bpWriter = bpStream.writable.getWriter()
+    let bpSettled = false
+    const writePromise = bpWriter.write({ jsonrpc: '2.0', id: 9, method: 'test', params: {} }).then(() => {
+      bpSettled = true
+    })
+    await Promise.resolve()
+    expect(bpSettled).toBe(false)
+    releaseWrite?.()
+    await writePromise
+    expect(bpSettled).toBe(true)
+
+    slowStdin.destroy()
+    await expect(bpWriter.write({ jsonrpc: '2.0', id: 10, method: 'test', params: {} })).rejects.toThrow()
   })
 })

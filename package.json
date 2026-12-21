@@ -86,12 +86,11 @@
     "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-rc.1 <0.4.0-0"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "1.4.0",
     "@deepseek-ai/schemastery": "^3.20.0",
-    "@modelcontextprotocol/sdk": "1.32.1",
     "undici": "8.12.2"
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "1.4.0",
     "@biomejs/biome": "^2.6.11",
     "@deepseek-ai/cordis": "4.2.0",
     "@deepseek-ai/dsh-attachment": "0.3.0-rc.1",
@@ -99,6 +98,7 @@
     "@deepseek-ai/dsh-session": "0.3.0-rc.1",
     "@deepseek-ai/dsh-subprocess": "0.3.0-rc.1",
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.1",
+    "@modelcontextprotocol/sdk": "1.32.1",
     "@types/node": "^24.19.5",
     "@types/react": "~19.3.3",
     "@types/react-dom": "^19.3.0",

@@ -3,11 +3,15 @@
  */
 import { createHash, randomBytes } from 'node:crypto'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
-import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import { isRecord } from '../core/guards.js'
-import type { BridgeParkedCall, BridgeToolResult, ScopeBridgeDiagnostic, ToolsListedDiagnostic } from './mcp-types.js'
+import type {
+  BridgeParkedCall,
+  BridgeToolResult,
+  McpCallToolResult,
+  McpToolDefinition,
+  ScopeBridgeDiagnostic,
+  ToolsListedDiagnostic,
+} from './mcp-types.js'
 import { AGY_BRIDGE_ERROR, BRIDGE_MCP_SERVER_NAME, matchesBridgeToken } from './mcp-types.js'
 import type { ExposedToolsPlan } from './tool-args.js'
 import {
@@ -29,15 +33,8 @@ export type ToolListNotifier = (notification: { method: 'notifications/tools/lis
 export interface PendingEntry {
   owner: string
   call: BridgeParkedCall
-  settle: (result: CallToolResult) => void
+  settle: (result: McpCallToolResult) => void
   sendNotification?: ToolListNotifier
-}
-
-export interface HttpChannel {
-  owner: string
-  generation: number
-  server: McpServer
-  transport: StreamableHTTPServerTransport
 }
 
 export interface BridgeScope {
@@ -54,7 +51,7 @@ export interface BridgeScope {
   httpRequests: number
   lastHttpStatus: number | undefined
   lastHttpMethod: string | undefined
-  readonly sessions: Map<string, HttpChannel>
+  readonly sessionIds: Set<string>
   readonly pending: Map<string, PendingEntry>
   readonly listeners: Set<(call: BridgeParkedCall) => void>
 }
@@ -80,13 +77,11 @@ export interface BridgeScopeManagerOptions {
   defaultToken?: string
   onToolsListed?: (diag: ToolsListedDiagnostic) => void
   onError?: (context: string, error: unknown) => void
-  onCloseChannels: (channels: HttpChannel[]) => void
 }
 
 export class BridgeScopeManager {
   readonly #onToolsListed: ((diag: ToolsListedDiagnostic) => void) | undefined
   readonly #onError: ((context: string, error: unknown) => void) | undefined
-  readonly #onCloseChannels: (channels: HttpChannel[]) => void
   readonly #scopes = new Map<string, BridgeScope>()
   readonly #callOwners = new Map<string, string>()
   /** 实例级 48-bit 随机前缀，确保桥重建、插件重载或 DSH 重启后 #callSeq 归零也不会与历史会话日志中的 callId 撞号（Issue #17）。 */
@@ -94,10 +89,9 @@ export class BridgeScopeManager {
   #closed = false
   #callSeq = 0
 
-  constructor(options: BridgeScopeManagerOptions) {
+  constructor(options: BridgeScopeManagerOptions = {}) {
     this.#onToolsListed = options.onToolsListed
     this.#onError = options.onError
-    this.#onCloseChannels = options.onCloseChannels
     this.getOrCreateScope(DEFAULT_SCOPE_OWNER, options.defaultToken)
   }
 
@@ -129,7 +123,7 @@ export class BridgeScopeManager {
       httpRequests: 0,
       lastHttpStatus: undefined,
       lastHttpMethod: undefined,
-      sessions: new Map(),
+      sessionIds: new Set(),
       pending: new Map(),
       listeners: new Set(),
     }
@@ -164,7 +158,7 @@ export class BridgeScopeManager {
       generation: scope.generation,
       toolsVersion: scope.toolsVersion,
       lastListedVersion: scope.lastListedVersion,
-      sessionCount: scope.sessions.size,
+      sessionCount: scope.sessionIds.size,
       httpRequests: scope.httpRequests,
       lastHttpStatus: scope.lastHttpStatus,
       lastHttpMethod: scope.lastHttpMethod,
@@ -183,9 +177,9 @@ export class BridgeScopeManager {
     }
   }
 
-  registerTools(tools: readonly ToolSchema[], owner = DEFAULT_SCOPE_OWNER, notifyStandalone = true): void {
+  registerTools(tools: readonly ToolSchema[], owner = DEFAULT_SCOPE_OWNER): void {
     const scope = this.getOrCreateScope(owner)
-    this.#updateScopeTools(scope, tools, notifyStandalone)
+    this.#updateScopeTools(scope, tools)
   }
 
   exposedToolSchemas(owner = DEFAULT_SCOPE_OWNER): readonly ToolSchema[] {
@@ -214,26 +208,26 @@ export class BridgeScopeManager {
       existing.httpRequests = 0
       existing.lastHttpStatus = undefined
       existing.lastHttpMethod = undefined
-      this.#updateScopeTools(existing, tools, false)
-      this.#detachScopeChannels(existing)
+      this.#updateScopeTools(existing, tools)
+      existing.sessionIds.clear()
       this.#touchScope(existing)
     } else {
       const created = this.getOrCreateScope(owner)
-      this.#updateScopeTools(created, tools, false)
+      this.#updateScopeTools(created, tools)
     }
   }
 
-  /** 复用已有 ACP 会话：仅刷新该作用域的工具目录，保留 token 与既有 MCP 通道。 */
+  /** 复用已有 ACP 会话：仅刷新该作用域的工具目录，保留 token 与既有会话 ID。 */
   activateRound(tools: readonly ToolSchema[], owner: string): boolean {
     const scope = this.#scopes.get(owner)
     if (!scope?.valid) return false
     this.cancelPending('已切换 ACP 回合', owner)
-    this.#updateScopeTools(scope, tools, true)
+    this.#updateScopeTools(scope, tools)
     this.#touchScope(scope)
     return true
   }
 
-  /** 作废指定作用域的凭证、挂起调用与 HTTP 通道（不触碰其他对话）。 */
+  /** 作废指定作用域的凭证、挂起调用与会话 ID（不触碰其他对话）。 */
   invalidateScope(owner: string, reason: string): void {
     const scope = this.#scopes.get(owner)
     if (!scope) return
@@ -249,10 +243,10 @@ export class BridgeScopeManager {
     scope.lastHttpStatus = undefined
     scope.lastHttpMethod = undefined
     this.cancelPending(reason, owner)
-    this.#detachScopeChannels(scope)
+    scope.sessionIds.clear()
   }
 
-  /** 彻底释放指定对话作用域及其全部 HTTP 通道。 */
+  /** 彻底释放指定对话作用域。 */
   releaseOwner(owner: string): void {
     if (owner === DEFAULT_SCOPE_OWNER) return
     const scope = this.#scopes.get(owner)
@@ -270,23 +264,20 @@ export class BridgeScopeManager {
     scope.lastHttpMethod = undefined
     scope.listeners.clear()
     this.cancelPending('对话作用域已释放', owner)
-    this.#detachScopeChannels(scope)
+    scope.sessionIds.clear()
     this.#scopes.delete(owner)
   }
 
-  /** 关闭桥时集中失活所有作用域并返回待关闭通道。 */
-  drainAllForClose(): HttpChannel[] {
-    const channels: HttpChannel[] = []
+  /** 关闭桥时集中失活所有作用域并清空会话 ID。 */
+  clearAllForClose(): void {
     for (const scope of this.#scopes.values()) {
-      channels.push(...scope.sessions.values())
-      scope.sessions.clear()
+      scope.sessionIds.clear()
       scope.listeners.clear()
       scope.generation += 1
       scope.valid = false
       scope.tools = []
       scope.exposedPlan = EMPTY_PLAN
     }
-    return channels
   }
 
   resolveScopeByAuth(header: string | string[] | undefined): BridgeScope | undefined {
@@ -371,7 +362,7 @@ export class BridgeScopeManager {
     return settledCount
   }
 
-  listToolsForScope(scope: BridgeScope, generation: number): Tool[] {
+  listToolsForScope(scope: BridgeScope, generation: number): McpToolDefinition[] {
     if (this.#closed || !scope.valid || generation !== scope.generation) return []
     scope.lastListedVersion = scope.toolsVersion
     const plan = scope.exposedPlan
@@ -389,7 +380,7 @@ export class BridgeScopeManager {
     return plan.exposed.map((tool) => ({
       name: tool.name,
       description: tool.description,
-      inputSchema: tool.parameters as Tool['inputSchema'],
+      inputSchema: tool.parameters as Record<string, unknown>,
       _meta: { ...MCP_TOOL_ALWAYS_LOAD_META },
     }))
   }
@@ -401,7 +392,7 @@ export class BridgeScopeManager {
     generation: number,
     sendNotification?: ToolListNotifier,
     signal?: AbortSignal,
-  ): Promise<CallToolResult> {
+  ): Promise<McpCallToolResult> {
     if (this.#closed || !scope.valid || generation !== scope.generation) {
       return Promise.resolve({
         content: [
@@ -460,7 +451,7 @@ export class BridgeScopeManager {
 
     const callId = `${BRIDGE_MCP_SERVER_NAME}-${this.#instanceId}-${++this.#callSeq}`
     const call: BridgeParkedCall = { callId, name: resolvedName, arguments: JSON.stringify(resolvedArgs) }
-    return new Promise<CallToolResult>((resolve) => {
+    return new Promise<McpCallToolResult>((resolve) => {
       let settled = false
       const onAbort = () => {
         if (!scope.pending.delete(callId)) return
@@ -470,7 +461,7 @@ export class BridgeScopeManager {
           isError: true,
         })
       }
-      const settleOnce = (result: CallToolResult) => {
+      const settleOnce = (result: McpCallToolResult) => {
         if (settled) return
         settled = true
         signal?.removeEventListener('abort', onAbort)
@@ -533,18 +524,12 @@ export class BridgeScopeManager {
       victim.tools = []
       victim.exposedPlan = EMPTY_PLAN
       this.cancelPending('对话作用域已淘汰', victim.owner)
-      this.#detachScopeChannels(victim)
+      victim.sessionIds.clear()
       this.#scopes.delete(victim.owner)
     }
   }
 
-  #detachScopeChannels(scope: BridgeScope): void {
-    const channels = [...scope.sessions.values()]
-    scope.sessions.clear()
-    if (channels.length > 0) this.#onCloseChannels(channels)
-  }
-
-  #updateScopeTools(scope: BridgeScope, tools: readonly ToolSchema[], notifyStandalone: boolean): void {
+  #updateScopeTools(scope: BridgeScope, tools: readonly ToolSchema[]): void {
     const nextFp = fingerprintTools(tools)
     scope.tools = [...tools]
     if (nextFp === scope.toolsFingerprint && (tools.length === 0 || scope.exposedPlan.exposed.length > 0)) return
@@ -552,20 +537,6 @@ export class BridgeScopeManager {
     if (nextFp === scope.toolsFingerprint) return
     scope.toolsFingerprint = nextFp
     scope.toolsVersion += 1
-    if (
-      notifyStandalone &&
-      scope.lastListedVersion !== undefined &&
-      scope.toolsVersion > scope.lastListedVersion &&
-      scope.pending.size === 0
-    ) {
-      this.#notifyStandaloneChannels(scope)
-    }
-  }
-
-  #notifyStandaloneChannels(scope: BridgeScope): void {
-    for (const channel of scope.sessions.values()) {
-      void channel.server.server.sendToolListChanged().catch(() => undefined)
-    }
   }
 
   #unwrapRouterCall(
@@ -611,7 +582,7 @@ export class BridgeScopeManager {
     }
   }
 
-  #describeToolsLocally(scope: BridgeScope, rawNames: readonly string[]): CallToolResult {
+  #describeToolsLocally(scope: BridgeScope, rawNames: readonly string[]): McpCallToolResult {
     const cleaned = rawNames
       .map((item) => item.trim().replace(ROUTER_PREFIX_RE, ''))
       .filter((item) => item.length > 0)
