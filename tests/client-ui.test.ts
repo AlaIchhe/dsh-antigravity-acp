@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.2.2`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.2.3`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -132,7 +132,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.2)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -237,7 +237,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.2)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.2.2 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.2.3 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',

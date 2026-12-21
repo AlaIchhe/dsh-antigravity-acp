@@ -1,5 +1,5 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.2.2`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.2.3`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），

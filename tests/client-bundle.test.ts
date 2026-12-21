@@ -4,7 +4,7 @@
  * 验证：
  * 1. `dist/client.js` 注册到 `window.__ModuleLoader__.load`，不含任何 Node 原生模块导入；
  * 2. 客户端导出严格符合 DSH Typert Gateway 的 13 个方法 arity 与深层严格 codec 契约；
- * 3. `dsh-provider-ui@1.2.2` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
+ * 3. `dsh-provider-ui@1.2.3` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
  *    严格校验 DSH 0.3.0 `slots.register(options, component)` 签名）
  *    与 `conversation.input.right` 额度药丸自动桥接 `UiProvider`（portal/viewport/theme selector/mobile）；
  * 4. 客户端 `$mount` 遇 HMR `already registered` 冲突自动退避重试，遇致命错误不崩溃。
@@ -125,7 +125,7 @@ function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code
   return { id: loadedId, plugin: factory(requireShim) as LoadedClientPlugin, code }
 }
 
-describe('dist/client.js bundle contract & dsh-provider-ui v1.2.2 smoke', () => {
+describe('dist/client.js bundle contract & dsh-provider-ui v1.2.3 smoke', () => {
   it('registers under package name, forbids Node builtins, and declares valid DSH client inject list', () => {
     const { id, plugin, code } = loadBuiltClientPlugin()
     expect(id).toBe(PACKAGE_NAME)

@@ -1,5 +1,5 @@
 /**
- * Antigravity ACP 设置页（适配 `dsh-provider-ui@1.2.2` `SettingsPage` + `SettingsTabs` + `DirtyBar`）。
+ * Antigravity ACP 设置页（适配 `dsh-provider-ui@1.2.3` `SettingsPage` + `SettingsTabs` + `DirtyBar`）。
  *
  * 自动感知 `useUi().embedded`，在设置侧栏（`section`）与插件管理配置页（`embedded`）双槽位下
  * 渲染原生的 DSH 视觉层级与只读态保护。

@@ -4,6 +4,16 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.4.6 · 2026-12-21（升级 `dsh-provider-ui@1.2.3` 并移除 MCP/ACP 运行时 SDK 依赖）
+
+- **依赖：将构建期依赖 `dsh-provider-ui` 从 `^1.2.2` 升级至 `^1.2.3`**（[package.json](../package.json)、[package-lock.json](../package-lock.json)、[docs/development.md](development.md)）：
+  - 同步纳入 `dsh-provider-ui@1.2.3` 对 DSH `^0.3.0-rc.1`（对齐 `0.3.0-rc.4` / `cordis@4.2.1`）的依赖区间放宽与 14 个槽位契约校验，重打 `dist/client.js`。
+- **重构：移除 `@modelcontextprotocol/sdk` 与 `@agentclientprotocol/sdk` 运行时依赖，精简传输层状态机**（[src/bridge/mcp-bridge.ts](../src/bridge/mcp-bridge.ts)、[src/bridge/mcp-scope.ts](../src/bridge/mcp-scope.ts)、[src/bridge/mcp-types.ts](../src/bridge/mcp-types.ts)、[src/protocol/acp-types.ts](../src/protocol/acp-types.ts)、[src/protocol/agent-stream.ts](../src/protocol/agent-stream.ts)、[src/session/prompt-blocks.ts](../src/session/prompt-blocks.ts)）：
+  - MCP 桥由有状态 `McpServer` + `StreamableHTTPServerTransport` 重构为纯 `node:http` 无状态 JSON-RPC 2.0 + `tools/call` 单次 SSE 流内联 `notifications/tools/list_changed` 与 `notifications/cancelled` 取消传播；`BridgeScope` 通道表收敛为轻量 `sessionIds: Set<string>`，消除通道异步初始化与延迟关闭竞态。
+  - ACP stdio 帧流改用原生 Node 流有界（64 MiB）NDJSON 编解码（`ndjsonStreamFromStdio`）替代 SDK `ndJsonStream` 与 Web Streams 中转，`PROTOCOL_VERSION` 改为本地常量 `1`。
+  - 两包均由 `dependencies` 移至 `devDependencies`（仅保留编译期类型与测试客户端），生产运行时依赖收口为 `@deepseek-ai/schemastery` 与 `undici`。
+- **验证**：`npm run check`（27 套件，358 passed / 4 skipped）、`CI=true npm run check`、`dist/*.js` 零运行时 SDK 引用校验，以及真实本机 `agy 1.6.1` 端到端回归（`npm run test:real`，10/10）全部通过。
+
 ## 2.4.5 · 2026-12-21（429 与额度通告交叉校验并按 `RATE_LIMIT` 重试）
 
 - **429 与额度类通告在收尾前做一次额度交叉校验，探测有余量时按 `RATE_LIMIT` 重试**（[#35](https://github.com/AlaIchhe/dsh-antigravity-acp/pull/35)，[src/session/turn-runner.ts](../src/session/turn-runner.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[src/shared/model-groups.ts](../src/shared/model-groups.ts)、[src/runtime/agy-usage.ts](../src/runtime/agy-usage.ts)、[docs/claims.md](claims.md) #76）：
