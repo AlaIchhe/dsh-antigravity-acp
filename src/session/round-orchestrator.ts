@@ -21,7 +21,7 @@ import type { CatalogStore } from './catalog-store.js'
 import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
 import type { LiveSession, SessionCoordinator, TurnDeliveryOutcome } from './session-coordinator.js'
 import type { LifecycleAccountRef, LifecycleLog, SessionLifecycleService } from './session-lifecycle.js'
-import { AGY_ADAPTER_ERROR } from './session-lifecycle.js'
+import { AGY_ADAPTER_ERROR, translateTransientLinkError } from './session-lifecycle.js'
 import {
   ContinuationState,
   incrementalMessages,
@@ -141,10 +141,32 @@ export class RoundOrchestrator {
       this.#deps.registry.cleanupActive(lockKey, existing)
     }
 
-    yield* this.#runNewRound(lockKey, options)
+    let retainedLink: AgentLink | undefined
+    const retainTurnLink = (next: AgentLink): void => {
+      if (retainedLink === next) return
+      if (retainedLink) this.#deps.registry.releaseLinkStream(retainedLink)
+      this.#deps.registry.retainLinkStream(next)
+      retainedLink = next
+    }
+    const releaseTurnLink = (): void => {
+      if (!retainedLink) return
+      const prev = retainedLink
+      retainedLink = undefined
+      this.#deps.registry.releaseLinkStream(prev)
+    }
+    try {
+      yield* this.#runNewRound(lockKey, options, retainTurnLink, releaseTurnLink)
+    } finally {
+      releaseTurnLink()
+    }
   }
 
-  async *#runNewRound(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
+  async *#runNewRound(
+    lockKey: string,
+    options: GenerateOptions,
+    retainTurnLink: (link: AgentLink) => void,
+    releaseTurnLink: () => void,
+  ): AsyncGenerator<StreamChunk> {
     const settings = this.#deps.readSettings()
     const account = this.#deps.resolveAccount?.()
     const sessionCwd = this.#resolveSessionCwd(options.sessionId)
@@ -220,6 +242,7 @@ export class RoundOrchestrator {
         live = decision.live
         reused = true
         deltaStartIndex = decision.deltaStartIndex
+        retainTurnLink(live.link)
         const forceConfigSync = live.configDirty === true
         if (
           forceConfigSync ||
@@ -264,6 +287,7 @@ export class RoundOrchestrator {
               live = undefined
               reused = false
               deltaStartIndex = undefined
+              releaseTurnLink()
             } else if (isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))) {
               this.#deps.coordinator.markLinkConfigDirty(liveRef.link)
               const entry = this.#deps.coordinator.snapshotEntry(liveRef)
@@ -278,6 +302,7 @@ export class RoundOrchestrator {
                 this.#deps.coordinator.persist(liveRef)
                 this.#deps.coordinator.drop(chatKey, false)
                 this.#deps.bridge.invalidateScope(bridgeOwner, '上游模型缺失，退位旧链路并恢复会话')
+                releaseTurnLink()
                 live = await this.#deps.lifecycle.resume(
                   chatKey,
                   bridgeOwner,
@@ -288,12 +313,22 @@ export class RoundOrchestrator {
                   true,
                   1,
                   liveRef.link,
+                  retainTurnLink,
                 )
                 configChanged = true
               } else {
                 throw error
               }
             } else {
+              if (!options.signal?.aborted) {
+                const transient = translateTransientLinkError(error, 'session/set_config_option')
+                if (transient) {
+                  if (transient.code === AGY_ADAPTER_ERROR.TRANSPORT) {
+                    this.#deps.coordinator.drop(chatKey, false)
+                  }
+                  throw transient
+                }
+              }
               throw error
             }
           }
@@ -312,6 +347,9 @@ export class RoundOrchestrator {
           settings.promptTimeoutMs,
           account,
           decision.needsConfigUpdate,
+          0,
+          undefined,
+          retainTurnLink,
         )
         reused = true
         configChanged = decision.needsConfigUpdate
@@ -325,6 +363,9 @@ export class RoundOrchestrator {
           settings.promptTimeoutMs,
           account,
           decision.needsConfigUpdate,
+          0,
+          undefined,
+          retainTurnLink,
         )
         reused = live !== undefined
         configChanged = decision.needsConfigUpdate
@@ -390,6 +431,9 @@ export class RoundOrchestrator {
             account,
             resolved.source.needsConfigUpdate,
             resolved.source.forkMessageId,
+            0,
+            undefined,
+            retainTurnLink,
           )
           if (forked) {
             ephemeralForked = true
@@ -416,7 +460,15 @@ export class RoundOrchestrator {
         sessionId = forked.sessionId
         systemViaMeta = forked.systemViaMeta
       } else {
-        const prepared = await this.#deps.lifecycle.openNew(bridgeOwner, options, account)
+        const prepared = await this.#deps.lifecycle.openNew(
+          bridgeOwner,
+          options,
+          account,
+          settings.promptTimeoutMs,
+          0,
+          undefined,
+          retainTurnLink,
+        )
         link = prepared.link
         sessionId = prepared.sessionId
         systemViaMeta = prepared.systemViaMeta
@@ -424,7 +476,15 @@ export class RoundOrchestrator {
     } else {
       let prepared: Awaited<ReturnType<SessionLifecycleService['openNew']>>
       try {
-        prepared = await this.#deps.lifecycle.openNew(bridgeOwner, options, account)
+        prepared = await this.#deps.lifecycle.openNew(
+          bridgeOwner,
+          options,
+          account,
+          settings.promptTimeoutMs,
+          0,
+          undefined,
+          retainTurnLink,
+        )
       } catch (error) {
         if (chatKey !== undefined && resetFreshForPriorHistory) {
           this.#deps.coordinator.markAllowFreshRetry(chatKey)
@@ -449,7 +509,7 @@ export class RoundOrchestrator {
       }
     }
 
-    this.#deps.registry.retainLinkStream(link)
+    retainTurnLink(link)
     const continuation = new ContinuationState(options)
     let active: ActiveConversation | undefined
     const nativeImageGenEnabled = chatKey !== undefined && settings.enableNativeImageGeneration === true
@@ -737,7 +797,6 @@ export class RoundOrchestrator {
           this.#deps.cleanupEphemeralSession(link, sessionId, bridgeOwner, account)
         }
       }
-      this.#deps.registry.releaseLinkStream(link)
     }
   }
 

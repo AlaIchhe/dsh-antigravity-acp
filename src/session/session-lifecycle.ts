@@ -29,8 +29,46 @@ type GenerateOptions = LlmGenerateOptions<string>
 
 const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 60_000
 const DEFAULT_UPSTREAM_UNAVAILABLE_COOLDOWN_MS = 30_000
+/**
+ * `session/new` 建连超时上限（毫秒）：
+ * `agy 1.6.1` 冷启动时 `auth.(*Manager).EnsureAuthenticated` 在互斥锁内串行执行
+ * `trySilentOAuthStatus`（`oauthSessionAdmittedByPolicy`）、`refreshExperiments` 与 `fetchTier`
+ * 三阶段网络请求；当上游 TLS 握手超时时各阶段按 Go 默认 `TLSHandshakeTimeout`（10s）串行耗尽，
+ * 冷启动总耗时约 30.3s。默认 `30_000ms` 会抢在冷启动解阻塞前 ~300ms 取消并遗留孤儿会话，
+ * 因此放宽至 `60_000ms` 以便完整接住空模型目录并进入 `TRANSPORT` 退避恢复路径。
+ */
+export const DEFAULT_SESSION_OPEN_TIMEOUT_MS = 60_000
 
 export { AGY_ADAPTER_ERROR }
+
+/**
+ * 将建连 / 恢复 / 分叉 / 复用选型阶段的瞬态 `AgentLinkError` 映射为 DSH 标准可重试 `LlmError`：
+ * - `AGY_REQUEST_TIMEOUT` / `AGY_HANDSHAKE_TIMEOUT` → `TIMEOUT`（在 `dsh-llm-retry` 默认重试集合内）；
+ * - `AGY_LINK_CLOSED`（受管子进程异常退出或链路中断）→ `TRANSPORT`（在 `dsh-llm-retry` 默认重试集合内）；
+ * - 已被外层 `LlmError` 包装的插件卸载错误（`Antigravity ACP 插件已卸载`）不是 `AgentLinkError`，原样保留不误重试。
+ */
+export function translateTransientLinkError(error: unknown, opLabel: string): LlmError | undefined {
+  if (!(error instanceof AgentLinkError)) return undefined
+  if (error.code === AGY_LINK_ERROR.REQUEST_TIMEOUT || error.code === AGY_LINK_ERROR.HANDSHAKE_TIMEOUT) {
+    return LlmError.fromFailure(
+      {
+        code: AGY_ADAPTER_ERROR.TIMEOUT,
+        message: `${opLabel} 超时：${error.message}`,
+      },
+      { cause: error },
+    )
+  }
+  if (error.code === AGY_LINK_ERROR.LINK_CLOSED) {
+    return LlmError.fromFailure(
+      {
+        code: AGY_ADAPTER_ERROR.TRANSPORT,
+        message: `${opLabel} 遭遇 ACP 链路中断：${error.message}`,
+      },
+      { cause: error },
+    )
+  }
+  return undefined
+}
 
 export interface LifecycleLog {
   info(message: string): void
@@ -59,6 +97,13 @@ export interface SessionLifecycleOptions {
   handlers: AgentLinkHandlers
   getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal) => Promise<AgentLink>
   observeLink: (link: AgentLink) => void
+  /**
+   * 在建连 / 恢复 / 分叉期间登记当前 `AgentLink` 的在途引用计数（与 `TurnRegistry.isLinkBusy` 对齐），
+   * 防止同进程并发的后台请求触发 `retireLink` → `drainRetired` 时误判链路空闲并 SIGTERM 误杀在途主对话。
+   */
+  retainLink?: (link: AgentLink) => void
+  /** 释放由 `retainLink` 登记的在途引用计数，并在链路归零空闲时触发 `onLinkIdle` 排空已退位进程。 */
+  releaseLink?: (link: AgentLink) => void
   retireLink?: (link: AgentLink) => Promise<boolean | undefined>
   modelRecoveryCooldownMs?: number
   /** 上游 `loadCodeAssist` 不可达触发进程退位自愈的最小冷却间隔（毫秒，默认 30s，防断网期间进程重启风暴）。 */
@@ -212,14 +257,15 @@ export class SessionLifecycleService {
     sessionId: string | undefined,
     ephemeral: boolean,
     account: LifecycleAccountRef | undefined,
-  ): void {
-    if (!sessionId) return
+  ): Promise<void> {
+    if (!sessionId) return Promise.resolve()
     const op = this.closeSessionQuietly(link, sessionId)
     if (ephemeral) {
-      void op.finally(() => {
+      return op.finally(() => {
         this.#options.onEphemeralSessionClosed?.(sessionId, account)
       })
     }
+    return op
   }
 
   #shouldVerifyMcpPreload(link: AgentLink, mcpServers: readonly AcpMcpServer[]): boolean {
@@ -349,6 +395,8 @@ export class SessionLifecycleService {
     readonly signal?: AbortSignal
     readonly initialAttempt?: number
     readonly initialAvoidLink?: AgentLink
+    /** 成功产出非空会话结果后、释放本次建连引用前调用，用于无间隙交接给调用方的流生命周期引用。 */
+    readonly onLinkAcquired?: (link: AgentLink) => void
     readonly run: (ctx: RecoveryAttemptContext) => Promise<RecoveryStepResult<T>>
     readonly onAbort?: () => void
     readonly onTerminalError?: (error: unknown, link: AgentLink) => Promise<T> | T
@@ -359,8 +407,20 @@ export class SessionLifecycleService {
     // 最多 5 轮迭代：兼容模型目录退位（1 次）与 MCP 预载自愈（同链路 1 次 + 退位冷启 1 次）。
     for (let iter = 0; iter < 5; iter += 1) {
       if (modelAttempt > 1) break
-      const link = await this.#options.getLink(this.#options.handlers, input.signal)
+      let link: AgentLink
+      try {
+        link = await this.#options.getLink(this.#options.handlers, input.signal)
+      } catch (error) {
+        if (input.signal?.aborted) {
+          input.onAbort?.()
+          throwIfAborted(input.signal)
+        }
+        const transient = translateTransientLinkError(error, input.opLabel)
+        if (transient) throw transient
+        throw error
+      }
       this.#options.observeLink(link)
+      this.#options.retainLink?.(link)
       const cleanups: Array<() => void> = []
       const ctx: RecoveryAttemptContext = {
         link,
@@ -376,6 +436,9 @@ export class SessionLifecycleService {
           if (result.avoidCurrentLink !== false) avoidLink = link
           if (result.countModelAttempt !== false) modelAttempt += 1
           continue
+        }
+        if (result.value !== undefined) {
+          input.onLinkAcquired?.(link)
         }
         return result.value
       } catch (error) {
@@ -404,6 +467,8 @@ export class SessionLifecycleService {
           return await input.onTerminalError(error, link)
         }
         throw error
+      } finally {
+        this.#options.releaseLink?.(link)
       }
     }
     throw new Error(`unreachable: ${input.opLabel} model recovery loop exhausted`)
@@ -415,8 +480,10 @@ export class SessionLifecycleService {
     bridgeOwner: string,
     options: GenerateOptions,
     account: LifecycleAccountRef | undefined,
+    promptTimeoutMs?: number,
     attempt = 0,
     avoidLink?: AgentLink,
+    onLinkAcquired?: (link: AgentLink) => void,
   ): Promise<NewSessionResult> {
     const tools = options.tools ?? []
     const ephemeral = options.purpose !== undefined
@@ -428,13 +495,14 @@ export class SessionLifecycleService {
       signal: options.signal,
       initialAttempt: attempt,
       initialAvoidLink: avoidLink,
+      onLinkAcquired,
       run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
         throwIfAborted(options.signal)
         let bridgeBegun = false
         let sessionId: string | undefined
         onFail(() => {
           if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '会话初始化失败')
-          this.#closeSessionAndNotifyIfEphemeral(link, sessionId, ephemeral, account)
+          void this.#closeSessionAndNotifyIfEphemeral(link, sessionId, ephemeral, account)
         })
 
         const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
@@ -443,6 +511,7 @@ export class SessionLifecycleService {
         // 仅显式 one-shot `options.system` 走 `_meta.antigravity.systemPrompt.append`。
         // 严禁将 DSH 主循环的前导 `role === 'system'` 提升进 `systemPrompt.append`（见 claims.md #39）。
         const systemViaMeta = Boolean(options.system) && link.supportsSystemPromptAppend()
+        const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, DEFAULT_SESSION_OPEN_TIMEOUT_MS)
         const session = await link.newSession(
           {
             cwd: this.#resolveCwd(options.sessionId),
@@ -452,7 +521,7 @@ export class SessionLifecycleService {
               ...(systemViaMeta && options.system ? { systemAppend: options.system } : {}),
             }),
           },
-          { signal: options.signal },
+          { signal: options.signal, timeoutMs },
         )
         sessionId = session.sessionId
         this.observeSessionTier(session._meta, account)
@@ -471,7 +540,7 @@ export class SessionLifecycleService {
             const brokenId = sessionId
             sessionId = undefined
             bridgeBegun = false
-            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+            return this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
           },
         })
 
@@ -487,7 +556,7 @@ export class SessionLifecycleService {
           )
         ) {
           if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试')
-          this.#closeSessionAndNotifyIfEphemeral(link, sessionId, ephemeral, account)
+          void this.#closeSessionAndNotifyIfEphemeral(link, sessionId, ephemeral, account)
           return { retry: true }
         }
 
@@ -503,7 +572,7 @@ export class SessionLifecycleService {
             const brokenId = sessionId
             sessionId = undefined
             bridgeBegun = false
-            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+            return this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
           },
         })
         if (mcpCheck !== 'ok') {
@@ -520,6 +589,11 @@ export class SessionLifecycleService {
         })
         return { retry: false, value: { link, sessionId, systemViaMeta, configOptions } }
       },
+      onTerminalError: (error) => {
+        const transient = translateTransientLinkError(error, 'session/new')
+        if (transient) throw transient
+        throw error
+      },
     })
   }
 
@@ -533,6 +607,7 @@ export class SessionLifecycleService {
     needsConfigUpdate = false,
     attempt = 0,
     avoidLink?: AgentLink,
+    onLinkAcquired?: (link: AgentLink) => void,
   ): Promise<LiveSession> {
     const closing = this.#pendingCloses.get(entry.sessionId)
     if (closing) await closing
@@ -546,6 +621,7 @@ export class SessionLifecycleService {
       signal: options.signal,
       initialAttempt: attempt,
       initialAvoidLink: avoidLink,
+      onLinkAcquired,
       run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
         let bridgeBegun = false
         onFail(() => {
@@ -649,10 +725,18 @@ export class SessionLifecycleService {
           (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED ||
             error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH ||
             error.code === AGY_ADAPTER_ERROR.MCP_PRELOAD_FAILED ||
-            error.code === AGY_ADAPTER_ERROR.TRANSPORT)
+            error.code === AGY_ADAPTER_ERROR.TRANSPORT ||
+            error.code === AGY_ADAPTER_ERROR.TIMEOUT)
         ) {
           this.#options.coordinator.drop(chatKey, false)
           throw error
+        }
+        // 瞬态链路中断（AGY_LINK_CLOSED）或请求超时（AGY_REQUEST_TIMEOUT / AGY_HANDSHAKE_TIMEOUT）
+        // 并不意味着远端 ACP 会话已损坏；保留持久化映射并按 DSH 标准可重试码交由 dsh-llm-retry 退避恢复。
+        const transient = translateTransientLinkError(error, 'session/resume')
+        if (transient) {
+          this.#options.coordinator.drop(chatKey, false)
+          throw transient
         }
         // 远端明确返回 `-32002`（会话不存在）时将磁盘映射标记为 `resetPending: true`（不删除条目），
         // 确保同进程重试及进程重启后均可安全走 `reset-fresh` 自愈而非永久锁死（Issue #23）；
@@ -685,6 +769,7 @@ export class SessionLifecycleService {
     needsConfigUpdate = false,
     attempt = 0,
     avoidLink?: AgentLink,
+    onLinkAcquired?: (link: AgentLink) => void,
   ): Promise<LiveSession | undefined> {
     const parentClosing = this.#pendingCloses.get(parentEntry.sessionId)
     if (parentClosing) {
@@ -701,6 +786,7 @@ export class SessionLifecycleService {
       signal: options.signal,
       initialAttempt: attempt,
       initialAvoidLink: avoidLink,
+      onLinkAcquired,
       run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
         let bridgeBegun = false
         let forkedSessionId: string | undefined
@@ -738,7 +824,7 @@ export class SessionLifecycleService {
             const brokenId = forkedSessionId
             forkedSessionId = undefined
             bridgeBegun = false
-            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+            return this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
           },
         })
 
@@ -770,7 +856,7 @@ export class SessionLifecycleService {
             const brokenId = forkedSessionId
             forkedSessionId = undefined
             bridgeBegun = false
-            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+            return this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
           },
         })
         if (mcpCheck !== 'ok') {
@@ -815,6 +901,8 @@ export class SessionLifecycleService {
         if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY) {
           throw LlmError.fromFailure({ message: error.message, code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
         }
+        const transient = translateTransientLinkError(error, 'session/fork')
+        if (transient) throw transient
         throw error
       },
     })
@@ -835,6 +923,7 @@ export class SessionLifecycleService {
     forkMessageId?: string,
     attempt = 0,
     avoidLink?: AgentLink,
+    onLinkAcquired?: (link: AgentLink) => void,
   ): Promise<NewSessionResult | undefined> {
     return await this.#withModelRecovery<NewSessionResult | undefined>({
       opLabel: '压缩临时 session/fork',
@@ -843,6 +932,7 @@ export class SessionLifecycleService {
       signal: options.signal,
       initialAttempt: attempt,
       initialAvoidLink: avoidLink,
+      onLinkAcquired,
       run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
         if (!link.supportsForkSession()) {
           return { retry: false, value: undefined }
@@ -857,7 +947,7 @@ export class SessionLifecycleService {
 
         let forkedSessionId: string | undefined
         onFail(() => {
-          this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
+          void this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
         })
 
         const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
@@ -888,7 +978,7 @@ export class SessionLifecycleService {
           cleanupBeforeThrow: () => {
             const brokenId = forkedSessionId
             forkedSessionId = undefined
-            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+            return this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
           },
         })
 
@@ -903,7 +993,7 @@ export class SessionLifecycleService {
             account,
           )
         ) {
-          this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
+          void this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
           return { retry: true }
         }
 
@@ -945,6 +1035,8 @@ export class SessionLifecycleService {
           )
           return undefined
         }
+        const transient = translateTransientLinkError(error, '压缩临时 session/fork')
+        if (transient) throw transient
         throw error
       },
     })

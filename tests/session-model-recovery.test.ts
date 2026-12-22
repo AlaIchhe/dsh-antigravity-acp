@@ -4,14 +4,25 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { createAssistantMessage, createUserMessage, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import {
+  createAssistantMessage,
+  createUserMessage,
+  LlmError,
+  ReasoningEffortId,
+  resolveRetryPolicy,
+} from '@deepseek-ai/dsh-llm'
+import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { ResolvedAccount } from '../src/accounts/types.js'
+import { AGY_ABORTED_CODE } from '../src/core/abort.js'
 import type { AgentLink, AgentLinkHandlers } from '../src/protocol/agent-link.js'
 import { AGY_LINK_ERROR, AgentLinkError } from '../src/protocol/agent-link.js'
+import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
 import { AGY_ADAPTER_ERROR, AntigravityAcpAdapter } from '../src/session/adapter.js'
 import {
   AGY_ACP_ARGON_MAX_CONTEXT_WINDOW,
@@ -21,6 +32,7 @@ import {
   defaultContextWindowFor,
   effectiveMaxContextWindowFor,
 } from '../src/session/catalog-store.js'
+import { DEFAULT_SESSION_OPEN_TIMEOUT_MS } from '../src/session/session-lifecycle.js'
 import {
   outputHash,
   prefixHash,
@@ -2295,6 +2307,694 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
         expect(retiredLinks).toBe(1)
       } finally {
         await adapter.dispose()
+      }
+    }
+  })
+
+  it('keeps shared acp-server alive during concurrent in-flight session/resume when a background session/new retires the link, awaits session/close before retiring, and drains once both settle', async () => {
+    const modeOnlyConfigOptions: SessionConfigOption[] = [
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'default',
+        options: [{ value: 'default', name: 'Default' }],
+      },
+    ]
+    const initResult = {
+      protocolVersion: 1,
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { resume: {}, close: {}, fork: {} },
+        mcpCapabilities: { http: true },
+        _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
+      },
+      agentInfo: { name: 'Antigravity ACP Server', version: '1.6.1' },
+      authMethods: [],
+    }
+    const makeFakeSubprocess = (
+      onRequest: (
+        msg: { id?: number | string; method: string; params?: Record<string, unknown> },
+        send: (payload: Record<string, unknown>) => void,
+      ) => void,
+    ) => {
+      const events: string[] = []
+      let killedCount = 0
+      const subprocess = {
+        spawn() {
+          const stdin = new PassThrough()
+          const stdout = new PassThrough()
+          const stderr = new PassThrough()
+          let closed = false
+          let resolveExit!: () => void
+          const exitDone = new Promise<void>((r) => {
+            resolveExit = r
+          })
+          const send = (payload: Record<string, unknown>) => {
+            if (closed) return
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`)
+          }
+          let buf = ''
+          stdin.setEncoding('utf8')
+          stdin.on('data', (chunk: string) => {
+            buf += chunk
+            for (;;) {
+              const nl = buf.indexOf('\n')
+              if (nl === -1) break
+              const line = buf.slice(0, nl).trim()
+              buf = buf.slice(nl + 1)
+              if (!line) continue
+              const msg = JSON.parse(line) as {
+                id?: number | string
+                method: string
+                params?: Record<string, unknown>
+              }
+              events.push(`recv:${msg.method}`)
+              if (msg.method === 'initialize') {
+                send({ id: msg.id, result: initResult })
+              } else if (msg.method === 'session/close') {
+                send({ id: msg.id, result: {} })
+              } else {
+                onRequest(msg, send)
+              }
+            }
+          })
+          const terminate = (signal = 'SIGTERM') => {
+            if (closed) return
+            closed = true
+            killedCount += 1
+            events.push(`killed:${signal}`)
+            stdout.end()
+            stderr.end()
+            resolveExit()
+          }
+          return {
+            pid: 91001,
+            stdin,
+            stdout,
+            stderr,
+            terminate: async () => terminate('SIGTERM'),
+            kill: () => terminate('SIGKILL'),
+            waitForExit: async () => {
+              await exitDone
+              return true
+            },
+          } as unknown as SubprocessHandle
+        },
+      } as unknown as SubprocessRuntime
+      return { subprocess, events, getKilledCount: () => killedCount }
+    }
+
+    // 1. 并发场景 A：后台 timeline-report 先返回空模型目录触发 retireLink；
+    //    主对话 session/resume 仍在途，isLinkBusy 必须为 true，不得误杀共享进程；
+    //    主对话随后亦拿到空模型目录时，两者均归类为可重试 TRANSPORT，且在全部收尾后优雅回收旧进程。
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-concurrent-retire-a-'))
+      dirs.push(cacheDir)
+      const store = createFileSessionStore(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const account: ResolvedAccount = { id: 'primary', alias: 'primary', revision: 1, system: true, home: cacheDir }
+      const u1 = createUserMessage({ content: [{ type: 'text', text: '发版' }], source: { kind: 'user' } })
+      const a1 = createAssistantMessage({
+        content: [{ type: 'text', text: 'v2.4.7 已发版' }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: '继续排查' }], source: { kind: 'user' } })
+      const chatKey = reusableSessionKey({ sessionId: 'conv-concurrent-a' as never })!
+      store.set(chatKey, {
+        sessionId: '239993f3-7b3d-479b-99db-d24a2bc3acaf',
+        cwd: '/work',
+        sentCount: 1,
+        sentHash: prefixHash([u1]),
+        outputHash: outputHash(a1.content),
+        routeVersion: ROUTE_FINGERPRINT_VERSION,
+        route: routeFingerprint({ provider: 'antigravity-acp', model: 'gemini-4-neon' }),
+        updatedAt: Date.now(),
+      })
+
+      let resumeStartedResolve!: () => void
+      const resumeStarted = new Promise<void>((r) => {
+        resumeStartedResolve = r
+      })
+      let bgNewStartedResolve!: () => void
+      const bgNewStarted = new Promise<void>((r) => {
+        bgNewStartedResolve = r
+      })
+      let replyResume!: () => void
+      let replyBgNew!: () => void
+
+      const { subprocess, events, getKilledCount } = makeFakeSubprocess((msg, send) => {
+        if (msg.method === 'session/resume') {
+          replyResume = () => {
+            send({ id: msg.id, result: { configOptions: modeOnlyConfigOptions } })
+          }
+          resumeStartedResolve()
+        } else if (msg.method === 'session/new') {
+          replyBgNew = () => {
+            send({
+              id: msg.id,
+              result: { sessionId: 'bg-ephemeral-1', configOptions: modeOnlyConfigOptions },
+            })
+          }
+          bgNewStartedResolve()
+        }
+      })
+
+      let adapterRef: AntigravityAcpAdapter | undefined
+      const runtime = new AcpRuntimeManager({
+        subprocess,
+        readConfig: () => ({ agyCliPath: process.execPath, requestTimeoutMs: 5_000, handshakeTimeoutMs: 5_000 }),
+        resolveAccount: () => account,
+        disableManagedAgent: true,
+        disableIsolatedCliSettings: true,
+        checkLowIntegrity: async () => false,
+        isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
+      })
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        sessionStore: store,
+        getLink: (h, sig) => runtime.getLink(h, sig),
+        recycleLink: (link) => runtime.recycle(link),
+        retireLink: (link) => runtime.retireLink(link),
+        onLinkIdle: () => {
+          void runtime.drainRetired().catch(() => undefined)
+        },
+        resolveAccount: () => account,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      adapterRef = adapter
+
+      try {
+        const mainChatPromise = (async () => {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            sessionId: 'conv-concurrent-a' as never,
+            messages: [u1, a1, u2],
+          })) {
+            // drain
+          }
+        })().catch((e) => e)
+        const bgPromise = (async () => {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            purpose: 'timeline-report',
+            sessionId: 'conv-concurrent-a' as never,
+            messages: [createUserMessage({ content: [{ type: 'text', text: 'report' }], source: { kind: 'user' } })],
+          })) {
+            // drain
+          }
+        })().catch((e) => e)
+
+        await Promise.all([resumeStarted, bgNewStarted])
+        const sharedLink = await runtime.getLink({})
+        expect(adapter.isLinkBusy(sharedLink)).toBe(true)
+
+        // 后台先拿到空目录并触发 retireLink：必须先完成 session/close，且绝不能杀死仍在途的共享进程
+        replyBgNew()
+        const bgErr = await bgPromise
+        expect(bgErr).toBeInstanceOf(LlmError)
+        expect((bgErr as LlmError).code).toBe(AGY_ADAPTER_ERROR.TRANSPORT)
+        expect(events).toContain('recv:session/close')
+        expect(getKilledCount()).toBe(0)
+        expect(adapter.isLinkBusy(sharedLink)).toBe(true)
+
+        // 主对话随后收到空目录 -> 也归类为 TRANSPORT（绝不误报 AGY_SESSION_UNRECOVERABLE）
+        replyResume()
+        const mainErr = await mainChatPromise
+        expect(mainErr).toBeInstanceOf(LlmError)
+        expect((mainErr as LlmError).code).toBe(AGY_ADAPTER_ERROR.TRANSPORT)
+
+        // 两者均结束后链路归零，已退位旧进程被优雅回收，且 session/close 先于 SIGTERM
+        await new Promise((r) => setTimeout(r, 20))
+        expect(adapter.isLinkBusy(sharedLink)).toBe(false)
+        expect(getKilledCount()).toBe(1)
+        expect(events.indexOf('recv:session/close')).toBeLessThan(events.indexOf('killed:SIGTERM'))
+        const persisted = await store.get(chatKey)
+        expect(persisted?.sessionId).toBe('239993f3-7b3d-479b-99db-d24a2bc3acaf')
+        expect(persisted?.resetPending).toBeUndefined()
+      } finally {
+        await adapter.dispose()
+        await runtime.dispose()
+        await store.close()
+      }
+    }
+
+    // 2. 并发场景 B：已退位链路上的主对话 session/resume 若成功返回，交接至 PromptTurn 期间零空窗不被误杀，
+    //    完整跑完回合后才由 onLinkIdle 回收已退位进程。
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-concurrent-retire-b-'))
+      dirs.push(cacheDir)
+      const store = createFileSessionStore(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const account: ResolvedAccount = { id: 'primary', alias: 'primary', revision: 1, system: true, home: cacheDir }
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 't1' }], source: { kind: 'user' } })
+      const a1 = createAssistantMessage({
+        content: [{ type: 'text', text: 'r1' }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 't2' }], source: { kind: 'user' } })
+      const chatKey = reusableSessionKey({ sessionId: 'conv-concurrent-b' as never })!
+      store.set(chatKey, {
+        sessionId: 'acp-handoff-ok',
+        cwd: '/work',
+        sentCount: 1,
+        sentHash: prefixHash([u1]),
+        outputHash: outputHash(a1.content),
+        routeVersion: ROUTE_FINGERPRINT_VERSION,
+        route: routeFingerprint({ provider: 'antigravity-acp', model: 'gemini-4-neon' }),
+        updatedAt: Date.now(),
+      })
+
+      let resumeStartedResolve!: () => void
+      const resumeStarted = new Promise<void>((r) => {
+        resumeStartedResolve = r
+      })
+      let bgNewStartedResolve!: () => void
+      const bgNewStarted = new Promise<void>((r) => {
+        bgNewStartedResolve = r
+      })
+      let replyResume!: () => void
+      let replyBgNew!: () => void
+
+      const { subprocess, getKilledCount } = makeFakeSubprocess((msg, send) => {
+        if (msg.method === 'session/resume') {
+          replyResume = () => {
+            send({ id: msg.id, result: { configOptions: configOptionsFor('gemini-4-neon', 'medium') } })
+          }
+          resumeStartedResolve()
+        } else if (msg.method === 'session/new') {
+          replyBgNew = () => {
+            send({
+              id: msg.id,
+              result: { sessionId: 'bg-ephemeral-2', configOptions: modeOnlyConfigOptions },
+            })
+          }
+          bgNewStartedResolve()
+        } else if (msg.method === 'session/set_mode') {
+          send({ id: msg.id, result: {} })
+        } else if (msg.method === 'session/set_config_option') {
+          send({ id: msg.id, result: { configOptions: configOptionsFor('gemini-4-neon', 'medium') } })
+        } else if (msg.method === 'session/prompt') {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: 'acp-handoff-ok',
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'handoff ok' } },
+            },
+          })
+          send({ id: msg.id, result: { stopReason: 'end_turn' } })
+        }
+      })
+
+      let adapterRef: AntigravityAcpAdapter | undefined
+      const runtime = new AcpRuntimeManager({
+        subprocess,
+        readConfig: () => ({ agyCliPath: process.execPath, requestTimeoutMs: 5_000, handshakeTimeoutMs: 5_000 }),
+        resolveAccount: () => account,
+        disableManagedAgent: true,
+        disableIsolatedCliSettings: true,
+        checkLowIntegrity: async () => false,
+        isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
+      })
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        sessionStore: store,
+        getLink: (h, sig) => runtime.getLink(h, sig),
+        recycleLink: (link) => runtime.recycle(link),
+        retireLink: (link) => runtime.retireLink(link),
+        onLinkIdle: () => {
+          void runtime.drainRetired().catch(() => undefined)
+        },
+        resolveAccount: () => account,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+      adapterRef = adapter
+
+      try {
+        const mainChatPromise = (async () => {
+          let text = ''
+          for await (const chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            sessionId: 'conv-concurrent-b' as never,
+            messages: [u1, a1, u2],
+          })) {
+            if (chunk.type === 'text-delta') text += chunk.text
+          }
+          return text
+        })()
+        const bgPromise = (async () => {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            purpose: 'timeline-report',
+            sessionId: 'conv-concurrent-b' as never,
+            messages: [createUserMessage({ content: [{ type: 'text', text: 'report' }], source: { kind: 'user' } })],
+          })) {
+            // drain
+          }
+        })().catch((e) => e)
+
+        await Promise.all([resumeStarted, bgNewStarted])
+        replyBgNew()
+        await bgPromise
+        expect(getKilledCount()).toBe(0)
+
+        replyResume()
+        expect(await mainChatPromise).toBe('handoff ok')
+        await new Promise((r) => setTimeout(r, 20))
+        expect(getKilledCount()).toBe(1)
+      } finally {
+        await adapter.dispose()
+        await runtime.dispose()
+        await store.close()
+      }
+    }
+  })
+
+  it('gives session/new a 60s cold-boot timeout budget and maps transient link closed / timeout errors across openNew, resume, and reuse into DSH-retryable TRANSPORT / TIMEOUT while preserving user abort and sessions.json', async () => {
+    const defaultRetry = resolveRetryPolicy(undefined, 'retryPolicy')
+    expect(defaultRetry.mode).toBe('normal')
+    const retryableCodes = defaultRetry.mode === 'normal' ? defaultRetry.retryableCodes : []
+    expect(retryableCodes).toContain(AGY_ADAPTER_ERROR.TIMEOUT)
+    expect(retryableCodes).toContain(AGY_ADAPTER_ERROR.TRANSPORT)
+
+    // 1. openNew: 传给 link.newSession 的 timeoutMs 为 60_000ms（大于 agy 30.3s 冷启动），
+    //    超时映射为 TIMEOUT，断链映射为 TRANSPORT，用户主动取消仍为 ABORTED
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-opennew-transient-'))
+      dirs.push(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const observedTimeouts: Array<number | undefined> = []
+      let mode: 'timeout' | 'closed' | 'abort' = 'timeout'
+      const fakeLink = {
+        closed: false,
+        initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+        supportsSystemPromptAppend: () => false,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => false,
+        newSession: async (_req: unknown, opts?: { timeoutMs?: number; signal?: AbortSignal }) => {
+          observedTimeouts.push(opts?.timeoutMs)
+          if (mode === 'timeout') {
+            throw new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, 'ACP 请求超时（60000ms）: session/new')
+          }
+          if (mode === 'closed') {
+            throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭')
+          }
+          return await new Promise<never>((_resolve, reject) => {
+            opts?.signal?.addEventListener(
+              'abort',
+              () => reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, 'ACP 请求被中止: session/new')),
+              { once: true },
+            )
+          })
+        },
+        closeSession: async () => undefined,
+        close: async () => undefined,
+      } as unknown as AgentLink
+
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        getLink: async () => fakeLink,
+        recycleLink: async () => undefined,
+        readSettings: () => ({ idleRecycleMs: 0, promptTimeoutMs: 1_800_000 }),
+      })
+
+      try {
+        const msg = createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })
+
+        mode = 'timeout'
+        await expect(
+          (async () => {
+            for await (const _ of adapter.stream({
+              provider: 'antigravity-acp',
+              model: 'gemini-helium',
+              sessionId: 'conv-open-timeout' as never,
+              messages: [msg],
+            })) {
+              // drain
+            }
+          })(),
+        ).rejects.toMatchObject({ code: AGY_ADAPTER_ERROR.TIMEOUT })
+        expect(observedTimeouts[0]).toBe(DEFAULT_SESSION_OPEN_TIMEOUT_MS)
+        expect(DEFAULT_SESSION_OPEN_TIMEOUT_MS).toBe(60_000)
+
+        mode = 'closed'
+        await expect(
+          (async () => {
+            for await (const _ of adapter.stream({
+              provider: 'antigravity-acp',
+              model: 'gemini-helium',
+              sessionId: 'conv-open-closed' as never,
+              messages: [msg],
+            })) {
+              // drain
+            }
+          })(),
+        ).rejects.toMatchObject({ code: AGY_ADAPTER_ERROR.TRANSPORT })
+
+        // 在途 session/new 期间用户主动取消必须抛 ABORTED（绝不可被改判为可重试 TIMEOUT）
+        mode = 'abort'
+        const ac = new AbortController()
+        const abortStream = (async () => {
+          for await (const _ of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-helium',
+            sessionId: 'conv-open-abort' as never,
+            messages: [msg],
+            signal: ac.signal,
+          })) {
+            // drain
+          }
+        })()
+        await new Promise((r) => setTimeout(r, 10))
+        ac.abort(new Error('user stop'))
+        await expect(abortStream).rejects.toMatchObject({ code: AGY_ABORTED_CODE })
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 2. resume: 遭遇 LINK_CLOSED / REQUEST_TIMEOUT 时映射为 TRANSPORT / TIMEOUT（绝不误报 AGY_SESSION_UNRECOVERABLE），
+    //    且保留持久化映射供重试直接接回原会话。
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-resume-transient-'))
+      dirs.push(cacheDir)
+      const store = createFileSessionStore(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 't1' }], source: { kind: 'user' } })
+      const a1 = createAssistantMessage({
+        content: [{ type: 'text', text: 'r1' }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 't2' }], source: { kind: 'user' } })
+      const chatKey = reusableSessionKey({ sessionId: 'conv-resume-transient' as never })!
+      store.set(chatKey, {
+        sessionId: 'acp-keep-intact',
+        cwd: '/work',
+        sentCount: 1,
+        sentHash: prefixHash([u1]),
+        outputHash: outputHash(a1.content),
+        routeVersion: ROUTE_FINGERPRINT_VERSION,
+        route: routeFingerprint({ provider: 'antigravity-acp', model: 'gemini-4-neon' }),
+        updatedAt: Date.now(),
+      })
+
+      let phase: 'closed' | 'timeout' | 'ok' = 'closed'
+      let handlers: AgentLinkHandlers | undefined
+      const fakeLink = {
+        closed: false,
+        initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+        supportsSystemPromptAppend: () => false,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => false,
+        resumeSession: async (p: { sessionId: string }) => {
+          if (phase === 'closed') throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭')
+          if (phase === 'timeout') {
+            throw new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, 'ACP 请求超时（120000ms）: session/resume')
+          }
+          return { sessionId: p.sessionId, configOptions: configOptionsFor('gemini-4-neon', 'medium') }
+        },
+        setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'medium') }),
+        setMode: async () => ({}),
+        closeSession: async () => undefined,
+        cancel: async () => undefined,
+        prompt: async (p: { sessionId: string }) => {
+          handlers?.onSessionUpdate?.({
+            sessionId: p.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'resumed ok' } },
+          })
+          return { stopReason: 'end_turn' as const }
+        },
+        close: async () => undefined,
+      } as unknown as AgentLink
+
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        sessionStore: store,
+        getLink: async (h) => {
+          handlers = h
+          return fakeLink
+        },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+
+      try {
+        const opts: GenerateOptions = {
+          provider: 'antigravity-acp',
+          model: 'gemini-4-neon',
+          sessionId: 'conv-resume-transient' as never,
+          messages: [u1, a1, u2],
+        }
+        phase = 'closed'
+        await expect(
+          (async () => {
+            for await (const _ of adapter.stream(opts)) {
+              // drain
+            }
+          })(),
+        ).rejects.toMatchObject({ code: AGY_ADAPTER_ERROR.TRANSPORT })
+        expect((await store.get(chatKey))?.resetPending).toBeUndefined()
+
+        phase = 'timeout'
+        await expect(
+          (async () => {
+            for await (const _ of adapter.stream(opts)) {
+              // drain
+            }
+          })(),
+        ).rejects.toMatchObject({ code: AGY_ADAPTER_ERROR.TIMEOUT })
+        expect((await store.get(chatKey))?.resetPending).toBeUndefined()
+
+        phase = 'ok'
+        let text = ''
+        for await (const chunk of adapter.stream(opts)) {
+          if (chunk.type === 'text-delta') text += chunk.text
+        }
+        expect(text).toBe('resumed ok')
+      } finally {
+        await adapter.dispose()
+        await store.close()
+      }
+    }
+
+    // 3. reuse 阶段 session/set_config_option 遭遇 LINK_CLOSED 时映射为 TRANSPORT、丢弃死内存句柄但保留磁盘映射，
+    //    下一轮重试可经 session/resume 无缝接回原会话。
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-reuse-transient-'))
+      dirs.push(cacheDir)
+      const store = createFileSessionStore(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } })
+      let handlers: AgentLinkHandlers | undefined
+      let setConfigCalls = 0
+      let resumeCalls = 0
+      let activeLink: AgentLink
+      const makeLink = (failConfigWithClosed: boolean): AgentLink =>
+        ({
+          closed: false,
+          initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+          supportsSystemPromptAppend: () => false,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => false,
+          newSession: async () => ({
+            sessionId: 'acp-reuse-1',
+            configOptions: configOptionsFor('gemini-4-neon', 'medium'),
+          }),
+          resumeSession: async (p: { sessionId: string }) => {
+            resumeCalls += 1
+            return { sessionId: p.sessionId, configOptions: configOptionsFor('gemini-4-neon', 'high') }
+          },
+          setConfigOption: async () => {
+            setConfigCalls += 1
+            if (failConfigWithClosed) {
+              throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭')
+            }
+            return { configOptions: configOptionsFor('gemini-4-neon', 'high') }
+          },
+          setMode: async () => ({}),
+          closeSession: async () => undefined,
+          cancel: async () => undefined,
+          prompt: async (p: { sessionId: string }) => {
+            handlers?.onSessionUpdate?.({
+              sessionId: p.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+            })
+            return { stopReason: 'end_turn' as const }
+          },
+          close: async () => undefined,
+        }) as unknown as AgentLink
+
+      activeLink = makeLink(true)
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        sessionStore: store,
+        getLink: async (h) => {
+          handlers = h
+          return activeLink
+        },
+        recycleLink: async () => undefined,
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+
+      try {
+        // 首轮建立 live 会话（medium）
+        for await (const _ of adapter.stream({
+          provider: 'antigravity-acp',
+          model: 'gemini-4-neon',
+          reasoningEffort: ReasoningEffortId('medium'),
+          sessionId: 'conv-reuse-transient' as never,
+          messages: [u1],
+        })) {
+          // drain
+        }
+        const a1 = createAssistantMessage({
+          content: [{ type: 'text', text: 'ok' }],
+          source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+        })
+        // 第 2 轮切档位（high）在 reuse set_config_option 时断链 -> TRANSPORT + 丢弃死 live 句柄保留磁盘映射
+        await expect(
+          (async () => {
+            for await (const _ of adapter.stream({
+              provider: 'antigravity-acp',
+              model: 'gemini-4-neon',
+              reasoningEffort: ReasoningEffortId('high'),
+              sessionId: 'conv-reuse-transient' as never,
+              messages: [u1, a1, u2],
+            })) {
+              // drain
+            }
+          })(),
+        ).rejects.toMatchObject({ code: AGY_ADAPTER_ERROR.TRANSPORT })
+        expect(setConfigCalls).toBe(1)
+
+        // 重试时换上健康链路，直接经 session/resume 接回原会话
+        activeLink = makeLink(false)
+        let text = ''
+        for await (const chunk of adapter.stream({
+          provider: 'antigravity-acp',
+          model: 'gemini-4-neon',
+          reasoningEffort: ReasoningEffortId('high'),
+          sessionId: 'conv-reuse-transient' as never,
+          messages: [u1, a1, u2],
+        })) {
+          if (chunk.type === 'text-delta') text += chunk.text
+        }
+        expect(text).toBe('ok')
+        expect(resumeCalls).toBe(1)
+      } finally {
+        await adapter.dispose()
+        await store.close()
       }
     }
   })

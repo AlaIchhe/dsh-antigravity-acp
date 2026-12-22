@@ -160,6 +160,8 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       handlers: this.#handlers,
       getLink: options.getLink,
       observeLink: (link) => this.#observeLink(link),
+      retainLink: (link) => this.#registry.retainLinkStream(link),
+      releaseLink: (link) => this.#registry.releaseLinkStream(link),
       retireLink: options.retireLink
         ? async (link) => {
             const res = await options.retireLink!(link)

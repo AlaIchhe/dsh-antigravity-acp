@@ -48,6 +48,8 @@ export const AGY_ADAPTER_ERROR = {
   MCP_PRELOAD_FAILED: 'AGY_MCP_PRELOAD_FAILED',
   /** 与 DSH `@deepseek-ai/dsh-llm` 标准 `TRANSPORT` 码对齐（在默认重试集合内，供 `dsh-llm-retry` 指数退避重试）。 */
   TRANSPORT: 'TRANSPORT',
+  /** 与 DSH `@deepseek-ai/dsh-llm` 标准 `TIMEOUT` 码对齐（在默认重试集合内，供 `dsh-llm-retry` 指数退避重试）。 */
+  TIMEOUT: 'TIMEOUT',
 } as const
 
 export type AgyAdapterErrorCode = (typeof AGY_ADAPTER_ERROR)[keyof typeof AGY_ADAPTER_ERROR]
