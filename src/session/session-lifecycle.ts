@@ -28,6 +28,7 @@ import { isModelNotFoundErrorText } from './turn-runner.js'
 type GenerateOptions = LlmGenerateOptions<string>
 
 const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 60_000
+const DEFAULT_UPSTREAM_UNAVAILABLE_COOLDOWN_MS = 30_000
 
 export { AGY_ADAPTER_ERROR }
 
@@ -60,6 +61,8 @@ export interface SessionLifecycleOptions {
   observeLink: (link: AgentLink) => void
   retireLink?: (link: AgentLink) => Promise<boolean | undefined>
   modelRecoveryCooldownMs?: number
+  /** 上游 `loadCodeAssist` 不可达触发进程退位自愈的最小冷却间隔（毫秒，默认 30s，防断网期间进程重启风暴）。 */
+  upstreamUnavailableCooldownMs?: number
   /** 是否在 `session/new` / `resume` / `fork` 后校验上游已完成 `tools/list` 预载；默认对真实 `AgentLink` 自动开启。 */
   verifyMcpPreload?: boolean
   resolveAccount?: () => LifecycleAccountRef | undefined
@@ -93,6 +96,10 @@ export class SessionLifecycleService {
   readonly #recoveredBadLinkByKey = new Map<string, { readonly link: AgentLink; readonly at: number }>()
   /** 已被触发退位的污染链路集合，确保同链路并发兄弟请求可直接切到新进程重试而不误触冷却。 */
   readonly #retiredModelLinks = new WeakSet<AgentLink>()
+  /** 按账号记录最近一次因上游不可达（空模型目录/策略闭锁）触发进程退位的时间，防持续断网时重启风暴。 */
+  readonly #recoveredUpstreamByKey = new Map<string, { readonly link: AgentLink; readonly at: number }>()
+  /** 已被上游不可达守卫触发退位的链路集合，避免同链路并发请求重复退位。 */
+  readonly #retiredUpstreamLinks = new WeakSet<AgentLink>()
   /** 跟踪在途的异步 `session/close`，防止 `releaseConversation` 后立刻同进程 `session/resume` 与关闭交错误杀。 */
   readonly #pendingCloses = new Map<string, Promise<void>>()
 
@@ -146,6 +153,43 @@ export class SessionLifecycleService {
     this.#recoveredBadLinkByKey.delete(key)
   }
 
+  /**
+   * 针对上游 `loadCodeAssist` 不可达（空模型目录 / BAIC 管理策略 fail-closed）的冷却保护退位守卫：
+   * - `agy` 的 `Cache(loadCodeAssistResponse)` 具备 10s→20s→40s 指数负缓存，退位卡在旧负缓存窗内的空闲进程
+   *   可让 DSH `dsh-llm-retry` 退避后的下一次冷启立即恢复；
+   * - 冷却窗内（默认 30s）不再重复退位，避免持续断网期间陷入反复冷启风暴。
+   */
+  async tryRetireLinkForUpstreamUnavailable(
+    link: AgentLink,
+    account: LifecycleAccountRef | undefined,
+  ): Promise<boolean> {
+    const retire = this.#options.retireLink
+    if (!retire) return false
+    if (this.#retiredUpstreamLinks.has(link)) return false
+    const cooldownMs = Math.max(
+      0,
+      this.#options.upstreamUnavailableCooldownMs ?? DEFAULT_UPSTREAM_UNAVAILABLE_COOLDOWN_MS,
+    )
+    const key = `${account?.id ?? ''}:${account?.revision ?? 0}`
+    const now = Date.now()
+    const prev = this.#recoveredUpstreamByKey.get(key)
+    if (prev?.link === link) return false
+    if (prev && cooldownMs > 0 && now - prev.at < cooldownMs) return false
+    this.#retiredUpstreamLinks.add(link)
+    this.#recoveredUpstreamByKey.set(key, { link, at: now })
+    if (this.#recoveredUpstreamByKey.size > 32) {
+      const oldest = this.#recoveredUpstreamByKey.keys().next().value
+      if (oldest !== undefined) this.#recoveredUpstreamByKey.delete(oldest)
+    }
+    await retire(link).catch(() => undefined)
+    return true
+  }
+
+  clearUpstreamUnavailableCooldown(account: LifecycleAccountRef | undefined): void {
+    const key = `${account?.id ?? ''}:${account?.revision ?? 0}`
+    this.#recoveredUpstreamByKey.delete(key)
+  }
+
   observeSessionTier(meta: unknown, account: LifecycleAccountRef | undefined): void {
     const tierName = extractAntigravityTierName(meta)
     if (tierName) this.#options.onTierObserved?.(tierName, account)
@@ -192,6 +236,60 @@ export class SessionLifecycleService {
       `listedVer=${diag.lastListedVersion ?? 'none'} sessions=${diag.sessionCount} ` +
       `httpReq=${diag.httpRequests} lastHttp=${diag.lastHttpMethod ?? '-'}:${diag.lastHttpStatus ?? '-'}`
     )
+  }
+
+  /**
+   * 校验 `agy` 在 `session/new` / `resume` / `fork` 期间是否拿到了上游模型目录：
+   * - `agy 1.6.1` 的 `completeSessionSetup` 与 `McpManager.getAdminControls` 共享 `loadCodeAssist` 上游请求；
+   * - 当上游 Google 不可达或 TLS 握手超时时，`effectiveModelConfig` 返回空（`configOptions` 缺 `model` 选择器且
+   *   `models.availableModels` 为空），同时 `getAdminControls` 走 fail-closed 跳过 `dsh-tools` 连接（`httpReq=0`）；
+   * - 此时 0ms 同链路重试必命中负缓存、立即冷启亦徒耗超时，故直接清理残缺会话、按冷却保护优雅退位并抛出
+   *   DSH 标准可重试码 `TRANSPORT`，交由 `dsh-llm-retry` 指数退避自愈。
+   */
+  async #assertUpstreamCatalogReady(input: {
+    readonly opName: 'session/new' | 'session/resume' | 'session/fork'
+    readonly link: AgentLink
+    readonly account: LifecycleAccountRef | undefined
+    readonly response: OpenedSessionPayload
+    readonly sessionId: string
+    readonly bridgeOwner?: string
+    readonly mcpServers?: readonly AcpMcpServer[]
+    /** 本次调用内已退位旧链路并刚冷启当前进程时，不再重复退位新进程。 */
+    readonly skipRetire?: boolean
+    readonly cleanupBeforeThrow: () => Promise<void> | void
+  }): Promise<void> {
+    if (hasAvailableModelCatalog(input.response)) return
+
+    const hasBridge = Boolean(input.bridgeOwner && input.mcpServers && input.mcpServers.length > 0)
+    const expectingMcp = Boolean(
+      input.bridgeOwner && input.mcpServers && this.#shouldVerifyMcpPreload(input.link, input.mcpServers),
+    )
+    const diag =
+      expectingMcp && input.bridgeOwner ? this.#options.bridge.scopeDiagnostics(input.bridgeOwner) : undefined
+    const mcpFailClosed = Boolean(
+      expectingMcp &&
+        input.bridgeOwner &&
+        !this.#options.bridge.hasListedCurrentTools(input.bridgeOwner) &&
+        diag?.httpRequests === 0,
+    )
+    const diagText = expectingMcp && input.bridgeOwner ? this.#formatScopeDiag(input.bridgeOwner) : undefined
+
+    if (hasBridge && input.bridgeOwner) {
+      this.#options.bridge.invalidateScope(input.bridgeOwner, `${input.opName} 上游模型目录缺失（疑似上游不可达）`)
+    }
+    await input.cleanupBeforeThrow()
+    const retired = input.skipRetire ? false : await this.tryRetireLinkForUpstreamUnavailable(input.link, input.account)
+
+    this.#options.log?.warn(
+      `antigravity-acp: ${input.opName} 返回空模型目录（session=${input.sessionId}` +
+        `${diagText ? `，${diagText}` : ''}，mcpFailClosed=${mcpFailClosed}，retired=${retired}），按 TRANSPORT 交由重试策略退避恢复`,
+    )
+    throw LlmError.fromFailure({
+      message: mcpFailClosed
+        ? `上游服务暂时不可达：agy acp 在 ${input.opName} 后未返回可用模型目录，且未向 dsh-tools MCP 桥发起任何连接（${diagText}，通常由上游 loadCodeAssist 超时触发管理策略故障闭锁所致）。请检查网络或代理连通性后重试。`
+        : `上游服务暂时不可达：agy acp 在 ${input.opName} 后未返回可用模型目录（通常由上游 loadCodeAssist 握手超时或网络波动所致），已中止本轮。请检查网络或代理连通性后重试。`,
+      code: AGY_ADAPTER_ERROR.TRANSPORT,
+    })
   }
 
   /**
@@ -360,6 +458,23 @@ export class SessionLifecycleService {
         this.observeSessionTier(session._meta, account)
         throwIfAborted(options.signal)
 
+        await this.#assertUpstreamCatalogReady({
+          opName: 'session/new',
+          link,
+          account,
+          response: session,
+          sessionId,
+          bridgeOwner,
+          mcpServers,
+          skipRetire: curAvoid !== undefined,
+          cleanupBeforeThrow: () => {
+            const brokenId = sessionId
+            sessionId = undefined
+            bridgeBegun = false
+            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+          },
+        })
+
         if (
           await this.#shouldRetryMissingModel(
             'session/new',
@@ -432,10 +547,12 @@ export class SessionLifecycleService {
       initialAttempt: attempt,
       initialAvoidLink: avoidLink,
       run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
+        let bridgeBegun = false
         onFail(() => {
-          this.#options.bridge.invalidateScope(bridgeOwner, '恢复失败')
+          if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '恢复失败')
         })
         const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
+        bridgeBegun = tools.length > 0
         const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
         const response = await link.resumeSession(
           {
@@ -446,6 +563,22 @@ export class SessionLifecycleService {
           },
           { signal: options.signal, timeoutMs },
         )
+        throwIfAborted(options.signal)
+
+        await this.#assertUpstreamCatalogReady({
+          opName: 'session/resume',
+          link,
+          account,
+          response,
+          sessionId: entry.sessionId,
+          bridgeOwner,
+          mcpServers,
+          skipRetire: curAvoid !== undefined,
+          cleanupBeforeThrow: async () => {
+            bridgeBegun = false
+            await this.closeSessionQuietly(link, entry.sessionId)
+          },
+        })
 
         if (
           await this.#shouldRetryMissingModel(
@@ -515,7 +648,8 @@ export class SessionLifecycleService {
           error instanceof LlmError &&
           (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED ||
             error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH ||
-            error.code === AGY_ADAPTER_ERROR.MCP_PRELOAD_FAILED)
+            error.code === AGY_ADAPTER_ERROR.MCP_PRELOAD_FAILED ||
+            error.code === AGY_ADAPTER_ERROR.TRANSPORT)
         ) {
           this.#options.coordinator.drop(chatKey, false)
           throw error
@@ -590,6 +724,23 @@ export class SessionLifecycleService {
         )
         forkedSessionId = response.sessionId
         throwIfAborted(options.signal)
+
+        await this.#assertUpstreamCatalogReady({
+          opName: 'session/fork',
+          link,
+          account,
+          response,
+          sessionId: forkedSessionId,
+          bridgeOwner,
+          mcpServers,
+          skipRetire: curAvoid !== undefined,
+          cleanupBeforeThrow: () => {
+            const brokenId = forkedSessionId
+            forkedSessionId = undefined
+            bridgeBegun = false
+            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+          },
+        })
 
         if (
           await this.#shouldRetryMissingModel(
@@ -727,6 +878,20 @@ export class SessionLifecycleService {
         forkedSessionId = response.sessionId
         throwIfAborted(options.signal)
 
+        await this.#assertUpstreamCatalogReady({
+          opName: 'session/fork',
+          link,
+          account,
+          response,
+          sessionId: forkedSessionId,
+          skipRetire: curAvoid !== undefined,
+          cleanupBeforeThrow: () => {
+            const brokenId = forkedSessionId
+            forkedSessionId = undefined
+            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+          },
+        })
+
         if (
           await this.#shouldRetryMissingModel(
             'session/fork',
@@ -848,6 +1013,7 @@ export class SessionLifecycleService {
       log: this.#options.log,
     })
     this.clearModelRecoveryCooldown(options.model, this.#options.resolveAccount?.())
+    this.clearUpstreamUnavailableCooldown(this.#options.resolveAccount?.())
     if (updated) this.#options.catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
     await enforceDefaultAgentMode({
       link,
@@ -867,6 +1033,14 @@ export function isModelMissingFromConfigOptions(
   const selector = findModelSelector(configOptions)
   if (!selector || selector.options.length === 0) return false
   return !selector.options.some((opt) => opt.value === model)
+}
+
+/** 判断 `session/new` / `resume` / `fork` 响应是否携带了上游可用模型目录（`configOptions.model` 或 `models.availableModels`）。 */
+export function hasAvailableModelCatalog(response: OpenedSessionPayload): boolean {
+  const selector = findModelSelector(response.configOptions)
+  if (selector && selector.options.length > 0) return true
+  const available = response.models?.availableModels
+  return Array.isArray(available) && available.length > 0
 }
 
 /**

@@ -46,6 +46,8 @@ export type AgyBridgeErrorCode = (typeof AGY_BRIDGE_ERROR)[keyof typeof AGY_BRID
 export const AGY_ADAPTER_ERROR = {
   SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
   MCP_PRELOAD_FAILED: 'AGY_MCP_PRELOAD_FAILED',
+  /** 与 DSH `@deepseek-ai/dsh-llm` 标准 `TRANSPORT` 码对齐（在默认重试集合内，供 `dsh-llm-retry` 指数退避重试）。 */
+  TRANSPORT: 'TRANSPORT',
 } as const
 
 export type AgyAdapterErrorCode = (typeof AGY_ADAPTER_ERROR)[keyof typeof AGY_ADAPTER_ERROR]

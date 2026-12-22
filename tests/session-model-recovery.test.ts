@@ -1924,4 +1924,378 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
       }
     }
   })
+
+  it('classifies empty upstream model catalog + MCP fail-closed (httpReq=0) as retryable TRANSPORT with cooldown-guarded retirement across new, resume, no-tool, and stale-cache paths', async () => {
+    const modeOnlyConfigOptions: SessionConfigOption[] = [
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'default',
+        options: [{ value: 'default', name: 'Default' }],
+      },
+    ]
+    const tool = { name: 'read', description: 'read file', parameters: { type: 'object', properties: {} } }
+    const listMcpTools = async (mcpServers: Parameters<AgentLink['newSession']>[0]['mcpServers']): Promise<void> => {
+      const srv = mcpServers[0]
+      if (!srv || !('type' in srv) || srv.type !== 'http') throw new Error('missing http mcp server')
+      const client = new Client({ name: 'test-preload-recover', version: '1.0.0' })
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(srv.url), {
+          requestInit: { headers: Object.fromEntries(srv.headers.map((h) => [h.name, h.value])) },
+        }),
+      )
+      await client.listTools()
+      await client.close()
+    }
+
+    // 1. session/new with tools: empty model catalog + httpReq=0 -> no 0ms same-link retry, retires once within cooldown, throws retryable TRANSPORT
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-upstream-transport-1-'))
+      dirs.push(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const cleanedEphemeral: string[] = []
+      let newCalls = 0
+      let retiredLinks = 0
+      let promptCalls = 0
+      let linkSeq = 0
+      let activeLink!: AgentLink
+
+      const makeOfflineLink = (id: number): AgentLink =>
+        ({
+          closed: false,
+          initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+          supportsSystemPromptAppend: () => false,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => false,
+          newSession: async () => {
+            newCalls += 1
+            return { sessionId: `offline-${id}-${newCalls}`, configOptions: modeOnlyConfigOptions }
+          },
+          setConfigOption: async () => ({ configOptions: modeOnlyConfigOptions }),
+          setMode: async () => ({}),
+          closeSession: async () => undefined,
+          cancel: async () => undefined,
+          prompt: async () => {
+            promptCalls += 1
+            return { stopReason: 'end_turn' as const }
+          },
+          close: async () => undefined,
+        }) as unknown as AgentLink
+
+      activeLink = makeOfflineLink(++linkSeq)
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        verifyMcpPreload: true,
+        upstreamUnavailableCooldownMs: 60_000,
+        getLink: async () => activeLink,
+        recycleLink: async () => undefined,
+        retireLink: async (link) => {
+          if (link === activeLink) {
+            retiredLinks += 1
+            activeLink = makeOfflineLink(++linkSeq)
+            return true
+          }
+          return false
+        },
+        onEphemeralSessionClosed: (sid) => cleanedEphemeral.push(sid),
+        readSettings: () => ({ idleRecycleMs: 0 }),
+      })
+
+      try {
+        // First failure: fails fast in 1 session/new (no futile same-link retry), retires link once, throws TRANSPORT
+        let caught1: unknown
+        try {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            sessionId: 'conv-offline-1' as never,
+            messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+            tools: [tool],
+          })) {
+            // drain
+          }
+        } catch (err) {
+          caught1 = err
+        }
+        expect(caught1).toBeInstanceOf(LlmError)
+        expect((caught1 as LlmError).code).toBe(AGY_ADAPTER_ERROR.TRANSPORT)
+        expect((caught1 as LlmError).message).toContain('loadCodeAssist')
+        expect((caught1 as LlmError).message).toContain('httpReq=0')
+        expect(newCalls).toBe(1)
+        expect(retiredLinks).toBe(1)
+        expect(promptCalls).toBe(0)
+        expect(cleanedEphemeral).toEqual(['offline-1-1'])
+
+        // Second failure within cooldown: throws TRANSPORT without storm-retiring the newly started link
+        let caught2: unknown
+        try {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            sessionId: 'conv-offline-1' as never,
+            messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+            tools: [tool],
+          })) {
+            // drain
+          }
+        } catch (err) {
+          caught2 = err
+        }
+        expect(caught2).toBeInstanceOf(LlmError)
+        expect((caught2 as LlmError).code).toBe(AGY_ADAPTER_ERROR.TRANSPORT)
+        expect(newCalls).toBe(2)
+        expect(retiredLinks).toBe(1)
+        expect(promptCalls).toBe(0)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 2. session/resume during outage: throws TRANSPORT (not SESSION_UNRECOVERABLE), keeps persisted mapping, and resumes cleanly on retry
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-upstream-transport-resume-'))
+      dirs.push(cacheDir)
+      const store = createFileSessionStore(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } })
+      const a1 = createAssistantMessage({
+        content: [{ type: 'text', text: 'reply 1' }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } })
+      const route = routeFingerprint({ provider: 'antigravity-acp', model: 'gemini-4-neon' })
+      const chatKey = reusableSessionKey({ sessionId: 'conv-resume-offline' as never })!
+      store.set(chatKey, {
+        sessionId: 'acp-resumed-offline',
+        cwd: '/work',
+        sentCount: 1,
+        sentHash: prefixHash([u1]),
+        outputHash: outputHash(a1.content),
+        routeVersion: ROUTE_FINGERPRINT_VERSION,
+        route,
+        updatedAt: Date.now(),
+      })
+
+      let resumeCalls = 0
+      let newCalls = 0
+      let retiredLinks = 0
+      let online = false
+      let handlers: AgentLinkHandlers | undefined
+      let activeLink!: AgentLink
+
+      const makeResumeLink = (): AgentLink =>
+        ({
+          closed: false,
+          initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+          supportsSystemPromptAppend: () => false,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => false,
+          newSession: async () => {
+            newCalls += 1
+            return { sessionId: 'unexpected-new', configOptions: configOptionsFor('gemini-4-neon', 'medium') }
+          },
+          resumeSession: async (p: Parameters<AgentLink['resumeSession']>[0]) => {
+            resumeCalls += 1
+            if (!online) return { sessionId: p.sessionId, configOptions: modeOnlyConfigOptions }
+            await listMcpTools(p.mcpServers ?? [])
+            return { sessionId: p.sessionId, configOptions: configOptionsFor('gemini-4-neon', 'medium') }
+          },
+          setConfigOption: async () => ({ configOptions: configOptionsFor('gemini-4-neon', 'medium') }),
+          setMode: async () => ({}),
+          closeSession: async () => undefined,
+          cancel: async () => undefined,
+          prompt: async (p: { sessionId: string }) => {
+            handlers?.onSessionUpdate?.({
+              sessionId: p.sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered ok' } },
+            })
+            return { stopReason: 'end_turn' as const }
+          },
+          close: async () => undefined,
+        }) as unknown as AgentLink
+
+      activeLink = makeResumeLink()
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        sessionStore: store,
+        verifyMcpPreload: true,
+        getLink: async (h) => {
+          handlers = h
+          return activeLink
+        },
+        recycleLink: async () => undefined,
+        retireLink: async (link) => {
+          if (link === activeLink) {
+            retiredLinks += 1
+            activeLink = makeResumeLink()
+            return true
+          }
+          return false
+        },
+        readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      })
+
+      try {
+        let caught: unknown
+        try {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            sessionId: 'conv-resume-offline' as never,
+            messages: [u1, a1, u2],
+            tools: [tool],
+          })) {
+            // drain
+          }
+        } catch (err) {
+          caught = err
+        }
+        expect(caught).toBeInstanceOf(LlmError)
+        expect((caught as LlmError).code).toBe(AGY_ADAPTER_ERROR.TRANSPORT)
+        expect(retiredLinks).toBe(1)
+        expect((await store.get(chatKey))?.sessionId).toBe('acp-resumed-offline')
+
+        // Network recovers before DSH retry: resumes the original ACP session without cold replay
+        online = true
+        for await (const _chunk of adapter.stream({
+          provider: 'antigravity-acp',
+          model: 'gemini-4-neon',
+          sessionId: 'conv-resume-offline' as never,
+          messages: [u1, a1, u2],
+          tools: [tool],
+        })) {
+          // drain
+        }
+        expect(resumeCalls).toBe(2)
+        expect(newCalls).toBe(0)
+      } finally {
+        await adapter.dispose()
+        await store.close()
+      }
+    }
+
+    // 3. No-tool turn during outage: throws TRANSPORT instead of non-retryable AGY_NO_MODEL_SELECTOR
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-upstream-transport-notool-'))
+      dirs.push(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      const link = {
+        closed: false,
+        initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+        supportsSystemPromptAppend: () => false,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => false,
+        newSession: async () => ({ sessionId: 'offline-notool-1', configOptions: modeOnlyConfigOptions }),
+        setConfigOption: async () => ({ configOptions: modeOnlyConfigOptions }),
+        setMode: async () => ({}),
+        closeSession: async () => undefined,
+        cancel: async () => undefined,
+        prompt: async () => ({ stopReason: 'end_turn' as const }),
+        close: async () => undefined,
+      } as unknown as AgentLink
+
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        getLink: async () => link,
+        recycleLink: async () => undefined,
+        readSettings: () => ({ idleRecycleMs: 0 }),
+      })
+
+      try {
+        let caught: unknown
+        try {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            sessionId: 'conv-offline-notool' as never,
+            messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+            tools: [],
+          })) {
+            // drain
+          }
+        } catch (err) {
+          caught = err
+        }
+        expect(caught).toBeInstanceOf(LlmError)
+        expect((caught as LlmError).code).toBe(AGY_ADAPTER_ERROR.TRANSPORT)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 4. Warm-model-cache old link fails MCP preload -> retires -> cold fresh link hits empty catalog + httpReq=0 -> transitions cleanly to TRANSPORT
+    {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-upstream-transport-transition-'))
+      dirs.push(cacheDir)
+      const catalog = new CatalogStore({ cacheDir })
+      let linkSeq = 0
+      let retiredLinks = 0
+      let activeLink!: AgentLink
+
+      const makeTransitionLink = (id: number): AgentLink =>
+        ({
+          closed: false,
+          initializeResponse: { agentCapabilities: { mcpCapabilities: { http: true } } },
+          supportsSystemPromptAppend: () => false,
+          supportsResumeSession: () => true,
+          supportsForkSession: () => false,
+          newSession: async () => ({
+            sessionId: `trans-${id}`,
+            // Old link #1 has stale cached model list; fresh link #2 has empty catalog during outage
+            configOptions: id === 1 ? configOptionsFor('gemini-4-neon', 'medium') : modeOnlyConfigOptions,
+          }),
+          setConfigOption: async () => ({ configOptions: modeOnlyConfigOptions }),
+          setMode: async () => ({}),
+          closeSession: async () => undefined,
+          cancel: async () => undefined,
+          prompt: async () => ({ stopReason: 'end_turn' as const }),
+          close: async () => undefined,
+        }) as unknown as AgentLink
+
+      activeLink = makeTransitionLink(++linkSeq)
+      const adapter = new AntigravityAcpAdapter({
+        cwd: '/work',
+        catalog,
+        verifyMcpPreload: true,
+        getLink: async () => activeLink,
+        recycleLink: async () => undefined,
+        retireLink: async (link) => {
+          if (link === activeLink) {
+            retiredLinks += 1
+            activeLink = makeTransitionLink(++linkSeq)
+            return true
+          }
+          return false
+        },
+        readSettings: () => ({ idleRecycleMs: 0 }),
+      })
+
+      try {
+        let caught: unknown
+        try {
+          for await (const _chunk of adapter.stream({
+            provider: 'antigravity-acp',
+            model: 'gemini-4-neon',
+            sessionId: 'conv-transition' as never,
+            messages: [createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } })],
+            tools: [tool],
+          })) {
+            // drain
+          }
+        } catch (err) {
+          caught = err
+        }
+        expect(caught).toBeInstanceOf(LlmError)
+        expect((caught as LlmError).code).toBe(AGY_ADAPTER_ERROR.TRANSPORT)
+        expect(retiredLinks).toBe(1)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+  })
 })

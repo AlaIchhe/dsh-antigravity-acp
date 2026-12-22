@@ -58,6 +58,8 @@ export interface AntigravityAdapterOptions {
   retireLink?: (link: AgentLink) => Promise<boolean | undefined> | Promise<void>
   /** 同一 `(account, model)` 触发进程退位自愈的最小冷却间隔（毫秒，默认 60s，防真下线模型死循环重启）。 */
   modelRecoveryCooldownMs?: number
+  /** 上游 `loadCodeAssist` 不可达触发进程退位自愈的最小冷却间隔（毫秒，默认 30s，防断网期间进程重启风暴）。 */
+  upstreamUnavailableCooldownMs?: number
   /** 是否在 `session/new` / `resume` / `fork` 后校验 MCP 桥已收到 `tools/list`；默认对真实 `AgentLink` 开启。 */
   verifyMcpPreload?: boolean
   resolveAccount?: () => AdapterAccountRef
@@ -165,6 +167,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
           }
         : undefined,
       modelRecoveryCooldownMs: options.modelRecoveryCooldownMs,
+      upstreamUnavailableCooldownMs: options.upstreamUnavailableCooldownMs,
       verifyMcpPreload: options.verifyMcpPreload,
       resolveAccount: options.resolveAccount,
       onTierObserved: options.onTierObserved,
