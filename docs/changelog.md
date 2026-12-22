@@ -4,6 +4,17 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.4.7 · 2026-12-22（上游不可达空模型目录与 MCP 策略故障闭锁按 `TRANSPORT` 重试）
+
+- **优化：精准识别上游 `loadCodeAssist` 超时引发的空模型目录与 MCP 策略 fail-closed，改按可重试 `TRANSPORT` 交由 `dsh-llm-retry` 退避恢复**（[src/core/errors.ts](../src/core/errors.ts)、[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[docs/claims.md](claims.md) #77）：
+  - 根因核验：上游 `agy 1.6.1` 的 `handleSessionNew`/`handleSessionLoad`/`handleSessionFork` 均先后调用 `preloadMCPServers` 与 `completeSessionSetup`。当上游 Google `loadCodeAssist` 发生 TLS 握手超时/网络波动时，`effectiveModelConfig` 返回空导致 `configOptions` 省略 `model`/`thought_level` 且 `models.availableModels` 为空，同时 `McpManager.getAdminControls` → `GetMcpSettings` 走 fail-closed 直接跳过 `dsh-tools` 连接（`httpReq=0`），进程内负缓存又会指数退避（10s→20s→40s→50s）。
+  - 处理：在 `SessionLifecycleService` 新增 `hasAvailableModelCatalog` 与 `#assertUpstreamCatalogReady`（覆盖 `openNew`/`resume`/`fork`/`forkEphemeral`）及冷却保护退位守卫 `tryRetireLinkForUpstreamUnavailable`（默认冷却 30s，防持续断网重启风暴）：检测到空模型目录时跳过必败的 0ms 同链路重试，清理残缺会话与桥作用域，按冷却优雅退位旧进程并抛出 DSH 标准可重试码 `TRANSPORT`（文案区分上游不可达与 MCP 策略 fail-closed，不再误归因于本地 MCP 桥）。
+  - `session/resume` 在 `onTerminalError` 中透传 `TRANSPORT` 且保留持久化 `sessions.json` 映射，避免误报 `AGY_SESSION_UNRECOVERABLE`，网络恢复后自动重试可直接无缝接回原会话。
+  - 保留原有 Claim #70 语义：当模型目录正常而 `tools/list` 仍缺失时照常执行两级自愈与 `AGY_MCP_PRELOAD_FAILED`；若旧进程依赖热缓存保留旧模型目录而在冷启新进程后暴露空目录 + `httpReq=0`，自动平滑转为 `TRANSPORT`。
+- **测试：消除账号隔离并发测试在 CI 慢机上的固定延迟抖动**（[tests/auth-and-accounts.test.ts](../tests/auth-and-accounts.test.ts)）：
+  - 将 `setTimeout` 固定等待替换为 `vi.waitFor`，提升 CI 稳定性。
+- **验证**：`npm run check`（27 套件，359 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，357 passed / 6 skipped）全部通过。
+
 ## 2.4.6 · 2026-12-21（升级 `dsh-provider-ui@1.2.3` 并移除 MCP/ACP 运行时 SDK 依赖）
 
 - **依赖：将构建期依赖 `dsh-provider-ui` 从 `^1.2.2` 升级至 `^1.2.3`**（[package.json](../package.json)、[package-lock.json](../package-lock.json)、[docs/development.md](development.md)）：
