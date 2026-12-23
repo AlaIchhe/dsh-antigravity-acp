@@ -36,19 +36,35 @@ function isRetryableRenameError(error: unknown): boolean {
   return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES'
 }
 
-async function renameWithRetry(from: string, to: string): Promise<void> {
+export interface RenameRetryOptions {
+  /** 目标平台（默认 `process.platform`，测试可覆盖）。 */
+  platform?: NodeJS.Platform
+  /** 底层 rename 实现（默认 `node:fs/promises.rename`，测试可注入）。 */
+  renameImpl?: (from: string, to: string) => Promise<void>
+  /** 最大重试次数（默认 4）。 */
+  retries?: number
+  /** 线性退避基准时长（毫秒，默认 25）。 */
+  baseDelayMs?: number
+}
+
+/** 异步原子重命名：Windows 命中 `EPERM`/`EBUSY`/`EACCES`（常见于杀软扫描或短锁）时做有限次线性退避重试。 */
+export async function renameWithRetry(from: string, to: string, options?: RenameRetryOptions): Promise<void> {
+  const platform = options?.platform ?? process.platform
+  const doRename = options?.renameImpl ?? rename
+  const maxRetries = options?.retries ?? WINDOWS_RENAME_RETRIES
+  const baseDelayMs = options?.baseDelayMs ?? WINDOWS_RENAME_BASE_DELAY_MS
   let attempt = 0
   while (true) {
     try {
-      await rename(from, to)
+      await doRename(from, to)
       return
     } catch (error) {
-      if (process.platform !== 'win32' || !isRetryableRenameError(error) || attempt >= WINDOWS_RENAME_RETRIES) {
+      if (platform !== 'win32' || !isRetryableRenameError(error) || attempt >= maxRetries) {
         throw error
       }
       attempt += 1
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, WINDOWS_RENAME_BASE_DELAY_MS * attempt)
+        const timer = setTimeout(resolve, baseDelayMs * attempt)
         timer.unref?.()
       })
     }

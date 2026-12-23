@@ -8,6 +8,7 @@ import { AGY_BRIDGE_ERROR, AGY_LINK_ERROR, BridgeError, readErrorCode, toLlmErro
 import { accountKeyOf, asNonNegativeInt, isRecord, timingSafeTokenEqual, utf8Bytes } from '../src/core/guards.js'
 import { isAlreadyRegisteredError, startConflictRetry } from '../src/shared/retry.js'
 import {
+  renameWithRetry,
   writeAtomicFile,
   writeAtomicIfChanged,
   writeAtomicJson,
@@ -157,6 +158,56 @@ describe('core primitives & storage', () => {
     const syncPath = join(root, 'sync', 'state.json')
     writeAtomicJsonSync(syncPath, { version: 2 })
     expect(JSON.parse(readFileSync(syncPath, 'utf8'))).toEqual({ version: 2 })
+  })
+
+  it('renameWithRetry retries transient EPERM/EBUSY/EACCES only on win32', async () => {
+    let winAttempts = 0
+    await renameWithRetry('a.tmp', 'a.exe', {
+      platform: 'win32',
+      baseDelayMs: 1,
+      retries: 3,
+      renameImpl: async () => {
+        winAttempts += 1
+        if (winAttempts < 3) {
+          const err = new Error('locked') as NodeJS.ErrnoException
+          err.code = winAttempts === 1 ? 'EBUSY' : 'EPERM'
+          throw err
+        }
+      },
+    })
+    expect(winAttempts).toBe(3)
+
+    let linuxAttempts = 0
+    await expect(
+      renameWithRetry('a.tmp', 'a', {
+        platform: 'linux',
+        baseDelayMs: 1,
+        retries: 3,
+        renameImpl: async () => {
+          linuxAttempts += 1
+          const err = new Error('eperm') as NodeJS.ErrnoException
+          err.code = 'EPERM'
+          throw err
+        },
+      }),
+    ).rejects.toThrow('eperm')
+    expect(linuxAttempts).toBe(1)
+
+    let nonRetryableAttempts = 0
+    await expect(
+      renameWithRetry('missing.tmp', 'a.exe', {
+        platform: 'win32',
+        baseDelayMs: 1,
+        retries: 3,
+        renameImpl: async () => {
+          nonRetryableAttempts += 1
+          const err = new Error('missing') as NodeJS.ErrnoException
+          err.code = 'ENOENT'
+          throw err
+        },
+      }),
+    ).rejects.toThrow('missing')
+    expect(nonRetryableAttempts).toBe(1)
   })
 
   it('StorageDirLock serializes per directory and allows parallel distinct directories', async () => {

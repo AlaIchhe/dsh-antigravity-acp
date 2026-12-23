@@ -1,34 +1,38 @@
 /**
  * 官方 Antigravity CLI（`agy`）的一键安装。
  *
- * 为什么由插件自己实现，而不是执行官方那条
- * `curl -fsSL https://antigravity.google/cli/install.sh | bash`：
+ * 为什么由插件自己实现，而不是执行官方脚本
+ * `curl -fsSL https://antigravity.google/cli/install.sh | bash`（Unix）或
+ * `irm https://antigravity.google/cli/install.ps1 | iex`（Windows）：
  *
- * 1. **不执行远端脚本**。`curl | bash` 把网络的返回直接交给 shell，等于让远端
- *    决定本机执行什么；插件里出现这种调用之后，任何上游跳转或镜像劫持都能直接
- *    变成代码执行。这里只复制该脚本的**行为**：查 manifest、下载、校验、落盘。
+ * 1. **不执行远端脚本**。把网络返回直接交给 shell / PowerShell，等于让远端决定本机
+ *    执行什么；插件里出现这种调用之后，任何上游跳转或镜像劫持都能直接变成代码执行。
+ *    这里只复现官方脚本的**行为**：查 manifest、下载、校验、落盘。
  * 2. **校验是硬性的**。官方 manifest 带 `sha512`，脚本也是先校验再安装；这里
  *    保持同样顺序，且校验失败一律不落盘（临时文件在 `finally` 中回收）。
- * 3. **流式低内存管线**。`response.body` 边下载边计算 SHA-512，同时经
- *    `createGunzip()` 与流式 tar 解析器把目标可执行文件直写到原子临时文件，
+ * 3. **流式低内存管线**。`response.body` 边下载边计算 SHA-512，同时按包格式走
+ *    `createGunzip()` + 流式 tar 解包（Unix `.tar.gz`）或直写裸可执行文件（Windows `.exe`），
  *    320+ MiB 官方包的峰值内存保持在 10 MB 以内。
- * 4. **可以只装到用户目录**。安装目标是 `~/.local/bin/agy`（与官方脚本默认一致），
- *    不需要 root，也不碰 DSH home（后者在 Windows 上带低完整性标签）。
+ * 4. **只装到用户目录**。Unix 安装目标是 `~/.local/bin/agy`，Windows 安装目标是
+ *    `%LOCALAPPDATA%\agy\bin\agy.exe`（与官方脚本默认一致），不需要管理员权限，
+ *    也不碰 DSH home（后者在 Windows 上带 Low 强制完整性标签）。
  *
  * 与官方脚本的差异（刻意为之）：
- * - 不跑 `agy install` 那一步（它改 shell rc 文件），插件只保证二进制可用；
- * - 解包只取单个可执行文件，不展开整个归档；
+ * - 不跑 `agy install` 那一步（它改 shell rc / 用户 PATH），插件通过默认候选路径自动发现二进制；
+ * - `.tar.gz` 解包只取单个可执行文件，不展开整个归档；
  * - 下载限制在 {@link AGY_CLI_DOWNLOAD_HOSTS} 白名单内，且拒绝重定向。
  */
 
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
-import { access, chmod, mkdir, open, rename, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { access, chmod, mkdir, open, rm, stat } from 'node:fs/promises'
+import { homedir as osHomedir } from 'node:os'
+import { join, posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import type { Gunzip } from 'node:zlib'
 import { createGunzip, gunzip as gunzipCallback } from 'node:zlib'
+import { renameWithRetry } from '../storage/atomic-fs.js'
 
 const gunzipAsync = promisify(gunzipCallback)
 
@@ -80,9 +84,9 @@ export interface AgyCliManifest {
 }
 
 export interface AgyCliTarget {
-  /** manifest 里的 platform 段名，例如 `linux_amd64`、`darwin_arm64`、`linux_amd64_musl`。 */
+  /** manifest 里的 platform 段名，例如 `linux_amd64`、`darwin_arm64`、`linux_amd64_musl`、`windows_amd64`。 */
   platform: string
-  /** 安装后的文件名。 */
+  /** 安装后的文件名（Unix 为 `agy`，Windows 为 `agy.exe`）。 */
   executable: string
 }
 
@@ -113,8 +117,10 @@ function detectLinuxMusl(): boolean {
 /**
  * 按 OS / 架构 / libc 决定要下载哪个平台包。
  *
- * 规则逐条对齐官方 install.sh：Termux（`uname -o` 为 Android）用 Bionic 包，
- * musl 系统用 `_musl` 变体，其余用 glibc 包。
+ * 规则逐条对齐官方 `install.sh` 与 `install.ps1`：
+ * - Windows：`windows_amd64` / `windows_arm64`（`agy.exe`）；
+ * - macOS：`darwin_amd64` / `darwin_arm64`；
+ * - Linux / Android：Termux（`android` 或 `isAndroid`）用 Bionic 包，musl 系统用 `_musl` 变体，其余用 glibc 包。
  */
 export function resolveAgyCliTarget(
   input: { platform?: NodeJS.Platform; arch?: string; isMusl?: boolean; isAndroid?: boolean } = {},
@@ -129,10 +135,7 @@ export function resolveAgyCliTarget(
     )
   }
   if (platform === 'win32') {
-    throw new AgyCliInstallError(
-      AGY_CLI_INSTALL_ERROR.UNSUPPORTED_PLATFORM,
-      'Windows 请用官方安装包；这里的一键安装只覆盖 macOS 与 Linux',
-    )
+    return { platform: `windows_${normalizedArch}`, executable: 'agy.exe' }
   }
   if (platform === 'darwin') {
     return { platform: `darwin_${normalizedArch}`, executable: 'agy' }
@@ -151,6 +154,25 @@ export function resolveAgyCliTarget(
     }
   }
   throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.UNSUPPORTED_PLATFORM, `不支持的平台：${platform}`)
+}
+
+/**
+ * 解析官方 CLI 的平台默认安装目录，与官方 `install.sh` / `install.ps1` 及 `agyCliCandidates` 保持一致：
+ * - Windows：`%LOCALAPPDATA%\agy\bin`（缺省回退 `<home>\AppData\Local\agy\bin`），避开带 Low 完整性标签的 `$DSH_HOME`；
+ * - macOS / Linux / Android：`<home>/.local/bin`。
+ */
+export function resolveDefaultAgyCliInstallDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = osHomedir(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === 'win32') {
+    const localAppData = Object.entries(env)
+      .find(([key]) => key.toLowerCase() === 'localappdata')?.[1]
+      ?.trim()
+    return localAppData ? win32.join(localAppData, 'agy', 'bin') : win32.join(home, 'AppData', 'Local', 'agy', 'bin')
+  }
+  return posix.join(home, '.local', 'bin')
 }
 
 /** 只接受 https 且主机在白名单内的地址。 */
@@ -197,7 +219,7 @@ export interface AgyCliInstallResult {
 }
 
 export interface AgyCliInstallOptions {
-  /** 安装目录；默认 `$HOME/.local/bin`，与官方脚本一致。 */
+  /** 安装目录；与官方脚本一致（Unix 为 `$HOME/.local/bin`，Windows 为 `%LOCALAPPDATA%\agy\bin`）。 */
   targetDir: string
   /** manifest 抓取；注入便于测试与代理复用。 */
   fetchImpl: typeof fetch
@@ -773,12 +795,18 @@ async function* readResponseChunks(
  */
 export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyCliInstallResult> {
   const target = options.target ?? resolveAgyCliTarget()
+  const isWindowsTarget = process.platform === 'win32' || target.platform.startsWith('windows_')
   const destination = join(options.targetDir, target.executable)
   const exists =
     options.exists ??
     (async (path: string) => {
       try {
-        await access(path, constants.X_OK)
+        const info = await stat(path)
+        if (!info.isFile()) return false
+        if (!isWindowsTarget) {
+          await access(path, constants.X_OK)
+          if ((info.mode & 0o111) === 0) return false
+        }
         return true
       } catch {
         return false
@@ -820,6 +848,15 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
   }
 
   const isTarGz = /\.tar\.gz(\?|$)/i.test(manifest.url)
+  if (/\.zip(\?|$)/i.test(manifest.url)) {
+    watchdog.dispose()
+    await response.body?.cancel().catch(() => undefined)
+    throw new AgyCliInstallError(
+      AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
+      `不支持的官方安装包归档格式（.zip）：${manifest.url}`,
+    )
+  }
+  const archiveCandidates = isWindowsTarget ? ['agy.exe', 'antigravity.exe'] : ['agy', 'antigravity']
   const maxUncompressedBytes = options.maxUncompressedBytes ?? MAX_BINARY_UNCOMPRESSED_BYTES
   const temporary = `${destination}.${process.pid}.${randomUUID()}.tmp`
   let handle: FileHandle | undefined
@@ -857,7 +894,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       let limitError: AgyCliInstallError | undefined
       let extractError: unknown
       const extractor = new StreamingTarExtractor({
-        candidates: ['agy', 'antigravity'],
+        candidates: archiveCandidates,
         maxUncompressedBytes,
         openOutput: async () => {
           await openTempFile()
@@ -933,7 +970,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       if (!extractor.found) {
         throw new AgyCliInstallError(
           AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
-          '归档里没有找到可执行文件（期望 agy 或 antigravity）',
+          `归档里没有找到可执行文件（期望 ${archiveCandidates.join(' 或 ')}）`,
         )
       }
     } else {
@@ -960,14 +997,25 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       const out = await openTempFile()
       await out.sync()
       await closeTempHandle()
-      await chmod(temporary, 0o755).catch(() => undefined)
-      await rename(temporary, destination)
+      if (!isWindowsTarget) {
+        await chmod(temporary, 0o755).catch(() => undefined)
+      }
+      await renameWithRetry(temporary, destination, {
+        platform: isWindowsTarget ? 'win32' : process.platform,
+        retries: 6,
+        baseDelayMs: 100,
+      })
       ownsTemp = false
     } catch (error) {
       if (error instanceof AgyCliInstallError) throw error
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      const lockedHint =
+        isWindowsTarget && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+          ? '（请检查目录权限，或确认 agy.exe 未被其他进程占用）'
+          : ''
       throw new AgyCliInstallError(
         AGY_CLI_INSTALL_ERROR.INSTALL_FAILED,
-        `写入 ${destination} 失败：${error instanceof Error ? error.message : String(error)}`,
+        `写入 ${destination} 失败：${error instanceof Error ? error.message : String(error)}${lockedHint}`,
         { cause: error },
       )
     }

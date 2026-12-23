@@ -45,7 +45,9 @@ export function agyCliCandidates(
     .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
     .filter((entry) => paths.isAbsolute(entry))
     .map((entry) => paths.join(entry, executable))
-  const localAppData = env.LOCALAPPDATA?.trim()
+  const localAppData = Object.entries(env)
+    .find(([key]) => (platform === 'win32' ? key.toLowerCase() === 'localappdata' : key === 'LOCALAPPDATA'))?.[1]
+    ?.trim()
   const defaults =
     platform === 'win32'
       ? [

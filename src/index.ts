@@ -9,7 +9,6 @@
  */
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-llm'
@@ -27,7 +26,7 @@ import {
   createSubprocessCliRun,
   fetchAgyModels,
 } from './runtime/agy-cli.js'
-import { installAgyCli } from './runtime/agy-cli-install.js'
+import { installAgyCli, resolveDefaultAgyCliInstallDir } from './runtime/agy-cli-install.js'
 import { probeQuotaAllowance } from './runtime/agy-usage.js'
 import { resolveCacheDir } from './runtime/binary.js'
 import type { ProxySettings } from './runtime/proxy.js'
@@ -304,7 +303,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       const existing = findCli()
       if (existing) return { installed: false, message: `官方 CLI 已存在：${existing}` }
       const outcome = await installAgyCli({
-        targetDir: join(homedir(), '.local', 'bin'),
+        targetDir: resolveDefaultAgyCliInstallDir(),
         fetchImpl: pluginFetch as unknown as typeof fetch,
       })
       catalogRef?.clearCliModels()

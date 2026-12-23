@@ -19,7 +19,9 @@ import {
   MAX_BINARY_UNCOMPRESSED_BYTES,
   parseAgyCliManifest,
   resolveAgyCliTarget,
+  resolveDefaultAgyCliInstallDir,
 } from '../src/runtime/agy-cli-install.js'
+import { agyCliCandidates } from '../src/runtime/binary.js'
 import { createRealProxiedFetch, REAL_TESTS_ENABLED } from './helpers/real-env.js'
 
 /** 造一个单条目 tar 块序列（不含尾部全零块，便于拼接多条目）。 */
@@ -70,7 +72,7 @@ function chunkedStream(data: Buffer, chunkSize = 17): ReadableStream<Uint8Array>
 }
 
 describe('官方 CLI 一键安装', () => {
-  it('平台识别与官方 install.sh 一致', () => {
+  it('平台识别与官方 install.sh / install.ps1 一致', () => {
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64' })).toEqual({
       platform: 'linux_amd64',
       executable: 'agy',
@@ -82,8 +84,41 @@ describe('官方 CLI 一键安装', () => {
       executable: 'agy',
     })
     expect(resolveAgyCliTarget({ platform: 'darwin', arch: 'arm64' }).platform).toBe('darwin_arm64')
+    expect(resolveAgyCliTarget({ platform: 'win32', arch: 'x64' })).toEqual({
+      platform: 'windows_amd64',
+      executable: 'agy.exe',
+    })
+    expect(resolveAgyCliTarget({ platform: 'win32', arch: 'arm64' })).toEqual({
+      platform: 'windows_arm64',
+      executable: 'agy.exe',
+    })
     expect(() => resolveAgyCliTarget({ platform: 'linux', arch: 'ia32' })).toThrow(/64 位/)
-    expect(() => resolveAgyCliTarget({ platform: 'win32', arch: 'x64' })).toThrow(/Windows/)
+    expect(() => resolveAgyCliTarget({ platform: 'win32', arch: 'ia32' })).toThrow(/64 位/)
+    expect(() => resolveAgyCliTarget({ platform: 'freebsd', arch: 'x64' })).toThrow(/不支持的平台/)
+  })
+
+  it('默认安装目录按平台对齐官方脚本并与 agyCliCandidates 候选一致', () => {
+    expect(resolveDefaultAgyCliInstallDir({}, '/home/alice', 'linux')).toBe('/home/alice/.local/bin')
+    expect(resolveDefaultAgyCliInstallDir({}, '/Users/alice', 'darwin')).toBe('/Users/alice/.local/bin')
+
+    const winDir = resolveDefaultAgyCliInstallDir(
+      { LOCALAPPDATA: 'C:\\Users\\Alice\\AppData\\Local' },
+      'C:\\Users\\Alice',
+      'win32',
+    )
+    expect(winDir).toBe('C:\\Users\\Alice\\AppData\\Local\\agy\\bin')
+
+    // 兼容 Windows 混合大小写环境变量名（如 LocalAppData）与缺省回退
+    expect(resolveDefaultAgyCliInstallDir({ LocalAppData: 'D:\\LocalApp' }, 'C:\\Users\\Alice', 'win32')).toBe(
+      'D:\\LocalApp\\agy\\bin',
+    )
+    expect(resolveDefaultAgyCliInstallDir({}, 'C:\\Users\\Alice', 'win32')).toBe(
+      'C:\\Users\\Alice\\AppData\\Local\\agy\\bin',
+    )
+
+    // 安装落盘路径必须在 agyCliCandidates 的默认探测列表中（即使未加入 PATH）
+    const winCandidates = agyCliCandidates({ LocalAppData: 'D:\\LocalApp' }, 'C:\\Users\\Alice', undefined, 'win32')
+    expect(winCandidates).toContain('D:\\LocalApp\\agy\\bin\\agy.exe')
   })
 
   it('P3: resolveAgyCliTarget 缺省输入时自动探测 android 与 Linux musl', () => {
@@ -305,6 +340,101 @@ describe('官方 CLI 一键安装', () => {
     }
   })
 
+  it('Windows 目标直连下载 .exe 校验落盘、跳过已存在普通文件、支持 force 升级并拒绝 .zip 归档', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agy-win-install-'))
+    try {
+      const v1Exe = Buffer.from('MZ-fake-agy-exe-v1')
+      const v1Sha = createHash('sha512').update(v1Exe).digest('hex')
+      const v2Exe = Buffer.from('MZ-fake-agy-exe-v2-upgraded')
+      const v2Sha = createHash('sha512').update(v2Exe).digest('hex')
+
+      const manifestUrl = `${AGY_CLI_MANIFEST_BASE}/manifests/windows_amd64.json`
+      let activeVersion = '1.6.3'
+      let activeUrl =
+        'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3/windows-x64/cli_windows_x64.exe'
+      let activeSha = v1Sha
+      let activeBody = v1Exe
+      let downloads = 0
+
+      const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === manifestUrl) {
+          return new Response(JSON.stringify({ version: activeVersion, url: activeUrl, sha512: activeSha }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url === activeUrl) {
+          downloads += 1
+          return new Response(chunkedStream(activeBody, 5), { status: 200 })
+        }
+        return new Response('not found', { status: 404 })
+      }) as typeof fetch
+
+      // 1. 首次安装 windows_amd64 -> agy.exe
+      const res1 = await installAgyCli({
+        targetDir: dir,
+        fetchImpl: fakeFetch,
+        target: resolveAgyCliTarget({ platform: 'win32', arch: 'x64' }),
+      })
+      expect(res1).toEqual({ installed: true, path: join(dir, 'agy.exe'), version: '1.6.3' })
+      expect((await readFile(join(dir, 'agy.exe'))).equals(v1Exe)).toBe(true)
+      expect((await readdir(dir)).some((name) => name.endsWith('.tmp'))).toBe(false)
+      expect(downloads).toBe(1)
+
+      // 2. 已存在（即使在 POSIX 上写入的普通文件不带 +x）不设 force 直接跳过
+      const skipped = await installAgyCli({
+        targetDir: dir,
+        fetchImpl: fakeFetch,
+        target: resolveAgyCliTarget({ platform: 'win32', arch: 'x64' }),
+      })
+      expect(skipped).toEqual({ installed: false, path: join(dir, 'agy.exe'), version: 'unknown' })
+      expect(downloads).toBe(1)
+
+      // 3. force: true 原子覆盖升级
+      activeVersion = '1.6.4'
+      activeSha = v2Sha
+      activeBody = v2Exe
+      const upgraded = await installAgyCli({
+        targetDir: dir,
+        fetchImpl: fakeFetch,
+        target: resolveAgyCliTarget({ platform: 'win32', arch: 'x64' }),
+        force: true,
+      })
+      expect(upgraded).toEqual({ installed: true, path: join(dir, 'agy.exe'), version: '1.6.4' })
+      expect((await readFile(join(dir, 'agy.exe'))).equals(v2Exe)).toBe(true)
+      expect((await readdir(dir)).some((name) => name.endsWith('.tmp'))).toBe(false)
+
+      // 4. 校验不符时不覆盖原 agy.exe 且无 .tmp 残留
+      activeBody = Buffer.from('MZ-tampered')
+      await expect(
+        installAgyCli({
+          targetDir: dir,
+          fetchImpl: fakeFetch,
+          target: resolveAgyCliTarget({ platform: 'win32', arch: 'x64' }),
+          force: true,
+        }),
+      ).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.CHECKSUM_MISMATCH })
+      expect((await readFile(join(dir, 'agy.exe'))).equals(v2Exe)).toBe(true)
+      expect((await readdir(dir)).some((name) => name.endsWith('.tmp'))).toBe(false)
+
+      // 5. 若上游意外下发 .zip，拒绝当作裸可执行文件写入
+      activeUrl = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4/windows-x64/agy.zip'
+      activeBody = v2Exe
+      await expect(
+        installAgyCli({
+          targetDir: dir,
+          fetchImpl: fakeFetch,
+          target: resolveAgyCliTarget({ platform: 'win32', arch: 'x64' }),
+          force: true,
+        }),
+      ).rejects.toMatchObject({ code: AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED })
+      expect((await readFile(join(dir, 'agy.exe'))).equals(v2Exe)).toBe(true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('目标文件已存在时直接跳过下载', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agy-exist-'))
     try {
@@ -444,19 +574,26 @@ describe('官方 CLI 一键安装', () => {
   })
 
   it.skipIf(!REAL_TESTS_ENABLED)(
-    '实机拉取官方 release manifest 并通过地址白名单与 sha512 校验',
+    '实机拉取官方 release manifest（含当前平台与 Windows 64 位）并通过地址白名单与 sha512 校验',
     async () => {
       const realFetch = createRealProxiedFetch()
       try {
-        const target = resolveAgyCliTarget()
-        const resp = await realFetch(`${AGY_CLI_MANIFEST_BASE}/manifests/${target.platform}.json`, {
-          redirect: 'error',
-        })
-        expect(resp.ok, `官方 manifest 返回 HTTP ${resp.status}`).toBe(true)
-        const manifest = parseAgyCliManifest(await resp.json())
-        expect(manifest.version.length).toBeGreaterThan(0)
-        expect(manifest.sha512).toMatch(/^[a-f0-9]{128}$/)
-        expect(assertAgyCliUrl(manifest.url).hostname).toBe('storage.googleapis.com')
+        const targets = [
+          resolveAgyCliTarget(),
+          resolveAgyCliTarget({ platform: 'win32', arch: 'x64' }),
+          resolveAgyCliTarget({ platform: 'win32', arch: 'arm64' }),
+        ]
+        const uniquePlatforms = [...new Set(targets.map((item) => item.platform))]
+        for (const platform of uniquePlatforms) {
+          const resp = await realFetch(`${AGY_CLI_MANIFEST_BASE}/manifests/${platform}.json`, {
+            redirect: 'error',
+          })
+          expect(resp.ok, `官方 manifest (${platform}) 返回 HTTP ${resp.status}`).toBe(true)
+          const manifest = parseAgyCliManifest(await resp.json())
+          expect(manifest.version.length).toBeGreaterThan(0)
+          expect(manifest.sha512).toMatch(/^[a-f0-9]{128}$/)
+          expect(assertAgyCliUrl(manifest.url).hostname).toBe('storage.googleapis.com')
+        }
       } finally {
         await realFetch.close()
       }
