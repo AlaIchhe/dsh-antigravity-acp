@@ -4,11 +4,17 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
-## 未发布 · 2026-12-23（原生回读落盘文本不再终止整轮）
+## 2.4.9 · 2026-12-23（原生回读落盘文本带内拒绝、Windows 官方 CLI 一键安装与 `agy 1.6.3` 基线同步）
 
-- **修复：收窄原生读取的 `force_ask` 范围到插件实际可能放行的两类会话图片**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[docs/claims.md](claims.md) #79）：agy 将长 MCP 文本结果落盘为 `brain/<sessionId>/.system_generated/steps/<N>/output.txt` 后，模型若用原生 `read_file` 回读，不再进入必然被拒并取消整轮的权限请求，而是收到带内 `deny` 并可改用随会话 `read`。落盘工具图片与直接生成图片仍交原路径守卫终审；未新增任何 `allow`。
-- **测试**：离线覆盖 output.txt、transcript、权威 artifact 目录、`file://`、单点路径段与两类图片正例；真机用例绑定本次 ACP 会话、实际落盘 URI、随机夹具内容与唯一工具调用，排除并行或跨 prompt 的误通过。
-- **验证**：`npm run check`（27 套件，361 passed / 4 skipped）；`claude-opus-5-5` medium 在 `/home/liaojie/my_os/dsh-plugins` 连续两次通过 output.txt 真机回归，均正常改用桥工具并完成回合。
+- **修复：收窄原生读取的 `force_ask` 范围到插件实际可能放行的两类会话图片（#37）**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[src/session/media-path-guard.ts](../src/session/media-path-guard.ts)、[src/shared/media-patterns.ts](../src/shared/media-patterns.ts)、[docs/claims.md](claims.md) #79、[docs/reference.md](reference.md)）：
+  - `agy` 将长 MCP 文本结果落盘为 `brain/<sessionId>/.system_generated/steps/<N>/output.txt` 后，模型若用原生 `read_file` 回读，不再进入必然被拒并取消整轮的权限请求，而是收到带内 `deny` 并可改用随会话 `read`。落盘工具图片与直接生成图片仍交原路径守卫终审；未新增任何 `allow`。
+  - 合并期整理：将两类图片白名单正则收口至 [src/shared/media-patterns.ts](../src/shared/media-patterns.ts) 作为钩子与终审守卫的单一真源，补齐纯词法单点段与连续斜杠折叠（保留根路径与 UNC 前缀），并同步更新离线与真机回归测试（[tests/managed-read-gate-hook.test.ts](../tests/managed-read-gate-hook.test.ts)、[tests/real-native-read-gate.test.ts](../tests/real-native-read-gate.test.ts)）。
+- **新增：补齐 Windows（`x64` / `arm64`）官方 `agy` CLI 一键安装支持**（[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)、[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/storage/atomic-fs.ts](../src/storage/atomic-fs.ts)、[src/index.ts](../src/index.ts)）：
+  - 对齐官方 `install.ps1`：`resolveAgyCliTarget()` 映射 `win32` 至 `windows_amd64` / `windows_arm64`（`agy.exe`），新增 `resolveDefaultAgyCliInstallDir()` 默认落盘到 `%LOCALAPPDATA%\agy\bin`（大小写不敏感匹配环境变量，避开带 Low 强制完整性标签的 `$DSH_HOME`）并与 `agyCliCandidates()` 自动发现路径一致。
+  - Windows 目标跳过 POSIX `X_OK` 与 `chmod`、拒绝非预期 `.zip` 归档，并复用 `renameWithRetry()` 吸收杀软扫描/短暂锁触发的 `EPERM`/`EBUSY`/`EACCES`；补充 Windows 目标解析、直连 `.exe` 流式校验落盘、重命名重试与实机 `windows_amd64`/`windows_arm64` manifest 校验用例（[tests/agy-cli-install.test.ts](../tests/agy-cli-install.test.ts)、[tests/core-and-storage.test.ts](../tests/core-and-storage.test.ts)）。
+- **契约基线：同步 `agy 1.6.3` 真实契约快照与文档基线**（[tests/contracts/fixtures/agy-contract-snapshot.json](../tests/contracts/fixtures/agy-contract-snapshot.json)、[tests/quota-probe-retry.test.ts](../tests/quota-probe-retry.test.ts)、[README.md](../README.md)、[docs/reference.md](reference.md)、[docs/claims.md](claims.md) #80）：
+  - 核验 `agy 1.6.1 → 1.6.3` 对 ACP 协议面、多账号文件凭据隔离与托管 `PreToolUse` 钩子零破坏性变更，同步基线快照至 `1.6.3`，并解除额度探针单测对快照采集时刻账号实时余量的硬编码依赖。
+- **验证**：`npm run check`（27 套件，364 passed / 4 skipped）、`npm run check:contract:live`（2/2 passed）与 `CI=true npm run check`（26 套件通过 / 1 跳过，362 passed / 6 skipped）全部通过；PR #37 在真实仓库工作区以 `claude-opus-5-5` medium 连续两次通过 `output.txt` 真机回归，均正常改用桥工具并完成回合。Windows 端安装链路为离线单测 + 实机官方 Windows manifest 验证，尚未在真实 Windows 宿主机实测。
 
 ## 2.4.8 · 2026-12-22（保护并发在途建连/恢复免被退位误杀并对齐冷启动超时与重试错误码）
 
