@@ -4,6 +4,16 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.5.0 · 2026-12-24（无破坏适配 DSH `v0.4.0-alpha.1`，同时兼容 DSH `0.3.x` 与 `0.4.x`）
+
+- **兼容：放宽宿主版本区间并升级开发期类型基线至 DSH `0.4.0-alpha.1` / `cordis@4.2.2-alpha.3`**（[package.json](../package.json)、[package-lock.json](../package-lock.json)、[README.md](../README.md)、[docs/reference.md](reference.md)）：
+  - `engines.dsh` 与 `@deepseek-ai/dsh-{llm,subprocess,typert-protocol}` `peerDependencies` 统一放宽至 `>=0.3.0-rc.1 <0.5.0-0`（`@deepseek-ai/cordis` 为 `>=4.2.0 <5.0.0-0`），确保同时支持 DSH `0.3.x` 与 `0.4.x`（含 `0.4.0-alpha.1`），无破坏性变更。
+  - `devDependencies` 升级至 `@deepseek-ai/dsh-*@0.4.0-alpha.1` 与 `@deepseek-ai/cordis@4.2.2-alpha.3`，编译期严格对齐 `EventOptions`、`dsh-llm@0.4.0-alpha.1` 新增字段与 `cordis` 关联服务契约。
+- **适配：客户端 `remote:*` / `remote.*` 关联服务双键自适应，移除静态关联键耦合**（[src/client/index.tsx](../src/client/index.tsx)、[src/client/remote.ts](../src/client/remote.ts)、[src/index.ts](../src/index.ts)、[src/remote/service.ts](../src/remote/service.ts)、[src/client/model-menu.tsx](../src/client/model-menu.tsx)）：
+  - `clientPlugin.inject` 收敛为稳定顶层服务键 `['slots', 'remote', 'theme', 'uiResponsive']`，不再硬编码 `remote.settings` 或 `remote:settings`。
+  - `readRemoteFace` 与新增的 `createSettingsRemoteFacade` 统一通过非抛出 `ctx.get()` 优先解析规范冒号键（`remote:antigravity` / `remote:settings`，DSH `0.4.x`，不依赖将在后续版本移除的 P19 点号过渡兼容），并在 DSH `0.3.x` 上无缝回退点号键（`remote.antigravity` / `remote.settings`），避免触碰未声明的 `ctx.remote.*` 属性。
+- **验证**：已用实机 DSH `0.3.0-rc.4` `evaluatePluginCompatibility` 与 `0.4.0-alpha.1` semver 校验双端放行；`npm run check`（27 套件，365 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，363 passed / 6 skipped）全部通过；已补充 `0.4.x` 冒号键 / `0.3.x` 点号键双路径与未注入属性保护回归测试（[tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts)、[tests/client-bundle.test.ts](../tests/client-bundle.test.ts)、[tests/client-remote-mount.test.ts](../tests/client-remote-mount.test.ts)、[tests/client-ui.test.ts](../tests/client-ui.test.ts)）。
+
 ## 2.4.10 · 2026-12-23（修复 Windows 官方 CLI 一键安装前端超时并新增实时下载进度条）
 
 - **修复：对齐前端 `installCli` RPC 超时上限并放宽 Windows Defender 重命名重试窗口**（[src/client/remote.ts](../src/client/remote.ts)、[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)）：
