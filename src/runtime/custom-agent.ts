@@ -9,11 +9,11 @@
  *   全部默认提示段与写/执行/搜索/子智能体内置工具，仅保留 `read_file` 用于 Issue #13 场景回读
  *   `agy` 无条件落盘的 MCP 工具图片（`brain/<sessionId>/.system_generated/steps/<N>/media_*`）；
  * - 同时通过同目录 `hooks.json` 挂载官方 `PreToolUse` hook（`matcher: "read_file|view_file|generate_image"`）。
- *   其中原生 `read_file`/`view_file` 由 `MANAGED_READ_GATE_HOOK_SCRIPT` 门控：目标落在当前会话自己的
- *   `brain/<conversationId>/` 目录内（`agy` 落盘的工具图片与原生生成的图片，插件可能放行）时输出
- *   `{"decision":"force_ask"}`，进入 ACP `session/request_permission` 交插件侧的路径守卫审决；
- *   其余原生读取直接输出 `{"decision":"deny", "reason": …}` 带内拒绝并指向随会话工具。原因见
- *   `docs/claims.md` #72：被插件拒绝的权限请求会让 `agy` 立即取消整轮，模型没有机会改用其它工具，
+ *   其中原生 `read_file`/`view_file` 由 `MANAGED_READ_GATE_HOOK_SCRIPT` 门控：目标是当前会话自己的
+ *   落盘工具图片或原生生成的图片（插件可能放行）时输出 `{"decision":"force_ask"}`，进入 ACP
+ *   `session/request_permission` 交插件侧的路径守卫审决；包括 brain 内截断文本输出在内的其余原生读取
+ *   直接输出 `{"decision":"deny", "reason": …}` 带内拒绝并指向随会话工具。原因见
+ *   `docs/claims.md` #72、#79：被插件拒绝的权限请求会让 `agy` 立即取消整轮，模型没有机会改用其它工具，
  *   而带内拒绝只让这一次调用失败。钩子不会放行任何原本要交插件裁决的请求。
  * - 结合 `agy 1.5.27+` 对“无静态权限资源工具”生效的 `PreToolUse` 修复，额外为 `dsh-bridge`
  *   残余的 3 个内置工具（`manage_task` / `list_resources` / `read_resource`）挂载显式
@@ -87,7 +87,7 @@ export const MANAGED_READ_GATE_BRIDGE_SERVER = 'dsh-tools'
  * - `MANAGED_READ_GATE_BRIDGE_SERVER`：deny 原因里指向的随会话工具。
  *
  * 脚本对 `agy` 载荷的读取保持宽容：认不出 `toolCall` 或路径参数时回落 `force_ask`（插件仍会按原逻辑拒绝）；
- * 认不出会话 id 时，任何 `brain/<id>/` 目录内的路径都交插件裁决，工作区路径照样 `deny`。
+ * 认不出会话 id 时，任何 `brain/<id>/` 内符合两种图片白名单形状的路径都交插件裁决，其余路径照样 `deny`。
  */
 export function buildManagedReadGateHookScript(): string {
   return String.raw`// dsh-bridge PreToolUse gate for native read_file / view_file (written by dsh-bundle-antigravity-acp).
@@ -97,8 +97,8 @@ export function buildManagedReadGateHookScript(): string {
 // read with a session tool. An in-band deny only fails that one call and hands the model a reason it can act on.
 //
 // Verdicts:
-// - the target is inside the current conversation's own brain/<conversationId>/ directory (offloaded or
-//   generated images the plugin may allow) -> force_ask: the plugin stays the only authority;
+// - the target has one of the two image shapes the plugin may allow inside the current conversation's own
+//   brain/<conversationId>/ directory -> force_ask: the plugin stays the only authority;
 // - any other native read -> deny, in-band, pointing at the session tool;
 // - anything that cannot be decided (unreadable stdin, unknown payload shape, internal error) -> force_ask,
 //   which is exactly what this hook did before.
@@ -115,6 +115,8 @@ const ID_FIELDS = ['conversationId', 'sessionId', 'session_id']
 const WIN_DRIVE_RE = /^[A-Za-z]:\//
 const WIN_DRIVE_OR_ABS_RE = /^(?:[A-Za-z]:\/|\/)/
 const CONTROL_CHARS_RE = /[\x00-\x1f]/
+const OFFLOADED_MEDIA_REL_RE = /^\.system_generated\/steps\/\d+\/media_\d+(?:_[0-9a-f]+)?\.(?:png|jpe?g|webp|gif)$/i
+const GENERATED_IMAGE_REL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.(?:png|jpe?g|webp|gif)$/i
 // agy aborts the hook after HOOK_TIMEOUT_MS and then fails open: decide well before that.
 const HOOK_TIMEOUT_MS = ${MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC * 1000}
 const STDIN_MARGIN_MS = ${MANAGED_READ_GATE_STDIN_MARGIN_MS}
@@ -170,6 +172,9 @@ function stripFileUrl(raw) {
 function posixOf(pathText) {
     return pathText.replace(/\\/g, '/')
 }
+function withoutSingleDotSegments(pathText) {
+    return posixOf(pathText).split('/').filter((segment) => segment !== '.').join('/')
+}
 /** Windows 盘符路径不区分大小写，其余原样比较。 */
 function pathKey(pathText) {
     return WIN_DRIVE_RE.test(pathText)
@@ -179,7 +184,7 @@ function pathKey(pathText) {
 /** 路径里所有 brain/<id>/ 段的 id，按出现顺序；id 后面必须还有路径段。按段扫描而不是用正则：相邻的 brain/x/brain/y/ 共用斜杠，正则会漏掉内层。 */
 function brainDirIdsOf(pathText) {
     const key = pathKey(pathText)
-    const segments = posixOf(pathText).split('/')
+    const segments = withoutSingleDotSegments(pathText).split('/')
     const ids = []
     for (let i = 0; i + 2 < segments.length; i += 1) {
         if (key(segments[i]) === 'brain' && segments[i + 1] !== '') ids.push(key(segments[i + 1]))
@@ -191,7 +196,7 @@ function hasDotDotSegment(pathText) {
     return posixOf(pathText).split('/').some((segment) => segment === '..')
 }
 function normalizeComparable(pathText, cwd) {
-    const posix = posixOf(pathText)
+    const posix = withoutSingleDotSegments(pathText)
     const isWin = WIN_DRIVE_RE.test(posix)
     let candidate = posix
     if (!isWin && !isAbsolute(pathText) && typeof cwd === 'string' && cwd !== '') {
@@ -222,13 +227,18 @@ function conversationIdsOf(input) {
     }
     return [...ids]
 }
+function isPluginReadableImageTail(tail) {
+    return OFFLOADED_MEDIA_REL_RE.test(tail)
+        || (GENERATED_IMAGE_REL_RE.test(tail) && !tail.includes('..'))
+}
 /**
- * 目标是否落在会话 brain 目录内。只看路径字符串：
+ * 目标是否符合插件可能放行的两类会话图片路径。只看路径字符串：
  * - 任何含控制字符或 .. 段的路径直接返回 false（带内 deny，与 media-path-guard.ts 契约一致）；
  * - 载荷提供权威 artifactDirectoryPath（hooks.proto）时优先按精确目录前缀匹配，消除工作区伪造 brain/<id>/ 误命中；
- * - 否则按原样与按 cwd 规范化两种拼法扫描 brain/<id>/ 段。ids 为空时任意会话目录都算，交插件按会话锁裁决。
+ * - 否则按原样与按 cwd 规范化两种拼法扫描 brain/<id>/ 段。ids 为空时任意会话目录都算，交插件按会话锁裁决；
+ * - brain 内 output.txt、transcript.jsonl 等非白名单文件不进入必然被拒的权限请求。
  */
-function insideConversationBrain(pathText, ids, cwd, artifactDir) {
+function isPluginReadableImage(pathText, ids, cwd, artifactDir) {
     if (CONTROL_CHARS_RE.test(pathText) || hasDotDotSegment(pathText)) return false
     if (typeof artifactDir === 'string' && artifactDir.trim() !== '') {
         const trimmedDir = artifactDir.trim()
@@ -239,9 +249,10 @@ function insideConversationBrain(pathText, ids, cwd, artifactDir) {
             const comparableTarget = isWin ? targetKey.toLowerCase() : targetKey
             const comparableDir = isWin ? dirKey.toLowerCase() : dirKey
             return comparableTarget.startsWith(comparableDir + '/')
+                && isPluginReadableImageTail(comparableTarget.slice(comparableDir.length + 1))
         }
     }
-    const candidates = [posixOf(pathText)]
+    const candidates = [withoutSingleDotSegments(pathText)]
     const base = isAbsolute(pathText)
         ? pathText
         : typeof cwd === 'string' && cwd !== ''
@@ -251,8 +262,11 @@ function insideConversationBrain(pathText, ids, cwd, artifactDir) {
     const key = pathKey(pathText)
     const known = ids.map((id) => key(id))
     for (const candidate of candidates) {
-        for (const id of brainDirIdsOf(candidate)) {
-            if (ids.length === 0 || known.includes(id)) return true
+        const segments = candidate.split('/')
+        for (let i = 0; i + 2 < segments.length; i += 1) {
+            if (key(segments[i]) !== 'brain' || segments[i + 1] === '') continue
+            if (ids.length > 0 && !known.includes(key(segments[i + 1]))) continue
+            if (isPluginReadableImageTail(segments.slice(i + 2).join('/'))) return true
         }
     }
     return false
@@ -283,7 +297,7 @@ function decide(raw) {
         : undefined
     for (const rawPath of paths) {
         const stripped = stripFileUrl(rawPath.trim())
-        if (stripped === undefined || !insideConversationBrain(stripped, ids, cwd, artifactDir)) return deny(toolName)
+        if (stripped === undefined || !isPluginReadableImage(stripped, ids, cwd, artifactDir)) return deny(toolName)
     }
     return ASK
 }
