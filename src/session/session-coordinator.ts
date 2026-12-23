@@ -5,7 +5,7 @@
  * 所有决策走同一个纯函数 `evaluateRecordContinuity`，结果显式分为四种：
  * - `reuse`：当前内存连接、账号与桥作用域均有效，直接增量发送（模型或思考档位变化时先原位 `session/set_config_option`，免重放）；
  * - `resume`：历史合法，走 `session/resume` 接回原 ACP 会话并同步当前模型/档位（免重放）；
- * - `reset-fresh`：账号切换 / 无工具切有工具 / 前缀压缩 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
+ * - `reset-fresh`：账号切换 / 无工具切有工具 / 前缀压缩 / 跨 provider 切回 / 异常中断 / 指纹升级 / 上轮失效会话清理后重试，
  *   丢弃旧映射并明确重开新会话（保留历史）；
  * - `unrecoverable`：系统提示变化、历史不合法或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
  */
@@ -22,6 +22,7 @@ import {
   coreSkeletonPrefixHash,
   developerMessageDigests,
   hasCompactionCheckpoint,
+  hasForeignSwitchbackAfterOutput,
   hasMatchingLateToolResults,
   hasMatchingTailOutputWithNewInput,
   incrementalMessages,
@@ -217,12 +218,21 @@ export function evaluateRecordContinuity(
       if (!exactSamePrefix && hasMatchingTailOutputWithNewInput(options.messages, record.outputHash)) {
         return { ok: false, kind: 'reset-fresh', reason: '历史注入消息已缩减或改写，按新会话继续（历史保留）' }
       }
+      if (!exactSamePrefix && hasForeignSwitchbackAfterOutput(options.messages, record.outputHash, options.provider)) {
+        return { ok: false, kind: 'reset-fresh', reason: '最近一条回复来自其它 provider，按新会话继续（历史保留）' }
+      }
       return { ok: false, kind: 'unrecoverable', reason: '没有严格追加的新输入' }
     }
     return { ok: false, kind: 'reset-fresh', reason: '历史前缀已变化（如触发上下文压缩），按新会话开始' }
   }
 
   const fresh = options.messages.slice(deltaStartIndex)
+  if (lastAssistantFromOtherProvider(fresh, options.provider)) {
+    // 跨 provider 切回（如 Gemini → DeepSeek 执行若干轮/工具调用 → 切回 Gemini）：
+    // 旧 ACP 会话从未见过外部 provider 的回复与工具交互，且即使上次被取消也不能复用旧句柄，
+    // 必须丢弃旧映射并保留完整历史冷重放，而不是拿外部工具结果去核对旧 outputHash 误判死。
+    return { ok: false, kind: 'reset-fresh', reason: '最近一条回复来自其它 provider，按新会话继续（历史保留）' }
+  }
   if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
     // 已结束的 prompt 无法再通过 MCP 续轮。先严格锚定本次已交付输出，
     // 不允许不匹配的结果落入下方「疑似异常中断」的宽松恢复分支。

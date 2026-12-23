@@ -3115,4 +3115,336 @@ describe('session continuity, persistence, fork & compaction', () => {
 
     await store.close()
   })
+
+  it('switch-back after foreign provider tool calls resets fresh instead of AGY_SESSION_UNRECOVERABLE while preserving orphan/rollback guards', async () => {
+    const sys = createSystemMessage('SYS')
+    const base: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'SYS',
+      messages: [],
+    }
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn 1 on gemini' }], source: { kind: 'user' } })
+    const agyA1 = createAssistantMessage({
+      content: [{ type: 'text', text: 'gemini reply 1' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn 2 on deepseek' }], source: { kind: 'user' } })
+    const foreignCallId = ToolCallId('call_00_deepseek_1')
+    const foreignCall = createAssistantMessage({
+      content: [{ type: 'tool-call', id: foreignCallId, name: 'pwsh', arguments: '{"command":"echo hi"}' }],
+      source: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    })
+    const foreignToolResult = createToolResultMessage({
+      callId: foreignCallId,
+      content: [{ type: 'text', text: 'hi from deepseek tool' }],
+      isError: false,
+    })
+    const foreignFinal = createAssistantMessage({
+      content: [{ type: 'text', text: 'deepseek finished edits' }],
+      source: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    })
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'back to gemini' }], source: { kind: 'user' } })
+
+    const sentTurn1 = [sys, u1]
+    const record = {
+      sessionId: 'acp-switchback-old',
+      cwd: '/work',
+      sentCount: sentTurn1.length,
+      sentHash: prefixHash(sentTurn1),
+      coreSentCount: coreMessages(sentTurn1).length,
+      coreSentHash: corePrefixHash(sentTurn1),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentTurn1),
+      sentDeveloperDigests: developerMessageDigests(sentTurn1),
+      outputHash: outputHash(agyA1.content),
+      route: routeFingerprint(base),
+      routeBase: routeBaseFingerprint(base),
+      routeSystem: routeSystemFingerprint(base),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      accountId: 'primary',
+      updatedAt: Date.now(),
+    }
+
+    // 1. Gemini → DeepSeek（含工具调用与结果）→ Gemini：走 reset-fresh（不得误判死为 unrecoverable）
+    const switchbackMessages = [sys, u1, agyA1, u2, foreignCall, foreignToolResult, foreignFinal, u3]
+    expect(
+      evaluateRecordContinuity(record, { ...base, messages: switchbackMessages }, '/work', 'primary'),
+    ).toMatchObject({ ok: false, kind: 'reset-fresh', reason: expect.stringContaining('其它 provider') })
+
+    // 2. 外部 provider 工具结果刚回包即切回 Gemini（尚未产出最终文本回复）同样安全 reset-fresh
+    expect(
+      evaluateRecordContinuity(
+        record,
+        { ...base, messages: [sys, u1, agyA1, u2, foreignCall, foreignToolResult] },
+        '/work',
+        'primary',
+      ),
+    ).toMatchObject({ ok: false, kind: 'reset-fresh' })
+
+    // 3. 上一轮 Gemini 被取消后切去其它 provider 再切回：不得静默复用旧会话而丢失外部回复
+    expect(
+      evaluateRecordContinuity(
+        { ...record, cancelled: true },
+        { ...base, messages: [sys, u1, u2, foreignFinal, u3] },
+        '/work',
+        'primary',
+      ),
+    ).toMatchObject({ ok: false, kind: 'reset-fresh' })
+
+    // 4. 历史注入缩减导致 messages.length <= sentCount（无 compact-checkpoint）+ 外部 provider 切回 → reset-fresh
+    const customInjected = createUserMessage({
+      content: [{ type: 'text', text: 'custom host block' }],
+      source: { kind: 'custom-host-block' } as never,
+    })
+    const sentWithCustom = [
+      sys,
+      customInjected,
+      customInjected,
+      customInjected,
+      customInjected,
+      customInjected,
+      customInjected,
+      u1,
+    ]
+    const shrunkRecord = {
+      ...record,
+      sentCount: sentWithCustom.length,
+      sentHash: prefixHash(sentWithCustom),
+      coreSentCount: coreMessages(sentWithCustom).length,
+      coreSentHash: corePrefixHash(sentWithCustom),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentWithCustom),
+    }
+    expect(
+      evaluateRecordContinuity(
+        shrunkRecord,
+        { ...base, messages: [sys, u1, agyA1, u2, foreignCall, foreignToolResult, foreignFinal, u3] },
+        '/work',
+        'primary',
+      ),
+    ).toMatchObject({ ok: false, kind: 'reset-fresh' })
+
+    // 5. 安全边界保持不变：
+    //    (a) 同 provider 孤儿工具结果仍报 unrecoverable
+    const orphanToolResult = createToolResultMessage({
+      callId: ToolCallId('orphan-call'),
+      content: [{ type: 'text', text: 'orphan' }],
+      isError: false,
+    })
+    expect(
+      evaluateRecordContinuity(record, { ...base, messages: [sys, u1, agyA1, orphanToolResult] }, '/work', 'primary'),
+    ).toMatchObject({ ok: false, kind: 'unrecoverable' })
+    //    (b) 无明确 provider 来源的助手 + 工具结果仍报 unrecoverable
+    const plainAssistant = {
+      ...foreignCall,
+      source: undefined,
+    } as unknown as RequestMessage
+    expect(
+      evaluateRecordContinuity(
+        record,
+        { ...base, messages: [sys, u1, agyA1, u2, plainAssistant, foreignToolResult, u3] },
+        '/work',
+        'primary',
+      ),
+    ).toMatchObject({ ok: false, kind: 'unrecoverable' })
+    //    (c) 重发完全相同的旧前缀（含前置外部回复）仍报 unrecoverable
+    const sentAfterForeign = [sys, u1, foreignFinal, u2]
+    const recordAfterForeign = {
+      ...record,
+      sentCount: sentAfterForeign.length,
+      sentHash: prefixHash(sentAfterForeign),
+      coreSentCount: coreMessages(sentAfterForeign).length,
+      coreSentHash: corePrefixHash(sentAfterForeign),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentAfterForeign),
+      outputHash: outputHash(agyA1.content),
+    }
+    expect(
+      evaluateRecordContinuity(recordAfterForeign, { ...base, messages: sentAfterForeign }, '/work', 'primary'),
+    ).toMatchObject({ ok: false, kind: 'unrecoverable' })
+    //    (d) 截断回退到更早轮次（不含最新 outputHash）仍报 unrecoverable
+    const sentTurn3 = [sys, u1, foreignFinal, u2, agyA1, u3]
+    const agyA3 = createAssistantMessage({
+      content: [{ type: 'text', text: 'gemini reply 3' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+    const recordTurn3 = {
+      ...record,
+      sentCount: sentTurn3.length,
+      sentHash: prefixHash(sentTurn3),
+      coreSentCount: coreMessages(sentTurn3).length,
+      coreSentHash: corePrefixHash(sentTurn3),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentTurn3),
+      outputHash: outputHash(agyA3.content),
+    }
+    expect(
+      evaluateRecordContinuity(recordTurn3, { ...base, messages: [sys, u1, foreignFinal, u2] }, '/work', 'primary'),
+    ).toMatchObject({ ok: false, kind: 'unrecoverable' })
+    //    (e) 系统提示变化仍报 unrecoverable
+    expect(
+      evaluateRecordContinuity(
+        record,
+        { ...base, system: 'CHANGED', messages: switchbackMessages },
+        '/work',
+        'primary',
+      ),
+    ).toMatchObject({ ok: false, kind: 'unrecoverable' })
+
+    // 6. 内存 live 与磁盘 entry 路径均走 reset-fresh 并落盘 resetPending: true；分叉子会话亦跳过过期父会话
+    for (const inMemory of [true, false]) {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-foreign-switchback-'))
+      dirs.push(dir)
+      const store = createFileSessionStore(dir)
+      store.set('sb::chat', record)
+      await store.flush()
+      const coord = new SessionCoordinator('/work', store)
+      if (inMemory) {
+        coord.registerResumed({
+          key: 'sb::chat',
+          entry: record,
+          link: { closed: false } as AgentLink,
+          usesTools: true,
+        })
+      }
+      const decision = await coord.decide({
+        key: 'sb::chat',
+        options: { ...base, messages: switchbackMessages },
+        hasPriorHistory: true,
+        lastAssistantForeign: true,
+        resumeEnabled: true,
+        hasValidBridgeScope: () => true,
+        currentAccountId: 'primary',
+      })
+      expect(decision).toMatchObject({ kind: 'reset-fresh' })
+      expect(coord.getLive('sb::chat')).toBeUndefined()
+      expect(await store.get('sb::chat')).toMatchObject({ sessionId: 'acp-switchback-old', resetPending: true })
+
+      // 分叉会话若父会话最近回复来自其它 provider，绝不 fork 过期父 ACP 会话
+      const childDecision = await coord.decide({
+        key: 'sb-child::chat',
+        parentKey: 'sb::chat',
+        isSeededSession: true,
+        options: { ...base, messages: switchbackMessages },
+        hasPriorHistory: true,
+        lastAssistantForeign: true,
+        resumeEnabled: true,
+        hasValidBridgeScope: () => true,
+        currentAccountId: 'primary',
+      })
+      expect(childDecision).toMatchObject({ kind: 'reset-fresh' })
+      await store.close()
+    }
+
+    // 7. 端到端适配器流：Turn 1 Gemini → Turn 2 DeepSeek（含工具）→ 重启后 Turn 3 Gemini 冷重放重建 → Turn 4 正常复用
+    const e2eDir = mkdtempSync(join(tmpdir(), 'agy-foreign-switchback-e2e-'))
+    dirs.push(e2eDir)
+    const mockOpts = configOptionsFor('gemini-4-neon', 'high')
+    let newSessionCalls = 0
+    let resumeSessionCalls = 0
+    const receivedPrompts: string[] = []
+    let activeHandlers: AgentLinkHandlers | undefined
+    const makeLink = () =>
+      ({
+        closed: false,
+        initializeResponse: { agentCapabilities: { promptCapabilities: { image: true } } },
+        setHandlers: (h: AgentLinkHandlers) => {
+          activeHandlers = h
+        },
+        supportsSystemPromptAppend: () => true,
+        supportsResumeSession: () => true,
+        supportsForkSession: () => false,
+        newSession: async () => {
+          newSessionCalls += 1
+          return { sessionId: `acp-sb-e2e-${newSessionCalls}`, configOptions: mockOpts }
+        },
+        resumeSession: async () => {
+          resumeSessionCalls += 1
+          return { configOptions: mockOpts }
+        },
+        setConfigOption: async () => ({ configOptions: mockOpts }),
+        setMode: async () => ({}),
+        closeSession: async () => undefined,
+        cancel: async () => undefined,
+        prompt: async (p: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+          const text = p.prompt.map((b) => b.text ?? '').join('\n')
+          receivedPrompts.push(text)
+          const reply = p.sessionId === 'acp-sb-e2e-1' ? 'gemini reply 1' : `gemini reply ${receivedPrompts.length}`
+          activeHandlers?.onSessionUpdate?.({
+            sessionId: p.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } },
+          })
+          return { stopReason: 'end_turn' as const }
+        },
+      }) as unknown as AgentLink
+
+    const sid = 'sess-sb-e2e' as GenerateOptions['sessionId']
+    const store1 = createFileSessionStore(e2eDir)
+    const adapter1 = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog: new CatalogStore({ cacheDir: e2eDir }),
+      sessionStore: store1,
+      getLink: async (h) => {
+        activeHandlers = h
+        return makeLink()
+      },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+    try {
+      for await (const _ of adapter1.stream({ ...base, sessionId: sid, messages: sentTurn1 })) {
+        /* consume */
+      }
+    } finally {
+      await adapter1.dispose()
+      await store1.close()
+    }
+    expect(newSessionCalls).toBe(1)
+
+    // 模拟重启后再切回 Gemini（中间 DeepSeek 执行了工具调用）
+    const store2 = createFileSessionStore(e2eDir)
+    const adapter2 = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog: new CatalogStore({ cacheDir: e2eDir }),
+      sessionStore: store2,
+      getLink: async (h) => {
+        activeHandlers = h
+        return makeLink()
+      },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+    })
+    try {
+      let finish3 = ''
+      for await (const c of adapter2.stream({ ...base, sessionId: sid, messages: switchbackMessages })) {
+        if (c.type === 'finish') finish3 = c.reason.kind
+      }
+      expect(finish3).toBe('stop')
+      expect(newSessionCalls).toBe(2)
+      expect(resumeSessionCalls).toBe(0)
+      expect(receivedPrompts[1]).toContain('hi from deepseek tool')
+      expect(receivedPrompts[1]).toContain('deepseek finished edits')
+      expect(receivedPrompts[1]).toContain('back to gemini')
+
+      // Turn 4 继续使用 Gemini：直接复用新会话 acp-sb-e2e-2（免重放）
+      const agyA3Reply = createAssistantMessage({
+        content: [{ type: 'text', text: 'gemini reply 2' }],
+        source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+      })
+      const u4 = createUserMessage({ content: [{ type: 'text', text: 'turn 4 follow-up' }], source: { kind: 'user' } })
+      let finish4 = ''
+      for await (const c of adapter2.stream({
+        ...base,
+        sessionId: sid,
+        messages: [...switchbackMessages, agyA3Reply, u4],
+      })) {
+        if (c.type === 'finish') finish4 = c.reason.kind
+      }
+      expect(finish4).toBe('stop')
+      expect(newSessionCalls).toBe(2)
+      expect(receivedPrompts[2]).toContain('turn 4 follow-up')
+      expect(receivedPrompts[2]).not.toContain('deepseek finished edits')
+    } finally {
+      await adapter2.dispose()
+      await store2.close()
+    }
+  })
 })
