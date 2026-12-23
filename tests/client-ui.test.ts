@@ -319,17 +319,39 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
       expect(mounted.container.textContent).not.toContain('Models within this group')
       expect(listAccountsCalls).toBeGreaterThanOrEqual(1)
 
-      // Host pushes live cli-install-progress over watchEvents -> AccountsTab updates busy notice immediately
+      // Host pushes structured cli-install-progress over watchEvents -> AccountsTab renders real-time progress bar
       expect(INSTALL_CLI_TIMEOUT_MS).toBeGreaterThan(AGY_CLI_INSTALL_TIMEOUT_MS + AGY_CLI_DOWNLOAD_TIMEOUT_MS)
       await React.act(async () => {
         pushEvent({
           kind: 'cli-install-progress',
           message: '下载 1.6.3… 120.5 MB / 318.0 MB (38%)',
+          installProgress: {
+            phase: 'downloading',
+            version: '1.6.3',
+            downloadedBytes: Math.round(120.5 * 1024 * 1024),
+            totalBytes: Math.round(318.0 * 1024 * 1024),
+            percent: 38,
+            bytesPerSecond: Math.round(1.8 * 1024 * 1024),
+          },
           timestamp: Date.now(),
         })
       })
       await mounted.flush(30)
-      expect(mounted.container.textContent).toContain('下载 1.6.3… 120.5 MB / 318.0 MB (38%)')
+      const progressCard = mounted.container.querySelector('[aria-label="官方 CLI 安装进度"]')
+      expect(progressCard).not.toBeNull()
+      const progressBar = progressCard?.querySelector('[role="progressbar"]')
+      expect(progressBar?.getAttribute('aria-valuenow')).toBe('38')
+      expect(progressCard?.textContent).toContain('正在下载官方 agy CLI 1.6.3')
+      expect(progressCard?.textContent).toContain('38%')
+      expect(progressCard?.textContent).toContain('120.5 MB / 318.0 MB')
+      expect(progressCard?.textContent).toContain('1.8 MB/s')
+
+      // Empty cli-install-progress clears the progress bar card cleanly
+      await React.act(async () => {
+        pushEvent({ kind: 'cli-install-progress', timestamp: Date.now() })
+      })
+      await mounted.flush(20)
+      expect(mounted.container.querySelector('[aria-label="官方 CLI 安装进度"]')).toBeNull()
 
       // Host pushes an auth-changed event over watchEvents stream -> AccountsTab refreshes immediately
       const beforeCalls = listAccountsCalls

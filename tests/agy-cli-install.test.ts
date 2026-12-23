@@ -374,13 +374,16 @@ describe('官方 CLI 一键安装', () => {
         return new Response('not found', { status: 404 })
       }) as typeof fetch
 
-      // 1. 首次安装 windows_amd64 -> agy.exe，并按节流上报下载进度阶段
+      // 1. 首次安装 windows_amd64 -> agy.exe，并按节流上报结构化进度阶段
       const stages: string[] = []
+      const progressPhases: Array<{ phase: string; percent?: number; downloadedBytes?: number; totalBytes?: number }> =
+        []
       const res1 = await installAgyCli({
         targetDir: dir,
         fetchImpl: fakeFetch,
         target: resolveAgyCliTarget({ platform: 'win32', arch: 'x64' }),
         onStage: (stage) => stages.push(stage),
+        onProgress: (progress) => progressPhases.push(progress),
       })
       expect(res1).toEqual({ installed: true, path: join(dir, 'agy.exe'), version: '1.6.3' })
       expect((await readFile(join(dir, 'agy.exe'))).equals(v1Exe)).toBe(true)
@@ -389,6 +392,18 @@ describe('官方 CLI 一键安装', () => {
       expect(stages.some((s) => s.includes('下载 1.6.3…') && s.includes('(100%)'))).toBe(true)
       expect(stages).toContain('校验安装包…')
       expect(stages).toContain('写入安装目录…')
+      expect(progressPhases[0]?.phase).toBe('manifest')
+      expect(
+        progressPhases.some(
+          (p) =>
+            p.phase === 'downloading' &&
+            p.downloadedBytes === v1Exe.byteLength &&
+            p.totalBytes === v1Exe.byteLength &&
+            p.percent === 100,
+        ),
+      ).toBe(true)
+      expect(progressPhases.some((p) => p.phase === 'verifying' && p.percent === 100)).toBe(true)
+      expect(progressPhases.at(-1)).toMatchObject({ phase: 'writing', percent: 100 })
 
       // 2. 已存在（即使在 POSIX 上写入的普通文件不带 +x）不设 force 直接跳过
       const skipped = await installAgyCli({

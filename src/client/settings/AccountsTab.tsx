@@ -8,6 +8,7 @@ import {
   CodeBlock,
   ConfirmButton,
   Notice,
+  QuotaProgressBar,
   Row,
   SecretInput,
   SettingsGroup,
@@ -17,7 +18,7 @@ import {
 } from 'dsh-provider-ui'
 import React from 'react'
 import { errorMessage } from '../../shared/guards.js'
-import type { AccountsResult, AccountView } from '../../shared/rpc-contract.js'
+import type { AccountsResult, AccountView, CliInstallProgress } from '../../shared/rpc-contract.js'
 import { useQuotaSnapshot } from '../hooks.js'
 import { createStaticTranslator, type TranslateFn } from '../i18n.js'
 import { QuotaDetails } from '../quota-view.js'
@@ -28,6 +29,70 @@ const SAFE_AUTH_ORIGINS = ['https://accounts.google.com/', 'https://antigravity.
 
 function isSafeAuthUrl(url: string | undefined): url is string {
   return typeof url === 'string' && SAFE_AUTH_ORIGINS.some((prefix) => url.startsWith(prefix))
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${Math.round(bytes)} B`
+}
+
+function formatInstallProgress(
+  progress: CliInstallProgress,
+  t: TranslateFn,
+): { label: string; valueText: string; subtitle?: string; percent: number | null } {
+  const sizePart =
+    progress.downloadedBytes !== undefined && progress.totalBytes !== undefined
+      ? `${formatByteSize(progress.downloadedBytes)} / ${formatByteSize(progress.totalBytes)}`
+      : progress.downloadedBytes !== undefined
+        ? formatByteSize(progress.downloadedBytes)
+        : undefined
+  const speedPart =
+    progress.bytesPerSecond !== undefined && progress.bytesPerSecond > 0
+      ? `${formatByteSize(progress.bytesPerSecond)}/s`
+      : undefined
+  const downloadSubtitle =
+    [sizePart, speedPart].filter((part): part is string => Boolean(part)).join(' · ') || undefined
+
+  if (progress.phase === 'manifest') {
+    return {
+      label: t('accounts.installStageManifest'),
+      valueText: t('accounts.installingCli'),
+      percent: null,
+    }
+  }
+  if (progress.phase === 'verifying') {
+    return {
+      label: t('accounts.installStageVerifying'),
+      valueText: '100%',
+      subtitle: sizePart,
+      percent: 100,
+    }
+  }
+  if (progress.phase === 'writing') {
+    return {
+      label: t('accounts.installStageWriting'),
+      valueText: '100%',
+      subtitle: sizePart,
+      percent: 100,
+    }
+  }
+  const label = progress.version
+    ? t('accounts.installStageDownloadingVersion', { version: progress.version })
+    : t('accounts.installStageDownloading')
+  const percent = progress.percent ?? null
+  const valueText =
+    percent !== null
+      ? `${Math.round(percent)}%`
+      : progress.downloadedBytes !== undefined
+        ? formatByteSize(progress.downloadedBytes)
+        : t('accounts.installingCli')
+  return {
+    label,
+    valueText,
+    subtitle: downloadSubtitle,
+    percent,
+  }
 }
 
 function AccountQuotaBlock({
@@ -83,6 +148,7 @@ export function AccountsTab({
   const [showRtImport, setShowRtImport] = React.useState(false)
   const [refreshTokenInput, setRefreshTokenInput] = React.useState('')
   const [installingCli, setInstallingCli] = React.useState(false)
+  const [installProgress, setInstallProgress] = React.useState<CliInstallProgress | null>(null)
   const aliveRef = React.useRef(true)
   const accountsReqRef = React.useRef(0)
   const pollInflightRef = React.useRef(false)
@@ -104,6 +170,7 @@ export function AccountsTab({
       } else if (next.auth.phase === 'failed') {
         setNotice({ kind: 'error', text: next.auth.message ?? t('accounts.loginFailed') })
       } else if (next.cliInstalled) {
+        setInstallProgress(null)
         setNotice((prev) => (prev?.kind === 'busy' ? null : prev))
       }
     },
@@ -134,8 +201,15 @@ export function AccountsTab({
   React.useEffect(() => {
     if (!active) return
     return api.subscribeHostEvents((event) => {
-      if (event.kind === 'cli-install-progress' && event.message) {
-        setNotice({ kind: 'busy', text: event.message })
+      if (event.kind === 'cli-install-progress') {
+        if (event.installProgress) {
+          setInstallProgress(event.installProgress)
+          setNotice((prev) => (prev?.kind === 'busy' || prev?.kind === 'error' ? null : prev))
+        } else if (event.message) {
+          setNotice({ kind: 'busy', text: event.message })
+        } else {
+          setInstallProgress(null)
+        }
         return
       }
       if (event.kind !== 'accounts-changed' && event.kind !== 'auth-changed') return
@@ -212,14 +286,19 @@ export function AccountsTab({
 
   const handleInstallCli = async () => {
     setInstallingCli(true)
-    setNotice({ kind: 'busy', text: t('accounts.installingCliNotice') })
+    setNotice(null)
+    setInstallProgress({ phase: 'manifest' })
     try {
       const outcome = await api.installCli()
       if (!aliveRef.current) return
+      setInstallProgress(null)
       setNotice({ kind: 'ok', text: outcome.message })
       await refresh()
     } catch (error) {
-      if (aliveRef.current) setNotice({ kind: 'error', text: errorMessage(error) })
+      if (aliveRef.current) {
+        setInstallProgress(null)
+        setNotice({ kind: 'error', text: errorMessage(error) })
+      }
     } finally {
       if (aliveRef.current) setInstallingCli(false)
     }
@@ -227,6 +306,8 @@ export function AccountsTab({
 
   const auth = state?.auth
   const authInFlight = auth?.phase === 'preparing' || auth?.phase === 'waiting' || auth?.phase === 'exchanging'
+  const cliInstallActive = installingCli || installProgress !== null
+  const installProgressView = installProgress ? formatInstallProgress(installProgress, t) : null
 
   return (
     <Stack gap="12px">
@@ -272,15 +353,27 @@ export function AccountsTab({
         </Button>
         {state && !state.cliInstalled ? (
           <Button
-            disabled={installingCli}
+            disabled={cliInstallActive}
             onClick={() => {
               void handleInstallCli()
             }}
           >
-            {installingCli ? t('accounts.installingCli') : t('accounts.installCli')}
+            {cliInstallActive ? t('accounts.installingCli') : t('accounts.installCli')}
           </Button>
         ) : null}
       </Row>
+
+      {installProgressView ? (
+        <Card aria-label={t('accounts.installCliProgress')}>
+          <QuotaProgressBar
+            label={installProgressView.label}
+            valueText={installProgressView.valueText}
+            subtitle={installProgressView.subtitle}
+            percent={installProgressView.percent}
+            tone="brand"
+          />
+        </Card>
+      ) : null}
 
       {showRtImport ? (
         <Card aria-label={t('accounts.importRtTitle')}>

@@ -152,6 +152,19 @@ export interface StorageStatsResult {
   message?: string
 }
 
+export const CLI_INSTALL_PHASES = ['manifest', 'downloading', 'verifying', 'writing'] as const
+
+export type CliInstallPhase = (typeof CLI_INSTALL_PHASES)[number]
+
+export interface CliInstallProgress {
+  phase: CliInstallPhase
+  version?: string
+  downloadedBytes?: number
+  totalBytes?: number
+  percent?: number
+  bytesPerSecond?: number
+}
+
 export const ANTIGRAVITY_EVENT_KINDS = [
   'accounts-changed',
   'auth-changed',
@@ -168,6 +181,7 @@ export interface AntigravityEvent {
   accountId?: string
   snapshot?: QuotaSnapshot
   message?: string
+  installProgress?: CliInstallProgress
   timestamp: number
 }
 
@@ -212,6 +226,7 @@ export interface AccountIdRequest {
 
 const QUOTA_ERROR_CODE_SET = new Set<string>(QUOTA_ERROR_CODES)
 const AUTH_PHASE_SET = new Set<string>(ACCOUNT_AUTH_PHASES)
+const CLI_INSTALL_PHASE_SET = new Set<string>(CLI_INSTALL_PHASES)
 const EVENT_KIND_SET = new Set<string>(ANTIGRAVITY_EVENT_KINDS)
 
 function strictCodec<T>(typeSymbol: string, parse: (value: unknown) => T): TypertCodec<T> {
@@ -502,6 +517,37 @@ export function parseStorageStatsResult(value: unknown): StorageStatsResult {
   }
 }
 
+function assertOptionalNonNegativeNumber(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new TypeError(`Invalid ${field}`)
+  }
+  return value
+}
+
+export function parseCliInstallProgress(value: unknown): CliInstallProgress {
+  if (!isRecord(value)) throw new TypeError('Invalid CliInstallProgress')
+  if (typeof value.phase !== 'string' || !CLI_INSTALL_PHASE_SET.has(value.phase)) {
+    throw new TypeError('Invalid CliInstallProgress.phase')
+  }
+  const version = assertOptionalString(value.version, 'CliInstallProgress.version')
+  const downloadedBytes = assertOptionalNonNegativeNumber(value.downloadedBytes, 'CliInstallProgress.downloadedBytes')
+  const totalBytes = assertOptionalNonNegativeNumber(value.totalBytes, 'CliInstallProgress.totalBytes')
+  const percent = assertOptionalNonNegativeNumber(value.percent, 'CliInstallProgress.percent')
+  if (percent !== undefined && percent > 100) {
+    throw new TypeError('Invalid CliInstallProgress.percent')
+  }
+  const bytesPerSecond = assertOptionalNonNegativeNumber(value.bytesPerSecond, 'CliInstallProgress.bytesPerSecond')
+  return {
+    phase: value.phase as CliInstallPhase,
+    ...(version === undefined ? {} : { version }),
+    ...(downloadedBytes === undefined ? {} : { downloadedBytes }),
+    ...(totalBytes === undefined ? {} : { totalBytes }),
+    ...(percent === undefined ? {} : { percent }),
+    ...(bytesPerSecond === undefined ? {} : { bytesPerSecond }),
+  }
+}
+
 export function parseAntigravityEvent(value: unknown): AntigravityEvent {
   if (!isRecord(value)) throw new TypeError('Invalid AntigravityEvent')
   if (typeof value.kind !== 'string' || !EVENT_KIND_SET.has(value.kind)) {
@@ -510,6 +556,8 @@ export function parseAntigravityEvent(value: unknown): AntigravityEvent {
   const accountId = assertOptionalString(value.accountId, 'AntigravityEvent.accountId')
   const snapshot = value.snapshot === undefined ? undefined : parseQuotaSnapshot(value.snapshot)
   const message = assertOptionalString(value.message, 'AntigravityEvent.message')
+  const installProgress =
+    value.installProgress === undefined ? undefined : parseCliInstallProgress(value.installProgress)
   if (typeof value.timestamp !== 'number' || !Number.isFinite(value.timestamp)) {
     throw new TypeError('Invalid AntigravityEvent.timestamp')
   }
@@ -518,6 +566,7 @@ export function parseAntigravityEvent(value: unknown): AntigravityEvent {
     ...(accountId === undefined ? {} : { accountId }),
     ...(snapshot === undefined ? {} : { snapshot }),
     ...(message === undefined ? {} : { message }),
+    ...(installProgress === undefined ? {} : { installProgress }),
     timestamp: value.timestamp,
   }
 }

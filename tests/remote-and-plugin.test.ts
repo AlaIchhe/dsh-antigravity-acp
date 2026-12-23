@@ -664,30 +664,63 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-ev-'))
     dirs.push(baseDir)
     const accounts = new AccountsManager({ baseDir })
+    let finishInstall!: () => void
+    const installGate = new Promise<void>((resolve) => {
+      finishInstall = resolve
+    })
     const svc = new AntigravityRemoteService(new Context(), {
       accounts,
       listModels: async () => ({ status: 'ok', models: [] }),
-      installCli: async (onStage) => {
-        onStage?.('下载 1.6.3… 12.0 MB / 318.0 MB (4%)')
+      installCli: async (onProgress) => {
+        onProgress?.(
+          {
+            phase: 'downloading',
+            version: '1.6.3',
+            downloadedBytes: 12_582_912,
+            totalBytes: 333_447_168,
+            percent: 4,
+            bytesPerSecond: 1_572_864,
+          },
+          '下载 1.6.3… 12.0 MB / 318.0 MB (4%)',
+        )
+        await installGate
         return { installed: true, message: 'ok' }
       },
     })
 
     const ac = new AbortController()
-    const received: Array<{ kind: string; accountId?: string; message?: string }> = []
+    const received: Array<{ kind: string; accountId?: string; message?: string; percent?: number }> = []
     const reader = (async () => {
       for await (const ev of svc.watchEvents(ac.signal)) {
-        received.push({ kind: ev.kind, accountId: ev.accountId, message: ev.message })
+        received.push({
+          kind: ev.kind,
+          accountId: ev.accountId,
+          message: ev.message,
+          percent: ev.installProgress?.percent,
+        })
         if (received.length >= 3) ac.abort()
       }
     })()
 
     await new Promise((r) => setTimeout(r, 15))
     svc.emitEvent({ kind: 'auth-changed', accountId: 'acc-1', timestamp: Date.now() })
-    await svc.installCli()
+    const installTask = svc.installCli()
+    await new Promise((r) => setTimeout(r, 15))
+
+    // 中途重连的新订阅者应立即回放当前下载进度快照
+    const lateAc = new AbortController()
+    let replayedPercent: number | undefined
+    for await (const ev of svc.watchEvents(lateAc.signal)) {
+      replayedPercent = ev.installProgress?.percent
+      lateAc.abort()
+    }
+    expect(replayedPercent).toBe(4)
+
+    finishInstall()
+    await installTask
     await reader
     expect(received.some((e) => e.kind === 'auth-changed' && e.accountId === 'acc-1')).toBe(true)
-    expect(received.some((e) => e.kind === 'cli-install-progress' && e.message?.includes('12.0 MB'))).toBe(true)
+    expect(received.some((e) => e.kind === 'cli-install-progress' && e.percent === 4)).toBe(true)
     expect(received.some((e) => e.kind === 'accounts-changed')).toBe(true)
     await accounts.dispose()
   })

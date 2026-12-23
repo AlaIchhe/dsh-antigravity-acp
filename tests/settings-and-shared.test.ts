@@ -200,16 +200,46 @@ describe('v1.0 settings schema & shared contracts', () => {
       parseAntigravityEvent({
         kind: 'cli-install-progress',
         message: '下载 1.6.3… 48.0 MB / 318.0 MB (15%)',
+        installProgress: {
+          phase: 'downloading',
+          version: '1.6.3',
+          downloadedBytes: 50_331_648,
+          totalBytes: 333_447_168,
+          percent: 15,
+          bytesPerSecond: 1_887_436,
+        },
         timestamp: 200,
       }),
     ).toEqual({
       kind: 'cli-install-progress',
       message: '下载 1.6.3… 48.0 MB / 318.0 MB (15%)',
+      installProgress: {
+        phase: 'downloading',
+        version: '1.6.3',
+        downloadedBytes: 50_331_648,
+        totalBytes: 333_447_168,
+        percent: 15,
+        bytesPerSecond: 1_887_436,
+      },
       timestamp: 200,
     })
     expect(() => parseAntigravityEvent({ kind: 'cli-install-progress', message: 123, timestamp: 200 })).toThrow(
       TypeError,
     )
+    expect(() =>
+      parseAntigravityEvent({
+        kind: 'cli-install-progress',
+        installProgress: { phase: 'downloading', percent: 101 },
+        timestamp: 200,
+      }),
+    ).toThrow(TypeError)
+    expect(() =>
+      parseAntigravityEvent({
+        kind: 'cli-install-progress',
+        installProgress: { phase: 'bogus' },
+        timestamp: 200,
+      }),
+    ).toThrow(TypeError)
     expect(() => parseAntigravityEvent({ kind: 'unknown', timestamp: 100 })).toThrow(TypeError)
     expect(parseMaintainStorageRequest({ action: 'compact' })).toEqual({ action: 'compact' })
     expect(parseMaintainStorageRequest({ action: 'clean-old' })).toEqual({ action: 'clean-old' })

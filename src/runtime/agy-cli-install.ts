@@ -32,6 +32,7 @@ import { join, posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import type { Gunzip } from 'node:zlib'
 import { createGunzip, gunzip as gunzipCallback } from 'node:zlib'
+import type { CliInstallProgress } from '../shared/rpc-contract.js'
 import { renameWithRetry } from '../storage/atomic-fs.js'
 
 const gunzipAsync = promisify(gunzipCallback)
@@ -234,6 +235,8 @@ export interface AgyCliInstallOptions {
   downloadTimeoutMs?: number
   /** 进度回调：`stage` 是给用户看的短句。 */
   onStage?: (stage: string) => void
+  /** 结构化进度回调（供设置页进度条展示阶段、已下载/总字节、百分比与实时速率）。 */
+  onProgress?: (progress: CliInstallProgress, stage: string) => void
   /** 已存在的二进制探测（默认读文件可执行性）。 */
   exists?: (path: string) => Promise<boolean>
   /** `.tar.gz` 解压输出字节上限（默认 {@link MAX_BINARY_UNCOMPRESSED_BYTES}，测试可覆写）。 */
@@ -711,32 +714,67 @@ async function writeBufferFully(handle: FileHandle, data: Buffer): Promise<void>
   }
 }
 
-const DOWNLOAD_PROGRESS_THROTTLE_MS = 800
+const DOWNLOAD_PROGRESS_THROTTLE_MS = 500
 
 function formatDownloadMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function createDownloadStageReporter(
+function createDownloadProgressReporter(
   version: string,
   totalBytes: number | undefined,
-  onStage: ((stage: string) => void) | undefined,
-): (chunkBytes: number) => void {
-  if (!onStage) return () => undefined
+  emitProgress: (progress: CliInstallProgress, stage: string) => void,
+  hasListeners: boolean,
+): {
+  reportChunk(chunkBytes: number): void
+  getDownloadedBytes(): number
+} {
   let downloaded = 0
-  let lastReportedAt = 0
-  return (chunkBytes: number) => {
-    downloaded += chunkBytes
-    const now = Date.now()
-    const isComplete = totalBytes !== undefined && downloaded >= totalBytes
-    if (!isComplete && lastReportedAt !== 0 && now - lastReportedAt < DOWNLOAD_PROGRESS_THROTTLE_MS) return
-    lastReportedAt = now
-    if (totalBytes !== undefined && totalBytes > 0) {
-      const pct = Math.min(100, Math.round((downloaded / totalBytes) * 100))
-      onStage(`下载 ${version}… ${formatDownloadMb(downloaded)} / ${formatDownloadMb(totalBytes)} (${pct}%)`)
-    } else {
-      onStage(`下载 ${version}… ${formatDownloadMb(downloaded)}`)
+  if (!hasListeners) {
+    return {
+      reportChunk(chunkBytes: number) {
+        downloaded += chunkBytes
+      },
+      getDownloadedBytes: () => downloaded,
     }
+  }
+  const startedAt = Date.now()
+  let lastReportedAt = 0
+  return {
+    reportChunk(chunkBytes: number) {
+      downloaded += chunkBytes
+      const now = Date.now()
+      const isComplete = totalBytes !== undefined && downloaded >= totalBytes
+      if (!isComplete && lastReportedAt !== 0 && now - lastReportedAt < DOWNLOAD_PROGRESS_THROTTLE_MS) return
+      lastReportedAt = now
+      const elapsedMs = now - startedAt
+      const bytesPerSecond = elapsedMs >= 200 ? Math.round((downloaded * 1000) / elapsedMs) : undefined
+      if (totalBytes !== undefined && totalBytes > 0) {
+        const percent = Math.min(100, Math.round((downloaded / totalBytes) * 100))
+        emitProgress(
+          {
+            phase: 'downloading',
+            version,
+            downloadedBytes: downloaded,
+            totalBytes,
+            percent,
+            ...(bytesPerSecond !== undefined ? { bytesPerSecond } : {}),
+          },
+          `下载 ${version}… ${formatDownloadMb(downloaded)} / ${formatDownloadMb(totalBytes)} (${percent}%)`,
+        )
+      } else {
+        emitProgress(
+          {
+            phase: 'downloading',
+            version,
+            downloadedBytes: downloaded,
+            ...(bytesPerSecond !== undefined ? { bytesPerSecond } : {}),
+          },
+          `下载 ${version}… ${formatDownloadMb(downloaded)}`,
+        )
+      }
+    },
+    getDownloadedBytes: () => downloaded,
   }
 }
 
@@ -845,10 +883,15 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
     return { installed: false, path: destination, version: 'unknown' }
   }
 
-  options.onStage?.('读取官方发布信息…')
+  const emitProgress = (progress: CliInstallProgress, stage: string): void => {
+    options.onStage?.(stage)
+    options.onProgress?.(progress, stage)
+  }
+
+  emitProgress({ phase: 'manifest' }, '读取官方发布信息…')
   const manifest = await fetchManifest(options, target)
 
-  options.onStage?.(`下载 ${manifest.version}…`)
+  emitProgress({ phase: 'downloading', version: manifest.version, downloadedBytes: 0 }, `下载 ${manifest.version}…`)
   const downloadUrl = assertAgyCliUrl(manifest.url)
   const idleTimeoutMs = options.timeoutMs ?? AGY_CLI_INSTALL_TIMEOUT_MS
   const totalTimeoutMs = options.downloadTimeoutMs ?? Math.max(AGY_CLI_DOWNLOAD_TIMEOUT_MS, idleTimeoutMs)
@@ -876,7 +919,18 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
     throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（${declared} 字节）`)
   }
   const totalBytes = Number.isSafeInteger(declared) && declared > 0 ? declared : undefined
-  const reportDownloadChunk = createDownloadStageReporter(manifest.version, totalBytes, options.onStage)
+  if (totalBytes !== undefined) {
+    emitProgress(
+      { phase: 'downloading', version: manifest.version, downloadedBytes: 0, totalBytes, percent: 0 },
+      `下载 ${manifest.version}… 0.0 MB / ${formatDownloadMb(totalBytes)} (0%)`,
+    )
+  }
+  const progressReporter = createDownloadProgressReporter(
+    manifest.version,
+    totalBytes,
+    emitProgress,
+    options.onStage !== undefined || options.onProgress !== undefined,
+  )
 
   const isTarGz = /\.tar\.gz(\?|$)/i.test(manifest.url)
   if (/\.zip(\?|$)/i.test(manifest.url)) {
@@ -960,7 +1014,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
           signal: watchdog.signal,
           onChunk: () => watchdog.touch(),
         })) {
-          reportDownloadChunk(chunk.byteLength)
+          progressReporter.reportChunk(chunk.byteLength)
           hash.update(chunk)
           if (limitError) throw limitError
           if (!extractError && !gunzip.destroyed) {
@@ -982,7 +1036,17 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
 
       if (limitError) throw limitError
 
-      options.onStage?.('校验安装包…')
+      const downloadedBytes = progressReporter.getDownloadedBytes()
+      emitProgress(
+        {
+          phase: 'verifying',
+          version: manifest.version,
+          downloadedBytes,
+          ...(totalBytes !== undefined ? { totalBytes } : {}),
+          percent: 100,
+        },
+        '校验安装包…',
+      )
       const digest = hash.digest('hex')
       if (digest !== manifest.sha512) {
         throw new AgyCliInstallError(
@@ -1011,11 +1075,21 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
         signal: watchdog.signal,
         onChunk: () => watchdog.touch(),
       })) {
-        reportDownloadChunk(chunk.byteLength)
+        progressReporter.reportChunk(chunk.byteLength)
         hash.update(chunk)
         await writeBufferFully(out, chunk)
       }
-      options.onStage?.('校验安装包…')
+      const downloadedBytes = progressReporter.getDownloadedBytes()
+      emitProgress(
+        {
+          phase: 'verifying',
+          version: manifest.version,
+          downloadedBytes,
+          ...(totalBytes !== undefined ? { totalBytes } : {}),
+          percent: 100,
+        },
+        '校验安装包…',
+      )
       const digest = hash.digest('hex')
       if (digest !== manifest.sha512) {
         throw new AgyCliInstallError(
@@ -1025,7 +1099,17 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       }
     }
 
-    options.onStage?.('写入安装目录…')
+    const finalBytes = progressReporter.getDownloadedBytes()
+    emitProgress(
+      {
+        phase: 'writing',
+        version: manifest.version,
+        downloadedBytes: finalBytes,
+        ...(totalBytes !== undefined ? { totalBytes } : {}),
+        percent: 100,
+      },
+      '写入安装目录…',
+    )
     try {
       const out = await openTempFile()
       await out.sync()

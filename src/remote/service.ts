@@ -18,6 +18,7 @@ import {
   type AccountsResult,
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   type AntigravityEvent,
+  type CliInstallProgress,
   type ImportRefreshTokenRequest,
   type InstallCliResult,
   type ListModelsRequest,
@@ -115,7 +116,7 @@ export function registerAntigravityRemote(ctx: Context): void {
 export interface AntigravityRemoteOptions {
   accounts: AccountsManager
   listModels: (force: boolean) => Promise<ModelsResult>
-  installCli: (onStage?: (stage: string) => void) => Promise<InstallCliResult>
+  installCli: (onProgress?: (progress: CliInstallProgress, stage: string) => void) => Promise<InstallCliResult>
   resolveCli?: () => { run: CliRun; cliPath: string } | undefined
   /** 从活跃 ACP `session/new` 的 `_meta.antigravity.tier.name` 补齐 `agy usage --json` 缺失的套餐名。 */
   readPlanName?: (accountId: string) => string | undefined
@@ -136,6 +137,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
   private readonly _eventListeners = new Set<(event: AntigravityEvent) => void>()
   private readonly _disposeController = new AbortController()
   private _installInflight: Promise<InstallCliResult> | undefined
+  private _lastInstallProgressEvent: AntigravityEvent | undefined
   private readonly _options: AntigravityRemoteOptions
 
   constructor(ctx: Context, options: AntigravityRemoteOptions) {
@@ -213,6 +215,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
     }
 
     this._eventListeners.add(push)
+    if (this._lastInstallProgressEvent) {
+      push(this._lastInstallProgressEvent)
+    }
     lifecycleSignal.addEventListener('abort', onAbort, { once: true })
     try {
       while (!lifecycleSignal.aborted) {
@@ -286,19 +291,36 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   async installCli(): Promise<InstallCliResult> {
     if (this._installInflight) return this._installInflight
-    const run = this._options.installCli((stage) => {
-      this.emitEvent({ kind: 'cli-install-progress', message: stage, timestamp: Date.now() })
+    const run = this._options.installCli((progress, stage) => {
+      const event: AntigravityEvent = {
+        kind: 'cli-install-progress',
+        message: stage,
+        installProgress: progress,
+        timestamp: Date.now(),
+      }
+      this._lastInstallProgressEvent = event
+      this.emitEvent(event)
     })
     this._installInflight = run
+    let installed = false
     try {
       const result = await run
+      installed = result.installed
       if (result.installed) {
+        this._lastInstallProgressEvent = undefined
         this.emitEvent({ kind: 'accounts-changed', timestamp: Date.now() })
         this.emitEvent({ kind: 'models-changed', timestamp: Date.now() })
       }
       return result
     } finally {
-      if (this._installInflight === run) this._installInflight = undefined
+      if (this._installInflight === run) {
+        this._installInflight = undefined
+        const hadProgress = this._lastInstallProgressEvent !== undefined
+        this._lastInstallProgressEvent = undefined
+        if (!installed && hadProgress) {
+          this.emitEvent({ kind: 'cli-install-progress', timestamp: Date.now() })
+        }
+      }
     }
   }
 
