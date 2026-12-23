@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 未发布 · 2026-12-23（原生回读落盘文本不再终止整轮）
+
+- **修复：收窄原生读取的 `force_ask` 范围到插件实际可能放行的两类会话图片**（[src/runtime/custom-agent.ts](../src/runtime/custom-agent.ts)、[docs/claims.md](claims.md) #79）：agy 将长 MCP 文本结果落盘为 `brain/<sessionId>/.system_generated/steps/<N>/output.txt` 后，模型若用原生 `read_file` 回读，不再进入必然被拒并取消整轮的权限请求，而是收到带内 `deny` 并可改用随会话 `read`。落盘工具图片与直接生成图片仍交原路径守卫终审；未新增任何 `allow`。
+- **测试**：离线覆盖 output.txt、transcript、权威 artifact 目录、`file://`、单点路径段与两类图片正例；真机用例绑定本次 ACP 会话、实际落盘 URI、随机夹具内容与唯一工具调用，排除并行或跨 prompt 的误通过。
+- **验证**：`npm run check`（27 套件，361 passed / 4 skipped）；`claude-opus-5-5` medium 在 `/home/liaojie/my_os/dsh-plugins` 连续两次通过 output.txt 真机回归，均正常改用桥工具并完成回合。
+
 ## 2.4.8 · 2026-12-22（保护并发在途建连/恢复免被退位误杀并对齐冷启动超时与重试错误码）
 
 - **修复：补齐建连/恢复/分叉期链路引用计数，消除并发退位误杀在途 `session/resume`**（[src/session/session-lifecycle.ts](../src/session/session-lifecycle.ts)、[src/session/adapter.ts](../src/session/adapter.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)、[docs/claims.md](claims.md) #78）：
