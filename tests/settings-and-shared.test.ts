@@ -196,6 +196,20 @@ describe('v1.0 settings schema & shared contracts', () => {
       accountId: 'acc-1',
       timestamp: 100,
     })
+    expect(
+      parseAntigravityEvent({
+        kind: 'cli-install-progress',
+        message: '下载 1.6.3… 48.0 MB / 318.0 MB (15%)',
+        timestamp: 200,
+      }),
+    ).toEqual({
+      kind: 'cli-install-progress',
+      message: '下载 1.6.3… 48.0 MB / 318.0 MB (15%)',
+      timestamp: 200,
+    })
+    expect(() => parseAntigravityEvent({ kind: 'cli-install-progress', message: 123, timestamp: 200 })).toThrow(
+      TypeError,
+    )
     expect(() => parseAntigravityEvent({ kind: 'unknown', timestamp: 100 })).toThrow(TypeError)
     expect(parseMaintainStorageRequest({ action: 'compact' })).toEqual({ action: 'compact' })
     expect(parseMaintainStorageRequest({ action: 'clean-old' })).toEqual({ action: 'clean-old' })

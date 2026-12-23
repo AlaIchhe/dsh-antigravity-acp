@@ -10,8 +10,9 @@ import { describe, expect, it } from 'vitest'
 import { CLIENT_LOCALE_EN, CLIENT_LOCALE_ZH, createStaticTranslator } from '../src/client/i18n.js'
 import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from '../src/client/model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from '../src/client/quota-view.js'
-import { type ClientContextLike, createAntigravityClientApi } from '../src/client/remote.js'
+import { type ClientContextLike, createAntigravityClientApi, INSTALL_CLI_TIMEOUT_MS } from '../src/client/remote.js'
 import { AntigravitySettingsCard } from '../src/client/settings/SettingsCard.js'
+import { AGY_CLI_DOWNLOAD_TIMEOUT_MS, AGY_CLI_INSTALL_TIMEOUT_MS } from '../src/runtime/agy-cli-install.js'
 import {
   type AccountsResult,
   type AntigravityEvent,
@@ -317,6 +318,18 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
       expect(mounted.container.textContent).not.toContain('套餐额度')
       expect(mounted.container.textContent).not.toContain('Models within this group')
       expect(listAccountsCalls).toBeGreaterThanOrEqual(1)
+
+      // Host pushes live cli-install-progress over watchEvents -> AccountsTab updates busy notice immediately
+      expect(INSTALL_CLI_TIMEOUT_MS).toBeGreaterThan(AGY_CLI_INSTALL_TIMEOUT_MS + AGY_CLI_DOWNLOAD_TIMEOUT_MS)
+      await React.act(async () => {
+        pushEvent({
+          kind: 'cli-install-progress',
+          message: '下载 1.6.3… 120.5 MB / 318.0 MB (38%)',
+          timestamp: Date.now(),
+        })
+      })
+      await mounted.flush(30)
+      expect(mounted.container.textContent).toContain('下载 1.6.3… 120.5 MB / 318.0 MB (38%)')
 
       // Host pushes an auth-changed event over watchEvents stream -> AccountsTab refreshes immediately
       const beforeCalls = listAccountsCalls

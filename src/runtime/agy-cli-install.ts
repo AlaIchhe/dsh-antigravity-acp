@@ -711,6 +711,35 @@ async function writeBufferFully(handle: FileHandle, data: Buffer): Promise<void>
   }
 }
 
+const DOWNLOAD_PROGRESS_THROTTLE_MS = 800
+
+function formatDownloadMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function createDownloadStageReporter(
+  version: string,
+  totalBytes: number | undefined,
+  onStage: ((stage: string) => void) | undefined,
+): (chunkBytes: number) => void {
+  if (!onStage) return () => undefined
+  let downloaded = 0
+  let lastReportedAt = 0
+  return (chunkBytes: number) => {
+    downloaded += chunkBytes
+    const now = Date.now()
+    const isComplete = totalBytes !== undefined && downloaded >= totalBytes
+    if (!isComplete && lastReportedAt !== 0 && now - lastReportedAt < DOWNLOAD_PROGRESS_THROTTLE_MS) return
+    lastReportedAt = now
+    if (totalBytes !== undefined && totalBytes > 0) {
+      const pct = Math.min(100, Math.round((downloaded / totalBytes) * 100))
+      onStage(`下载 ${version}… ${formatDownloadMb(downloaded)} / ${formatDownloadMb(totalBytes)} (${pct}%)`)
+    } else {
+      onStage(`下载 ${version}… ${formatDownloadMb(downloaded)}`)
+    }
+  }
+}
+
 async function* readResponseChunks(
   response: Response,
   maxBytes: number,
@@ -846,6 +875,8 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
     await response.body?.cancel().catch(() => undefined)
     throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（${declared} 字节）`)
   }
+  const totalBytes = Number.isSafeInteger(declared) && declared > 0 ? declared : undefined
+  const reportDownloadChunk = createDownloadStageReporter(manifest.version, totalBytes, options.onStage)
 
   const isTarGz = /\.tar\.gz(\?|$)/i.test(manifest.url)
   if (/\.zip(\?|$)/i.test(manifest.url)) {
@@ -929,6 +960,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
           signal: watchdog.signal,
           onChunk: () => watchdog.touch(),
         })) {
+          reportDownloadChunk(chunk.byteLength)
           hash.update(chunk)
           if (limitError) throw limitError
           if (!extractError && !gunzip.destroyed) {
@@ -979,6 +1011,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
         signal: watchdog.signal,
         onChunk: () => watchdog.touch(),
       })) {
+        reportDownloadChunk(chunk.byteLength)
         hash.update(chunk)
         await writeBufferFully(out, chunk)
       }
@@ -1002,8 +1035,8 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       }
       await renameWithRetry(temporary, destination, {
         platform: isWindowsTarget ? 'win32' : process.platform,
-        retries: 6,
-        baseDelayMs: 100,
+        retries: 10,
+        baseDelayMs: 250,
       })
       ownsTemp = false
     } catch (error) {

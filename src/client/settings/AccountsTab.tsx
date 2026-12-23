@@ -103,6 +103,8 @@ export function AccountsTab({
         api.notifyAccountChanged({ invalidate: true })
       } else if (next.auth.phase === 'failed') {
         setNotice({ kind: 'error', text: next.auth.message ?? t('accounts.loginFailed') })
+      } else if (next.cliInstalled) {
+        setNotice((prev) => (prev?.kind === 'busy' ? null : prev))
       }
     },
     [api, t],
@@ -128,10 +130,14 @@ export function AccountsTab({
     void refresh()
   }, [active, refresh])
 
-  // 订阅 Host `watchEvents` 实时推送，登录完成或账号变更时立即拉取最新快照。
+  // 订阅 Host `watchEvents` 实时推送，登录完成、账号变更或 CLI 安装阶段推进时立即同步 UI。
   React.useEffect(() => {
     if (!active) return
     return api.subscribeHostEvents((event) => {
+      if (event.kind === 'cli-install-progress' && event.message) {
+        setNotice({ kind: 'busy', text: event.message })
+        return
+      }
       if (event.kind !== 'accounts-changed' && event.kind !== 'auth-changed') return
       const reqId = ++accountsReqRef.current
       void api.listAccounts().then(

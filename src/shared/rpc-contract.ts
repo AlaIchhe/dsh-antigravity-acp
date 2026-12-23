@@ -158,6 +158,7 @@ export const ANTIGRAVITY_EVENT_KINDS = [
   'quota-invalidated',
   'quota-updated',
   'models-changed',
+  'cli-install-progress',
 ] as const
 
 export type AntigravityEventKind = (typeof ANTIGRAVITY_EVENT_KINDS)[number]
@@ -166,6 +167,7 @@ export interface AntigravityEvent {
   kind: AntigravityEventKind
   accountId?: string
   snapshot?: QuotaSnapshot
+  message?: string
   timestamp: number
 }
 
@@ -507,6 +509,7 @@ export function parseAntigravityEvent(value: unknown): AntigravityEvent {
   }
   const accountId = assertOptionalString(value.accountId, 'AntigravityEvent.accountId')
   const snapshot = value.snapshot === undefined ? undefined : parseQuotaSnapshot(value.snapshot)
+  const message = assertOptionalString(value.message, 'AntigravityEvent.message')
   if (typeof value.timestamp !== 'number' || !Number.isFinite(value.timestamp)) {
     throw new TypeError('Invalid AntigravityEvent.timestamp')
   }
@@ -514,6 +517,7 @@ export function parseAntigravityEvent(value: unknown): AntigravityEvent {
     kind: value.kind as AntigravityEventKind,
     ...(accountId === undefined ? {} : { accountId }),
     ...(snapshot === undefined ? {} : { snapshot }),
+    ...(message === undefined ? {} : { message }),
     timestamp: value.timestamp,
   }
 }

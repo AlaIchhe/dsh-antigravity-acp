@@ -299,12 +299,13 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         }
       }
     },
-    installCli: async () => {
+    installCli: async (onStage) => {
       const existing = findCli()
       if (existing) return { installed: false, message: `官方 CLI 已存在：${existing}` }
       const outcome = await installAgyCli({
         targetDir: resolveDefaultAgyCliInstallDir(),
         fetchImpl: pluginFetch as unknown as typeof fetch,
+        onStage,
       })
       catalogRef?.clearCliModels()
       notifyCatalogChanged()

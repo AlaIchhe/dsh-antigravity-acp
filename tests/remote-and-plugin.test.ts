@@ -667,15 +667,18 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const svc = new AntigravityRemoteService(new Context(), {
       accounts,
       listModels: async () => ({ status: 'ok', models: [] }),
-      installCli: async () => ({ installed: true, message: 'ok' }),
+      installCli: async (onStage) => {
+        onStage?.('下载 1.6.3… 12.0 MB / 318.0 MB (4%)')
+        return { installed: true, message: 'ok' }
+      },
     })
 
     const ac = new AbortController()
-    const received: Array<{ kind: string; accountId?: string }> = []
+    const received: Array<{ kind: string; accountId?: string; message?: string }> = []
     const reader = (async () => {
       for await (const ev of svc.watchEvents(ac.signal)) {
-        received.push({ kind: ev.kind, accountId: ev.accountId })
-        if (received.length >= 2) ac.abort()
+        received.push({ kind: ev.kind, accountId: ev.accountId, message: ev.message })
+        if (received.length >= 3) ac.abort()
       }
     })()
 
@@ -684,6 +687,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     await svc.installCli()
     await reader
     expect(received.some((e) => e.kind === 'auth-changed' && e.accountId === 'acc-1')).toBe(true)
+    expect(received.some((e) => e.kind === 'cli-install-progress' && e.message?.includes('12.0 MB'))).toBe(true)
     expect(received.some((e) => e.kind === 'accounts-changed')).toBe(true)
     await accounts.dispose()
   })

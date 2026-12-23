@@ -115,7 +115,7 @@ export function registerAntigravityRemote(ctx: Context): void {
 export interface AntigravityRemoteOptions {
   accounts: AccountsManager
   listModels: (force: boolean) => Promise<ModelsResult>
-  installCli: () => Promise<InstallCliResult>
+  installCli: (onStage?: (stage: string) => void) => Promise<InstallCliResult>
   resolveCli?: () => { run: CliRun; cliPath: string } | undefined
   /** 从活跃 ACP `session/new` 的 `_meta.antigravity.tier.name` 补齐 `agy usage --json` 缺失的套餐名。 */
   readPlanName?: (accountId: string) => string | undefined
@@ -286,7 +286,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   async installCli(): Promise<InstallCliResult> {
     if (this._installInflight) return this._installInflight
-    const run = this._options.installCli()
+    const run = this._options.installCli((stage) => {
+      this.emitEvent({ kind: 'cli-install-progress', message: stage, timestamp: Date.now() })
+    })
     this._installInflight = run
     try {
       const result = await run

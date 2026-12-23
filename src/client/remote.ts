@@ -104,6 +104,12 @@ export interface AntigravityClientApi {
 const FACE_WAIT_MS = 20_000
 const FACE_POLL_MS = 80
 const CALL_TIMEOUT_MS = 35_000
+/**
+ * 客户端等待 `installCli` RPC 的总超时上限（16.5 分钟）。
+ * 必须严格大于宿主侧 `AGY_CLI_INSTALL_TIMEOUT_MS`（60s manifest）+ `AGY_CLI_DOWNLOAD_TIMEOUT_MS`（15m 下载）
+ * 与 Windows Defender 重命名重试余量，避免 333 MB 未压缩 Windows `.exe` 在慢网下被客户端提前误报超时。
+ */
+export const INSTALL_CLI_TIMEOUT_MS = 16 * 60_000 + 30_000
 const STREAM_RECONNECT_MS = 3_000
 const TRANSIENT_TRANSPORT_RE = /\bHTTP\s*(?:502|503|504)\b|transport failure|failed to fetch|networkerror|load failed/i
 const READ_RETRY_DELAYS_MS = [350, 1_100] as const
@@ -546,7 +552,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         after: purge,
       })
     },
-    installCli: () => call<InstallCliResult>((face) => face.installCli?.(), 180_000),
+    installCli: () => call<InstallCliResult>((face) => face.installCli?.(), INSTALL_CLI_TIMEOUT_MS),
     getStorageStats: () => callRead<StorageStatsResult>((face) => face.getStorageStats?.()),
     maintainStorage: (action) => call<StorageStatsResult>((face) => face.maintainStorage?.({ action }), 130_000),
   }
