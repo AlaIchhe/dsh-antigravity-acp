@@ -287,15 +287,41 @@ describe('probeQuotaAllowance', () => {
     expect(seen.signal?.aborted).toBe(true)
   })
 
-  it('validates against real agy 1.6.1 L3 usage contract snapshot and respects allowFamilyFallback', async () => {
+  it('validates against real agy L3 usage contract snapshot and respects allowFamilyFallback', async () => {
     const { snapshot } = loadVerifiedContractEnvelope()
-    // 真实 agy 1.6.1 slash-usage.json：gemini-weekly=0.00668 (<2% 应判 exhausted)，3p-weekly=0.764 / 3p-5h=1 (remaining)。
+    // 1. 直接解析当前真实契约快照（容忍不同同步时刻的账号实时余量，按快照桶最小值决定预期）
     const realSample = createStrictUsageEnvelope(snapshot)
     const realRun = async () => ({ exitCode: 0, stdout: JSON.stringify(realSample), stderr: '' })
-    expect(await probeQuotaAllowance(realRun, '/bin/agy', 'gemini-4-neon-high')).toBe('exhausted')
-    expect(await probeQuotaAllowance(realRun, '/bin/agy', 'claude-sonnet-5-5-high')).toBe('remaining')
+    const minFractionOf = (groupIdx: number): number =>
+      Math.min(...(realSample.command.data.groups[groupIdx]?.buckets.map((bucket) => bucket.remaining_fraction) ?? [1]))
+    expect(await probeQuotaAllowance(realRun, '/bin/agy', 'gemini-4-neon-high')).toBe(
+      minFractionOf(0) < 0.02 ? 'exhausted' : 'remaining',
+    )
+    expect(await probeQuotaAllowance(realRun, '/bin/agy', 'claude-sonnet-5-5-high')).toBe(
+      minFractionOf(1) < 0.02 ? 'exhausted' : 'remaining',
+    )
 
-    // 未知子模型仅靠 family-fallback 命中主家族组：通用 429 允许回退，显式 QUOTA 文案禁止回退覆盖。
+    // 2. 在真实 L3 契约信封上构造 <2% 耗尽态与充足态，锁死阈值判定不随账号周期重置漂移
+    const depletedGemini = createStrictUsageEnvelope(snapshot, {
+      groups: realSample.command.data.groups.map((group, idx) =>
+        idx === 0
+          ? {
+              ...group,
+              buckets: group.buckets.map((bucket, bIdx) =>
+                bIdx === 0 ? { ...bucket, remaining_fraction: 0.00668 } : { ...bucket, remaining_fraction: 1 },
+              ),
+            }
+          : {
+              ...group,
+              buckets: group.buckets.map((bucket) => ({ ...bucket, remaining_fraction: 0.764 })),
+            },
+      ),
+    })
+    const depletedRun = async () => ({ exitCode: 0, stdout: JSON.stringify(depletedGemini), stderr: '' })
+    expect(await probeQuotaAllowance(depletedRun, '/bin/agy', 'gemini-4-neon-high')).toBe('exhausted')
+    expect(await probeQuotaAllowance(depletedRun, '/bin/agy', 'claude-sonnet-5-5-high')).toBe('remaining')
+
+    // 3. 未知子模型仅靠 family-fallback 命中主家族组：通用 429 允许回退，显式 QUOTA 文案禁止回退覆盖。
     const fullGemini = createStrictUsageEnvelope(snapshot, {
       groups: realSample.command.data.groups.map((group, idx) =>
         idx === 0
