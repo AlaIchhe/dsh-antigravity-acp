@@ -1,6 +1,11 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
-import { type ClientContextLike, mountAntigravityRemote } from '../src/client/remote.js'
+import {
+  type ClientContextLike,
+  createAntigravityClientApi,
+  createSettingsRemoteFacade,
+  mountAntigravityRemote,
+} from '../src/client/remote.js'
 import { ANTIGRAVITY_REMOTE_INVOCATIONS, PACKAGE_NAME } from '../src/shared/rpc-contract.js'
 
 class TypertProbe extends Service {
@@ -69,5 +74,92 @@ describe('mountAntigravityRemote', () => {
 
     await dispose?.()
     await root.fiber.dispose()
+  })
+
+  it('resolves both DSH 0.4.x colon keys (remote:*) and DSH 0.3.x dot keys (remote.*) without touching uninjected ctx.remote.settings', async () => {
+    for (const sep of [':', '.'] as const) {
+      let mutatedWith: unknown[] | undefined
+      const settingsFace = {
+        describe: async () => ({ writable: true, namespaces: [] }),
+        mutate: async (...args: unknown[]) => {
+          mutatedWith = args
+          return { ok: true }
+        },
+      }
+      const agyFace = {
+        readQuota: async () => ({ status: 'ok', updatedAt: '2026-12-24T00:00:00Z', groups: [] }),
+        listModels: async () => ({ status: 'ok', models: [] }),
+        listAccounts: async () => ({
+          accounts: [],
+          activeAccountId: 'system',
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        }),
+        startAccountLogin: async () => ({
+          accounts: [],
+          activeAccountId: 'system',
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        }),
+        importAccountRefreshToken: async () => ({
+          accounts: [],
+          activeAccountId: 'system',
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        }),
+        submitAccountCallback: async () => ({
+          accounts: [],
+          activeAccountId: 'system',
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        }),
+        cancelAccountLogin: async () => ({
+          accounts: [],
+          activeAccountId: 'system',
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        }),
+        activateAccount: async () => ({
+          accounts: [],
+          activeAccountId: 'system',
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        }),
+        removeAccount: async () => ({
+          accounts: [],
+          activeAccountId: 'system',
+          auth: { phase: 'idle' },
+          cliInstalled: true,
+        }),
+        installCli: async () => ({ installed: true, message: 'ok' }),
+        getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+        maintainStorage: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+      }
+
+      const ctx: ClientContextLike = {
+        get: (name) => {
+          if (name === `remote${sep}antigravity`) return agyFace
+          if (name === `remote${sep}settings`) return settingsFace
+          return undefined
+        },
+        remote: {
+          $on: () => () => undefined,
+          get settings(): never {
+            throw new Error(`unexpected direct ctx.remote.settings access (${sep})`)
+          },
+        },
+      }
+
+      const api = createAntigravityClientApi(ctx)
+      const snap = await api.readCurrentQuota()
+      expect(snap.status).toBe('ok')
+
+      const facade = createSettingsRemoteFacade(ctx)
+      expect(await facade?.settings?.describe()).toEqual({ writable: true, namespaces: [] })
+      expect(await facade?.settings?.mutate('llm-antigravity-acp', [{ op: 'set', path: ['a'], value: 1 }], 2)).toEqual({
+        ok: true,
+      })
+      expect(mutatedWith).toEqual(['llm-antigravity-acp', [{ op: 'set', path: ['a'], value: 1 }], 2])
+    }
   })
 })

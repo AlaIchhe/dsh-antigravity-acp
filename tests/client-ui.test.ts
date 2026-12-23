@@ -165,7 +165,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
     const ctx: ClientContextLike = {
       remote: settings.remote,
       get: (name) =>
-        name === 'remote.antigravity'
+        name === 'remote:antigravity'
           ? {
               readQuota: async () => {
                 quotaCalls += 1
@@ -299,7 +299,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
 
     const ctx: ClientContextLike = {
       remote: settings.remote,
-      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
     }
     const api = createAntigravityClientApi(ctx)
     const stopStream = api.startEventStream()
@@ -436,7 +436,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
     }
     const api = createAntigravityClientApi({
       remote: settings.remote,
-      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
     })
 
     const mounted = await mountInDom(
@@ -494,7 +494,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
     }
     const api = createAntigravityClientApi({
       remote: settings.remote,
-      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
     })
 
     const pillMounted = await mountInDom(
@@ -572,7 +572,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
     }
     const api = createAntigravityClientApi({
       remote: settings.remote,
-      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
     })
 
     const mounted = await mountInDom(
@@ -626,7 +626,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
       }
       const unavailableApi = createAntigravityClientApi({
         remote: settings.remote,
-        get: (name) => (name === 'remote.antigravity' ? face : undefined),
+        get: (name) => (name === 'remote:antigravity' ? face : undefined),
       })
       const unavailableMounted = await mountInDom(
         React.createElement(
@@ -692,7 +692,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
 
     const api = createAntigravityClientApi({
       remote: settings.remote,
-      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
     })
     const stopStream = api.startEventStream()
 
@@ -767,7 +767,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     }
     const api = createAntigravityClientApi({
-      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
     })
 
     const mounted = await mountInDom(
@@ -868,7 +868,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     }
     const api = createAntigravityClientApi({
-      get: (name) => (name === 'remote.antigravity' ? face : undefined),
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
     })
 
     const mounted = await mountInDom(

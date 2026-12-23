@@ -8,7 +8,7 @@
 
 | 症状 | 建议操作 |
 | --- | --- |
-| DSH 报 `incompatible-version` | 查看提示中未满足的 `engines.dsh`。留在 DSH 0.2.x 时使用插件 1.3.23；升级宿主后再装插件 2.x。切换版本时确认 `--profile` 指向实际使用的环境。 |
+| DSH 报 `incompatible-version` | 查看提示中未满足的 `engines.dsh`。留在 DSH 0.2.x 时使用插件 1.3.23；升级至 DSH 0.3.x / 0.4.x 后再装插件 2.x。切换版本时确认 `--profile` 指向实际使用的环境。 |
 | 安装后没有设置入口 | 检查是否安装到了正在运行的 profile，按安装结果重载对应服务并刷新浏览器。直接从仓库安装时先[构建客户端](development.md#从源码安装)。 |
 | `agy` 在终端可用，插件却找不到 | 服务和交互式终端的系统用户、`PATH` 可能不同。在「连接与高级」指定宿主机上的可执行文件绝对路径并保存。 |
 | `agy acp` 提示无法识别参数 | 在 DSH 宿主机上检查 `agy --version` 和 `agy acp --help`，核实插件实际使用的 CLI 路径。低于支持下限时先更新官方 CLI。 |
@@ -81,4 +81,4 @@ dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@<插件
 
 **会话用量**是另一组数据。`usage_update.used` 表示上下文占用，不是累计计费量。多步工具回合中，插件用本地 OTel 样本校准分步估算，并在回合结束时与 `PromptResponse.usage` 对账。
 
-Host 与 Web Client 通过 `remote.antigravity` 交换账号、模型、额度和存储维护等数据，并通过 `watchEvents` 实时事件流推送账号、目录与额度变更（断线时自动回退温和轮询）；全部方法、事件流及深层运行时校验规则以[共享 RPC 契约](../src/shared/rpc-contract.ts)为准。
+Host 与 Web Client 通过 `remote:antigravity` 交换账号、模型、额度和存储维护等数据，并通过 `watchEvents` 实时事件流推送账号、目录与额度变更（断线时自动回退温和轮询）；全部方法、事件流及深层运行时校验规则以[共享 RPC 契约](../src/shared/rpc-contract.ts)为准。

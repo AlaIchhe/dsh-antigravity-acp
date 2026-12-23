@@ -1,5 +1,5 @@
 /**
- * `remote.antigravity` 宿主 Typert RPC 服务。
+ * `remote:antigravity` 宿主 Typert RPC 服务。
  *
  * - 复用 `src/shared/rpc-contract.ts` 单一声明式契约（12 个一元方法 + `watchEvents` 实时事件流）；
  * - 复用 `src/shared/retry.ts` 的 HMR 冲突重试与 `src/storage/dir-lock.ts` 的按目录存储锁；
@@ -77,7 +77,7 @@ export function registerAntigravityRemote(ctx: Context): void {
     scope.effect(() => {
       const candidate: unknown = scope.get('typert')
       if (!isRegistrar(candidate)) {
-        ctx.logger?.warn?.('antigravity-acp: typert 服务不可用，remote.antigravity 未注册')
+        ctx.logger?.warn?.('antigravity-acp: typert 服务不可用，remote:antigravity 未注册')
         return () => undefined
       }
       const registrar = candidate
@@ -94,19 +94,19 @@ export function registerAntigravityRemote(ctx: Context): void {
             invocations: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
           })
           ctx.logger?.info?.(
-            `antigravity-acp: 已注册 remote.${REMOTE_SERVICE_NAME}（${ANTIGRAVITY_REMOTE_INVOCATIONS.length} 个方法）`,
+            `antigravity-acp: 已注册 remote:${REMOTE_SERVICE_NAME}（${ANTIGRAVITY_REMOTE_INVOCATIONS.length} 个方法）`,
           )
           return dispose
         },
         release: (dispose) => dispose(),
         onFirstConflict: () => {
-          ctx.logger?.info?.('antigravity-acp: remote.antigravity 暂被上一实例占用（HMR 重载中），等待其释放后补注册')
+          ctx.logger?.info?.('antigravity-acp: remote:antigravity 暂被上一实例占用（HMR 重载中），等待其释放后补注册')
         },
         onExhausted: (error) => {
-          ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败（重试次数已耗尽）', error)
+          ctx.logger?.warn?.('antigravity-acp: remote:antigravity 注册失败（重试次数已耗尽）', error)
         },
         onFatal: (error) => {
-          ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败', error)
+          ctx.logger?.warn?.('antigravity-acp: remote:antigravity 注册失败', error)
         },
       })
     }, 'antigravity-acp: remote registration')

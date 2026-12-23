@@ -5,7 +5,7 @@
  * - 单一 `AcpRuntimeManager`（方案 A：按账号共享常驻 ACP 进程，切账号优雅排空）
  * - 单一 `CatalogStore`（全局模型目录与按模型隔离的思考档位元数据）
  * - 单一 `AntigravityAcpAdapter`（多对话并发复用、取消宽限等待、会话恢复、MCP 桥）
- * - 单一 `AntigravityRemoteService`（`remote.antigravity` 统一 RPC 网关）
+ * - 单一 `AntigravityRemoteService`（`remote:antigravity` 统一 RPC 网关）
  */
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -269,7 +269,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter)
 
-  // 注册唯一 RPC 网关：`remote.antigravity`。
+  // 注册唯一 RPC 网关：`remote:antigravity`。
   registerAntigravityRemote(ctx)
   ctx.plugin(AntigravityRemoteService, {
     accounts,

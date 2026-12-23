@@ -86,7 +86,7 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(ordered.map((g) => g.key)).toEqual(['gemini', 'claude', 'vela', 'other'])
   })
 
-  it('RPC contract defines unified remote.antigravity methods with strict codecs and exact arity', () => {
+  it('RPC contract defines unified remote:antigravity methods with strict codecs and exact arity', () => {
     expect(ANTIGRAVITY_REMOTE_INVOCATIONS.map((d) => d.id)).toEqual([
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/readQuota`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/listModels`,

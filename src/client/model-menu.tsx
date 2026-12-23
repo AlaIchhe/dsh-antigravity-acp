@@ -1,7 +1,7 @@
 /**
  * DSH 模型选择器扩展：`conversation.input.model.options` + `conversation.input.model.pane`。
  *
- * 严格遵循 DSH 0.3.x 真实契约（`ModelSelect.tsx` / `slots.ts`）：
+ * 严格遵循 DSH 0.3.x / 0.4.x 真实契约（`ModelSelect.tsx` / `slots.ts`）：
  * - 根菜单入口仅在当前会话选中 `antigravity-acp` 时渲染，避免打扰其他提供方；
  * - 根菜单入口直接返回 `<button type="button" role="menuitem" data-model-menu-pane={MODEL_MENU_PANE_KEY}>`
  *   （`registerModelMenuOptionSlot` 无包裹 DOM），满足方向键/Tab 导航与子面板退出后的焦点还原；

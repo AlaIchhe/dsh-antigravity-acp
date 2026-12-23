@@ -130,7 +130,10 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.2.3 smoke', () => 
     const { id, plugin, code } = loadBuiltClientPlugin()
     expect(id).toBe(PACKAGE_NAME)
     expect(plugin.name).toBe(PACKAGE_NAME)
-    expect(plugin.inject).toEqual(['slots', 'remote', 'remote.settings', 'theme', 'uiResponsive'])
+    expect(plugin.inject).toEqual(['slots', 'remote', 'theme', 'uiResponsive'])
+    expect(plugin.inject).not.toContain('remote.settings')
+    expect(plugin.inject).not.toContain('remote:settings')
+    expect(plugin.inject).not.toContain('remote:antigravity')
     expect(plugin.inject).not.toContain('remote.antigravity')
     expect(code.trimEnd().endsWith('//# sourceMappingURL=client.js.map')).toBe(true)
 
@@ -207,16 +210,21 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.2.3 smoke', () => 
           return () => undefined
         },
         $on: () => () => undefined,
-        settings: {
-          describe: async () => ({
-            writable: true,
-            namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 1, value: { showComposerQuota: true } }],
-          }),
-          mutate: async () => ({ ok: true }),
+        get settings(): never {
+          throw new Error('cannot get property "remote:settings" without inject')
         },
       },
       get(name: string) {
-        if (name === 'remote.antigravity') return remoteFace
+        if (name === 'remote:antigravity') return remoteFace
+        if (name === 'remote:settings') {
+          return {
+            describe: async () => ({
+              writable: true,
+              namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 1, value: { showComposerQuota: true } }],
+            }),
+            mutate: async () => ({ ok: true }),
+          }
+        }
         return undefined
       },
       effect(fn: () => (() => void | Promise<void>) | void) {

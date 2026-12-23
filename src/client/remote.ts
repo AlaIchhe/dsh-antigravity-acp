@@ -1,7 +1,7 @@
 /**
- * Web Client 侧 `remote.antigravity` 挂载、一元 RPC 调用与 `watchEvents` 实时事件流封装。
+ * Web Client 侧 `remote:antigravity` 挂载、一元 RPC 调用与 `watchEvents` 实时事件流封装。
  *
- * 复用 `src/shared/rpc-contract.ts` 的唯一契约；绝不把 `remote.antigravity` 写进插件 `inject`。
+ * 复用 `src/shared/rpc-contract.ts` 的唯一契约；绝不把 `remote:antigravity` 写进插件 `inject`。
  */
 import { isRecord } from '../shared/guards.js'
 import {
@@ -121,13 +121,60 @@ export function isTransientTransportError(error: unknown): boolean {
 }
 
 function readRemoteFace(ctx: ClientContextLike): AntigravityRawRemoteFace | undefined {
-  const viaGet = ctx.get?.(`remote.${REMOTE_SERVICE_NAME}`) as AntigravityRawRemoteFace | undefined
-  // Do not fall back to `ctx.remote[REMOTE_SERVICE_NAME]` here.  Cordis treats
-  // undeclared nested service properties as a hard access error ("without
-  // inject"), which is exactly what the settings page hit while the Typert
-  // namespace was still being mounted.  `ctx.get()` is the non-throwing lookup
-  // path and also works for a namespace registered after client startup.
+  // DSH 0.4.0+ 将关联服务键由 `remote.<ns>` 迁移为 `remote:<ns>`，0.3.x 仍使用 `remote.<ns>`。
+  // 优先读取规范冒号键并在 0.3.x 上无缝回退点号键；始终走非抛出的 `ctx.get()`，
+  // 绝不访问未声明在 `inject` 中的 `ctx.remote[REMOTE_SERVICE_NAME]` 属性。
+  const viaGet = (ctx.get?.(`remote:${REMOTE_SERVICE_NAME}`) ?? ctx.get?.(`remote.${REMOTE_SERVICE_NAME}`)) as
+    | AntigravityRawRemoteFace
+    | undefined
   return viaGet && typeof viaGet.readQuota === 'function' ? viaGet : undefined
+}
+
+type SettingsRemoteFace = NonNullable<NonNullable<ClientContextLike['remote']>['settings']>
+
+function readSettingsFace(ctx: ClientContextLike): SettingsRemoteFace | undefined {
+  const viaGet = (ctx.get?.('remote:settings') ?? ctx.get?.('remote.settings')) as SettingsRemoteFace | undefined
+  if (viaGet && typeof viaGet.describe === 'function' && typeof viaGet.mutate === 'function') return viaGet
+  // 仅在无 `ctx.get()` 的单测桩上回退直接属性访问；真实 Cordis 上下文不触碰未声明的 `ctx.remote.settings`。
+  if (typeof ctx.get !== 'function') {
+    const direct = ctx.remote?.settings
+    if (direct && typeof direct.describe === 'function' && typeof direct.mutate === 'function') return direct
+  }
+  return undefined
+}
+
+async function waitForSettingsFace(ctx: ClientContextLike, timeoutMs = FACE_WAIT_MS): Promise<SettingsRemoteFace> {
+  const immediate = readSettingsFace(ctx)
+  if (immediate) return immediate
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const face = readSettingsFace(ctx)
+    if (face) return face
+    await new Promise((resolve) => setTimeout(resolve, FACE_POLL_MS))
+  }
+  throw new Error('remote:settings 未就绪，请确认宿主设置服务已启用')
+}
+
+/**
+ * 构造跨 DSH 0.3.x（`remote.settings`）与 0.4.x（`remote:settings`）兼容的远程设置代理。
+ * 使客户端插件顶层 `inject` 无需硬编码点号或冒号关联键，兼顾 0.3.x 兼容与 0.4.x 去过渡层后的长期稳定。
+ */
+export function createSettingsRemoteFacade(ctx: ClientContextLike): ClientContextLike['remote'] {
+  const rawRemote = ctx.remote
+  const hasSettings =
+    readSettingsFace(ctx) !== undefined || typeof ctx.get === 'function' || rawRemote?.settings !== undefined
+  return {
+    ...(typeof rawRemote?.$mount === 'function' ? { $mount: (spec) => rawRemote.$mount!(spec) } : {}),
+    ...(typeof rawRemote?.$on === 'function' ? { $on: (event, listener) => rawRemote.$on!(event, listener) } : {}),
+    ...(hasSettings
+      ? {
+          settings: {
+            describe: async () => (await waitForSettingsFace(ctx)).describe(),
+            mutate: async (entryId, ops, revision) => (await waitForSettingsFace(ctx)).mutate(entryId, ops, revision),
+          },
+        }
+      : {}),
+  }
 }
 
 async function waitForRemoteFace(ctx: ClientContextLike, timeoutMs = FACE_WAIT_MS): Promise<AntigravityRawRemoteFace> {
@@ -137,7 +184,7 @@ async function waitForRemoteFace(ctx: ClientContextLike, timeoutMs = FACE_WAIT_M
     if (face) return face
     await new Promise((resolve) => setTimeout(resolve, FACE_POLL_MS))
   }
-  throw new Error('remote.antigravity 未就绪，请确认宿主插件已启用')
+  throw new Error('remote:antigravity 未就绪，请确认宿主插件已启用')
 }
 
 export async function mountAntigravityRemote(ctx: ClientContextLike): Promise<() => void | Promise<void>> {

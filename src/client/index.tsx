@@ -6,7 +6,7 @@
  *   遵循联合类型 `DshSettingsPageProps` 与内部 `ctx.inject(['slots', 'theme', 'uiResponsive'])` 生命周期契约）；
  * - 通过 `registerComposerQuotaSlot` 自动桥接 `DocumentPortal` / `DocumentViewport` / `Theme` / `Mobile`；
  * - 通过 `registerModelMenuOptionSlot` + `registerModelMenuPaneSlot` 在模型选择器内提供 Antigravity 账号切换与额度子面板；
- * - `remote.antigravity` 绝不写进 `inject`，采用共享 `startConflictRetry` 挂载并启动 `watchEvents` 实时流。
+ * - `remote:antigravity` 绝不写进 `inject`，采用共享 `startConflictRetry` 挂载并启动 `watchEvents` 实时流。
  */
 import {
   type Disposer,
@@ -27,7 +27,12 @@ import { PACKAGE_NAME } from '../shared/rpc-contract.js'
 import { type ClientLocaleServiceLike, registerClientLocales, resolveProviderUiMessages } from './i18n.js'
 import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from './model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from './quota-view.js'
-import { type ClientContextLike, createAntigravityClientApi, mountAntigravityRemote } from './remote.js'
+import {
+  type ClientContextLike,
+  createAntigravityClientApi,
+  createSettingsRemoteFacade,
+  mountAntigravityRemote,
+} from './remote.js'
 import { AntigravitySettingsCard } from './settings/SettingsCard.js'
 
 interface ClientCordisContext extends ClientContextLike, DshClientContext {
@@ -52,7 +57,9 @@ function AntigravityNavIcon({ size }: DshSettingsSectionIconProps) {
 
 const clientPlugin = {
   name: PACKAGE_NAME,
-  inject: ['slots', 'remote', 'remote.settings', 'theme', 'uiResponsive'],
+  // 仅声明顶层稳定服务键；`remote:settings` / `remote.settings` 由 `createSettingsRemoteFacade`
+  // 经 `ctx.get()` 动态解析，同时兼容 DSH 0.3.x（点号）与 0.4.x（冒号，不依赖过渡期 P19 兼容）。
+  inject: ['slots', 'remote', 'theme', 'uiResponsive'],
   apply(ctx: ClientCordisContext): void {
     const getLocale = (): ClientLocaleServiceLike | undefined =>
       ctx.get?.('locale') as ClientLocaleServiceLike | undefined
@@ -60,6 +67,7 @@ const clientPlugin = {
     ctx.effect(() => registerClientLocales(getLocale()), 'antigravity-acp: locales')
 
     const api = createAntigravityClientApi(ctx)
+    const settingsRemote = createSettingsRemoteFacade(ctx)
 
     ctx.effect(
       () =>
@@ -78,7 +86,7 @@ const clientPlugin = {
     ctx.effect(() => api.startEventStream(), 'antigravity-acp: watch host events')
 
     function BoundSettingsPage(_props: DshSettingsPageProps) {
-      return <AntigravitySettingsCard remote={ctx.remote} api={api} locale={getLocale()} />
+      return <AntigravitySettingsCard remote={settingsRemote} api={api} locale={getLocale()} />
     }
     BoundSettingsPage.displayName = 'AntigravityBoundSettingsPage'
 
@@ -103,7 +111,7 @@ const clientPlugin = {
       const renderQuotaPill = (props: DshComposerSlotProps) => {
         const sessionId = props.sessionId
         const store = sessionId ? scope.modelDirectories?.directoryFor(sessionId)?.store : undefined
-        return <AgYQuotaPill store={store} api={api} remote={ctx.remote} locale={getLocale()} />
+        return <AgYQuotaPill store={store} api={api} remote={settingsRemote} locale={getLocale()} />
       }
       renderQuotaPill.displayName = 'AntigravityBoundQuotaPill'
 

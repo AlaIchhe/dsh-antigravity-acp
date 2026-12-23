@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-bundle-antigravity-acp"><img alt="npm 版本" src="https://img.shields.io/npm/v/dsh-bundle-antigravity-acp?color=427ded"></a>
-  <a href="#兼容性"><img alt="插件 2.x 适配 DSH 0.3.x" src="https://img.shields.io/badge/DSH-0.3.x-318ccf"></a>
+  <a href="#兼容性"><img alt="插件 2.x 适配 DSH 0.3.x / 0.4.x" src="https://img.shields.io/badge/DSH-0.3.x%20%7C%200.4.x-318ccf"></a>
   <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-7461d5"></a>
 </p>
 
@@ -33,7 +33,7 @@
 
 | 插件 | DeepSeek Harness | 安装建议 |
 | --- | --- | --- |
-| **2.x** | `>=0.3.0-rc.1 <0.4.0-0` | 按下方步骤安装 |
+| **2.x** | `>=0.3.0-rc.1 <0.5.0-0` | 同时兼容 DSH `0.3.x` 与 `0.4.x`（含 `0.4.0-alpha.1`），按下方步骤安装 |
 | **1.3.23** | `0.2.x` | 保留此版本，升级 DSH 后再换 2.x |
 
 使用 2.x 需要 Node.js `^24.22.3` 或 `>=26.13.1`，以及有权使用 Antigravity 的 Google 账号。官方 CLI `agy` 推荐并实测基线为 `1.5.32+`（已验证至 `1.6.3`，最低兼容 `1.5.28`，`1.5.32+` 起可通过 `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 释放更高上下文窗口上限）。尚未安装 `agy`？可以稍后在插件设置页安装。
