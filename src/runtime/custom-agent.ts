@@ -22,6 +22,7 @@
  */
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { OFFLOADED_MEDIA_REL_PATTERN, SAFE_GENERATED_IMAGE_FILENAME_PATTERN } from '../shared/media-patterns.js'
 import { writeAtomicIfChanged } from '../storage/atomic-fs.js'
 import { resolveCacheDir } from './binary.js'
 
@@ -115,8 +116,8 @@ const ID_FIELDS = ['conversationId', 'sessionId', 'session_id']
 const WIN_DRIVE_RE = /^[A-Za-z]:\//
 const WIN_DRIVE_OR_ABS_RE = /^(?:[A-Za-z]:\/|\/)/
 const CONTROL_CHARS_RE = /[\x00-\x1f]/
-const OFFLOADED_MEDIA_REL_RE = /^\.system_generated\/steps\/\d+\/media_\d+(?:_[0-9a-f]+)?\.(?:png|jpe?g|webp|gif)$/i
-const GENERATED_IMAGE_REL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.(?:png|jpe?g|webp|gif)$/i
+const OFFLOADED_MEDIA_REL_RE = new RegExp(${JSON.stringify(OFFLOADED_MEDIA_REL_PATTERN)}, 'i')
+const GENERATED_IMAGE_REL_RE = new RegExp(${JSON.stringify(SAFE_GENERATED_IMAGE_FILENAME_PATTERN)}, 'i')
 // agy aborts the hook after HOOK_TIMEOUT_MS and then fails open: decide well before that.
 const HOOK_TIMEOUT_MS = ${MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC * 1000}
 const STDIN_MARGIN_MS = ${MANAGED_READ_GATE_STDIN_MARGIN_MS}
@@ -172,8 +173,12 @@ function stripFileUrl(raw) {
 function posixOf(pathText) {
     return pathText.replace(/\\/g, '/')
 }
-function withoutSingleDotSegments(pathText) {
-    return posixOf(pathText).split('/').filter((segment) => segment !== '.').join('/')
+function normalizeLexicalPosix(pathText) {
+    const posix = posixOf(pathText)
+    const prefix = posix.startsWith('//') ? '//' : posix.startsWith('/') ? '/' : ''
+    const rest = prefix ? posix.slice(prefix.length) : posix
+    const segments = rest.split('/').filter((segment) => segment !== '' && segment !== '.')
+    return prefix + segments.join('/')
 }
 /** Windows 盘符路径不区分大小写，其余原样比较。 */
 function pathKey(pathText) {
@@ -184,7 +189,7 @@ function pathKey(pathText) {
 /** 路径里所有 brain/<id>/ 段的 id，按出现顺序；id 后面必须还有路径段。按段扫描而不是用正则：相邻的 brain/x/brain/y/ 共用斜杠，正则会漏掉内层。 */
 function brainDirIdsOf(pathText) {
     const key = pathKey(pathText)
-    const segments = withoutSingleDotSegments(pathText).split('/')
+    const segments = normalizeLexicalPosix(pathText).split('/')
     const ids = []
     for (let i = 0; i + 2 < segments.length; i += 1) {
         if (key(segments[i]) === 'brain' && segments[i + 1] !== '') ids.push(key(segments[i + 1]))
@@ -196,7 +201,7 @@ function hasDotDotSegment(pathText) {
     return posixOf(pathText).split('/').some((segment) => segment === '..')
 }
 function normalizeComparable(pathText, cwd) {
-    const posix = withoutSingleDotSegments(pathText)
+    const posix = normalizeLexicalPosix(pathText)
     const isWin = WIN_DRIVE_RE.test(posix)
     let candidate = posix
     if (!isWin && !isAbsolute(pathText) && typeof cwd === 'string' && cwd !== '') {
@@ -252,7 +257,7 @@ function isPluginReadableImage(pathText, ids, cwd, artifactDir) {
                 && isPluginReadableImageTail(comparableTarget.slice(comparableDir.length + 1))
         }
     }
-    const candidates = [withoutSingleDotSegments(pathText)]
+    const candidates = [normalizeLexicalPosix(pathText)]
     const base = isAbsolute(pathText)
         ? pathText
         : typeof cwd === 'string' && cwd !== ''

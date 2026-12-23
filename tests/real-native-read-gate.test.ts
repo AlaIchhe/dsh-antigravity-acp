@@ -18,6 +18,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -57,9 +58,17 @@ const READ_TOOL: ToolSchema = {
 
 const instances: RealAdapter[] = []
 const dirs: string[] = []
+const emptyDirsToPrune: string[] = []
 afterAll(async () => {
   for (const item of instances) await item.dispose()
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+  for (const dir of emptyDirsToPrune) {
+    try {
+      rmdirSync(dir)
+    } catch {
+      // 若 .tmp 内还有其它文件或已不存在则忽略
+    }
+  }
 })
 
 function userTurn(text: string): RequestMessage {
@@ -321,7 +330,11 @@ describe.skipIf(!REAL_TESTS_ENABLED)('真机回归：原生 read_file 被带内�
       requestedWorkspace === undefined
         ? mkdtempSync(join(tmpdir(), 'agy-native-output-gate-'))
         : resolve(requestedWorkspace)
-    if (requestedWorkspace !== undefined) mkdirSync(join(workspace, '.tmp'), { recursive: true })
+    if (requestedWorkspace !== undefined) {
+      const tmpParent = join(workspace, '.tmp')
+      if (!existsSync(tmpParent)) emptyDirsToPrune.push(tmpParent)
+      mkdirSync(tmpParent, { recursive: true })
+    }
     const fixtureDir =
       requestedWorkspace === undefined ? workspace : mkdtempSync(join(workspace, '.tmp', 'agy-native-output-gate-'))
     dirs.push(fixtureDir)

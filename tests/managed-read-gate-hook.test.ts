@@ -29,6 +29,7 @@ import {
   MANAGED_READ_GATE_TOOLS,
 } from '../src/runtime/custom-agent.js'
 import { MEDIA_PATH_FIELDS, NATIVE_MEDIA_READ_TOOLS } from '../src/session/media-path-guard.js'
+import { OFFLOADED_MEDIA_REL_PATTERN, SAFE_GENERATED_IMAGE_FILENAME_PATTERN } from '../src/shared/media-patterns.js'
 
 const CONVERSATION = '23878ef7-247a-4a99-a3eb-dd8b049c2793'
 const OTHER_CONVERSATION = 'd4032a34-52d4-43e1-ac73-391924fb8f33'
@@ -304,6 +305,14 @@ const askCases: Array<[string, string]> = [
     payload(call('read_file', { Path: OWN_MEDIA.replace('/steps/', '/steps/./') })),
   ],
   [
+    'own offloaded media containing duplicate slashes without artifactDirectoryPath',
+    payload(call('read_file', { Path: OWN_MEDIA.replace('/steps/', '//steps//') })),
+  ],
+  [
+    'Windows generated image path containing duplicate backslashes without artifactDirectoryPath',
+    payload(call('read_file', { Path: `C:\\u\\brain\\${CONVERSATION}\\\\cat.png` })),
+  ],
+  [
     'own generated image containing a single-dot path segment with authoritative artifactDirectoryPath',
     payload(call('read_file', { Path: `${join(BRAIN_HOME, CONVERSATION)}/./cat.png` }), {
       artifactDirectoryPath: join(BRAIN_HOME, CONVERSATION),
@@ -392,6 +401,8 @@ describe('managed read gate hook (hooks/force-ask.mjs)', () => {
     expect(MANAGED_READ_GATE_PATH_FIELDS).toEqual(MEDIA_PATH_FIELDS)
     expect(MANAGED_READ_GATE_HOOK_SCRIPT).toContain(`new Set(${JSON.stringify(MANAGED_READ_GATE_TOOLS)})`)
     expect(MANAGED_READ_GATE_HOOK_SCRIPT).toContain(JSON.stringify(MANAGED_READ_GATE_PATH_FIELDS))
+    expect(MANAGED_READ_GATE_HOOK_SCRIPT).toContain(JSON.stringify(OFFLOADED_MEDIA_REL_PATTERN))
+    expect(MANAGED_READ_GATE_HOOK_SCRIPT).toContain(JSON.stringify(SAFE_GENERATED_IMAGE_FILENAME_PATTERN))
     expect(MANAGED_READ_GATE_HOOK_SCRIPT).toContain(`const HOOK_TIMEOUT_MS = ${HOOK_TIMEOUT_MS}`)
     expect(MANAGED_READ_GATE_HOOK_SCRIPT).toContain(`mcp_${BRIDGE_MCP_SERVER_NAME}_read`)
     expect(MANAGED_READ_GATE_BRIDGE_SERVER).toBe(BRIDGE_MCP_SERVER_NAME)
