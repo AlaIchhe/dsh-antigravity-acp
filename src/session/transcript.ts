@@ -189,10 +189,81 @@ function buildHeaderBlocks(
 /**
  * 冷重放（`buildFullPrompt`）单次发送的 UTF-8 字节预算。
  *
- * `agy acp` 单次 `USER_INPUT` 约 178 KB 起会从尾部静默截断（claims #37），截掉的恰是最近几轮与
- * `<dsh-current-request>`。按 UTF-8 字节计（≥ 字符数）并留出余量，保证当前请求必定送达。
+ * `agy acp` 单次 `USER_INPUT` 在旧版约 178 KB（claims #37）、`agy 1.6.3` 实测约 148–149 KB 起会从尾部静默截断，
+ * 截掉的恰是最近几轮与 `<dsh-current-request>`（首轮 system 超限时甚至会截掉首条用户消息）。
+ * 按 UTF-8 字节计（≥ 字符数）并留出余量，保证当前请求必定送达。
  */
-export const FULL_PROMPT_BYTE_BUDGET = 150_000
+export const FULL_PROMPT_BYTE_BUDGET = 140_000
+
+const SDK_JSDOC_LINE_RE = /^([ \t]*)\/\*\*([\s\S]*?)\*\/[ \t]*\r?\n?/gm
+
+/**
+ * 仅压缩 PTC 模式注入在 `system` 消息里的 `ToolArgsMap` / `ToolOutputMap` 独立行 JSDoc 注释：
+ * - `summary`：保留 `ToolArgsMap` 顶层工具注释的单行摘要（≤100 字符），移除参数注释与 `ToolOutputMap` 注释；
+ * - `strip`：移除两段 SDK 接口内的全部独立行 JSDoc 注释。
+ * 不改动任何工具名、参数名、类型、枚举、可选标记或非 SDK 指令正文。
+ */
+function compactSdkJsDocs(text: string, mode: 'summary' | 'strip'): string {
+  const argsStart = text.indexOf('interface ToolArgsMap {')
+  if (argsStart < 0) return text
+  const outStart = text.indexOf('interface ToolOutputMap {', argsStart)
+  const searchFrom = outStart >= 0 ? outStart : argsStart
+  const fenceEnd = text.indexOf('```', searchFrom)
+  const end = fenceEnd >= 0 ? fenceEnd : text.length
+  const rewriteSection = (section: string, keepTopLevel: boolean): string =>
+    section.replace(SDK_JSDOC_LINE_RE, (_match, indent: string, body: string) => {
+      if (mode !== 'summary' || !keepTopLevel || indent.length > 2) return ''
+      const clean = body.replace(/^\s*\*\s?/gm, ' ').replace(/\s+/g, ' ').trim()
+      if (!clean) return ''
+      const clipped = clean.length <= 100 ? clean : `${clean.slice(0, 99).trimEnd()}…`
+      return `${indent}/** ${clipped} */\n`
+    })
+  const head = text.slice(0, argsStart)
+  const tail = text.slice(end)
+  if (outStart >= 0 && outStart < end) {
+    return (
+      head +
+      rewriteSection(text.slice(argsStart, outStart), true) +
+      rewriteSection(text.slice(outStart, end), false) +
+      tail
+    )
+  }
+  return head + rewriteSection(text.slice(argsStart, end), true) + tail
+}
+
+/**
+ * 当首条或冷重放消息总量超出 `budget` 时，优先渐进压缩 `role === 'system'` 中的 PTC SDK JSDoc 注释，
+ * 避免 `system` 消息自身突破 `agy acp` 单次 `USER_INPUT` 上限导致末尾用户请求被截断。
+ * 始终返回新对象，绝不原地修改调用方的 `messages`。
+ */
+function compactSystemMessagesForBudget(
+  messages: readonly RequestMessage[],
+  fixedBytes: number,
+  budget: number,
+): readonly RequestMessage[] {
+  if (!Number.isFinite(budget)) return messages
+  const totalBytes = (list: readonly RequestMessage[]): number =>
+    fixedBytes + list.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
+  if (totalBytes(messages) <= budget) return messages
+  const applyMode = (mode: 'summary' | 'strip'): RequestMessage[] =>
+    messages.map((message) => {
+      if (message.role !== 'system') return message
+      let changed = false
+      const content = message.content.map((block) => {
+        if (block.type !== 'text') return block
+        const compacted = compactSdkJsDocs(block.text, mode)
+        if (compacted !== block.text) {
+          changed = true
+          return { ...block, text: compacted }
+        }
+        return block
+      })
+      return changed ? ({ ...message, content } as RequestMessage) : message
+    })
+  const summarized = applyMode('summary')
+  if (totalBytes(summarized) <= budget) return summarized
+  return applyMode('strip')
+}
 
 export interface FullPromptBudgetReport {
   /** 裁剪前文本总字节数。 */
@@ -344,7 +415,9 @@ export async function buildFullPrompt(
     (sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0),
     0,
   )
-  const fitted = fitMessagesToBudget(messages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
+  const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
+  const prepared = compactSystemMessagesForBudget(messages, fixedBytes, budget)
+  const fitted = fitMessagesToBudget(prepared, fixedBytes, budget)
   if (fitted.report.elidedToolResults > 0 || fitted.report.droppedMessages > 0) options.onBudget?.(fitted.report)
   await appendMessageContent(content, fitted.messages, options)
   if (current) content.push(current)
