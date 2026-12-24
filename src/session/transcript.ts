@@ -196,27 +196,41 @@ function buildHeaderBlocks(
 export const FULL_PROMPT_BYTE_BUDGET = 140_000
 
 const SDK_JSDOC_LINE_RE = /^([ \t]*)\/\*\*([\s\S]*?)\*\/[ \t]*\r?\n?/gm
+const STANDALONE_FENCE_CLOSE_RE = /^```[ \t]*$/m
+const V04_PTC_TOOL_HEADING_RE = /^Available `run_code` tool `[^\n]+`:[ \t]*$/gm
+
+function clipSingleLineSummary(raw: string, maxChars = 100): string {
+  const clean = raw
+    .replace(/^\s*\*\s?/gm, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!clean) return ''
+  return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 1).trimEnd()}…`
+}
+
+/** 在 `fromIndex` 之后查找首个独占一行的关闭围栏（` ``` `），避免误中注释内嵌反引号。 */
+function findStandaloneClosingFence(text: string, fromIndex: number): number {
+  const slice = text.slice(fromIndex)
+  const match = STANDALONE_FENCE_CLOSE_RE.exec(slice)
+  return match ? fromIndex + match.index : text.length
+}
 
 /**
- * 仅压缩 PTC 模式注入在 `system` 消息里的 `ToolArgsMap` / `ToolOutputMap` 独立行 JSDoc 注释：
+ * 压缩 DSH 0.3.x PTC 模式注入在 `system` 消息里的 `ToolArgsMap` / `ToolOutputMap` 独立行 JSDoc 注释：
  * - `summary`：保留 `ToolArgsMap` 顶层工具注释的单行摘要（≤100 字符），移除参数注释与 `ToolOutputMap` 注释；
  * - `strip`：移除两段 SDK 接口内的全部独立行 JSDoc 注释。
- * 不改动任何工具名、参数名、类型、枚举、可选标记或非 SDK 指令正文。
  */
-function compactSdkJsDocs(text: string, mode: 'summary' | 'strip'): string {
+function compactLegacyPtcSdkInterfaces(text: string, mode: 'summary' | 'strip'): string {
   const argsStart = text.indexOf('interface ToolArgsMap {')
   if (argsStart < 0) return text
   const outStart = text.indexOf('interface ToolOutputMap {', argsStart)
   const searchFrom = outStart >= 0 ? outStart : argsStart
-  const fenceEnd = text.indexOf('```', searchFrom)
-  const end = fenceEnd >= 0 ? fenceEnd : text.length
+  const end = findStandaloneClosingFence(text, searchFrom)
   const rewriteSection = (section: string, keepTopLevel: boolean): string =>
     section.replace(SDK_JSDOC_LINE_RE, (_match, indent: string, body: string) => {
       if (mode !== 'summary' || !keepTopLevel || indent.length > 2) return ''
-      const clean = body.replace(/^\s*\*\s?/gm, ' ').replace(/\s+/g, ' ').trim()
-      if (!clean) return ''
-      const clipped = clean.length <= 100 ? clean : `${clean.slice(0, 99).trimEnd()}…`
-      return `${indent}/** ${clipped} */\n`
+      const clipped = clipSingleLineSummary(body)
+      return clipped ? `${indent}/** ${clipped} */\n` : ''
     })
   const head = text.slice(0, argsStart)
   const tail = text.slice(end)
@@ -232,6 +246,67 @@ function compactSdkJsDocs(text: string, mode: 'summary' | 'strip'): string {
 }
 
 /**
+ * 压缩 DSH 0.4.x PTC 模式逐工具渲染的 `Available \`run_code\` tool \`<name>\`:` 分节：
+ * - `summary`：保留标题行、工具描述的单行摘要（≤100 字符）与完整 TS 签名，移除代码块内全部独立行 JSDoc；
+ * - `strip`：移除标题与代码块之间的描述段以及代码块内全部独立行 JSDoc，完整保留标题与 TS 签名。
+ */
+function compactV04PtcToolSections(text: string, mode: 'summary' | 'strip'): string {
+  if (!text.includes('Available `run_code` tool `')) return text
+  V04_PTC_TOOL_HEADING_RE.lastIndex = 0
+  const chunks: string[] = []
+  let cursor = 0
+  for (let match = V04_PTC_TOOL_HEADING_RE.exec(text); match !== null; match = V04_PTC_TOOL_HEADING_RE.exec(text)) {
+    const headingStart = match.index
+    if (headingStart < cursor) continue
+    const headingEnd = headingStart + match[0].length
+    const fenceOpen = text.indexOf('\n```ts\n', headingEnd)
+    if (fenceOpen < 0) continue
+    const between = text.slice(headingEnd, fenceOpen)
+    // 防御：确保 heading 与 ```ts 之间未跨过其他围栏或下一工具节
+    if (between.includes('Available `run_code` tool `') || between.includes('\n```')) continue
+    const codeStart = fenceOpen + '\n```ts\n'.length
+    const codeEnd = findStandaloneClosingFence(text, codeStart)
+    if (codeEnd >= text.length) continue
+    const codeBody = text.slice(codeStart, codeEnd)
+    const trimmedCode = codeBody.trimStart()
+    if (!trimmedCode.startsWith('tools.') && !trimmedCode.startsWith('tools[')) continue
+
+    const compactedCode = codeBody.replace(SDK_JSDOC_LINE_RE, '')
+    const rawDesc = between.trim()
+    let descPart = ''
+    if (mode === 'summary' && rawDesc.length > 0) {
+      const clipped = clipSingleLineSummary(rawDesc)
+      if (clipped) descPart = `\n\n${clipped}`
+    }
+
+    chunks.push(text.slice(cursor, headingEnd), descPart, '\n```ts\n', compactedCode)
+    cursor = codeEnd
+    V04_PTC_TOOL_HEADING_RE.lastIndex = codeEnd
+  }
+  if (chunks.length === 0) return text
+  chunks.push(text.slice(cursor))
+  return chunks.join('')
+}
+
+/**
+ * 仅压缩 PTC 模式注入在 `system` 消息里的 SDK 注释/描述（同时兼容 DSH 0.3.x 与 0.4.x 渲染格式）。
+ * 不改动任何工具名、参数名、类型、枚举、可选标记或非 SDK 指令正文。
+ */
+function compactSdkJsDocs(text: string, mode: 'summary' | 'strip'): string {
+  const afterLegacy = compactLegacyPtcSdkInterfaces(text, mode)
+  return compactV04PtcToolSections(afterLegacy, mode)
+}
+
+export type SystemBudgetCompactionMode = 'summary' | 'strip'
+
+interface SystemBudgetCompactionResult {
+  readonly messages: readonly RequestMessage[]
+  readonly originalBytes: number
+  readonly mode?: SystemBudgetCompactionMode
+  readonly savedBytes: number
+}
+
+/**
  * 当首条或冷重放消息总量超出 `budget` 时，优先渐进压缩 `role === 'system'` 中的 PTC SDK JSDoc 注释，
  * 避免 `system` 消息自身突破 `agy acp` 单次 `USER_INPUT` 上限导致末尾用户请求被截断。
  * 始终返回新对象，绝不原地修改调用方的 `messages`。
@@ -240,12 +315,14 @@ function compactSystemMessagesForBudget(
   messages: readonly RequestMessage[],
   fixedBytes: number,
   budget: number,
-): readonly RequestMessage[] {
-  if (!Number.isFinite(budget)) return messages
+): SystemBudgetCompactionResult {
   const totalBytes = (list: readonly RequestMessage[]): number =>
     fixedBytes + list.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
-  if (totalBytes(messages) <= budget) return messages
-  const applyMode = (mode: 'summary' | 'strip'): RequestMessage[] =>
+  const originalBytes = totalBytes(messages)
+  if (!Number.isFinite(budget) || originalBytes <= budget) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const applyMode = (mode: SystemBudgetCompactionMode): RequestMessage[] =>
     messages.map((message) => {
       if (message.role !== 'system') return message
       let changed = false
@@ -261,8 +338,20 @@ function compactSystemMessagesForBudget(
       return changed ? ({ ...message, content } as RequestMessage) : message
     })
   const summarized = applyMode('summary')
-  if (totalBytes(summarized) <= budget) return summarized
-  return applyMode('strip')
+  const summarizedBytes = totalBytes(summarized)
+  if (summarizedBytes <= budget) {
+    const savedBytes = Math.max(0, originalBytes - summarizedBytes)
+    return savedBytes > 0
+      ? { messages: summarized, originalBytes, mode: 'summary', savedBytes }
+      : { messages, originalBytes, savedBytes: 0 }
+  }
+  const stripped = applyMode('strip')
+  const strippedBytes = totalBytes(stripped)
+  const savedBytes = Math.max(0, originalBytes - strippedBytes)
+  if (savedBytes > 0) {
+    return { messages: stripped, originalBytes, mode: 'strip', savedBytes }
+  }
+  return { messages, originalBytes, savedBytes: 0 }
 }
 
 export interface FullPromptBudgetReport {
@@ -274,6 +363,10 @@ export interface FullPromptBudgetReport {
   elidedToolResults: number
   /** 被整体省略的较早消息条数。 */
   droppedMessages: number
+  /** 若触发了 PTC SDK system 注释渐进压缩，记录最终档位。 */
+  compactedSystemMode?: SystemBudgetCompactionMode
+  /** 通过 PTC SDK system 注释压缩节省的 UTF-8 字节数。 */
+  compactedSystemSavedBytes?: number
 }
 
 export interface FullPromptOptions extends ImageContentOptions {
@@ -417,8 +510,15 @@ export async function buildFullPrompt(
   )
   const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
   const prepared = compactSystemMessagesForBudget(messages, fixedBytes, budget)
-  const fitted = fitMessagesToBudget(prepared, fixedBytes, budget)
-  if (fitted.report.elidedToolResults > 0 || fitted.report.droppedMessages > 0) options.onBudget?.(fitted.report)
+  const fitted = fitMessagesToBudget(prepared.messages, fixedBytes, budget)
+  const report: FullPromptBudgetReport = {
+    ...fitted.report,
+    originalBytes: prepared.originalBytes,
+    ...(prepared.mode ? { compactedSystemMode: prepared.mode, compactedSystemSavedBytes: prepared.savedBytes } : {}),
+  }
+  if (report.elidedToolResults > 0 || report.droppedMessages > 0 || report.compactedSystemMode !== undefined) {
+    options.onBudget?.(report)
+  }
   await appendMessageContent(content, fitted.messages, options)
   if (current) content.push(current)
   return content

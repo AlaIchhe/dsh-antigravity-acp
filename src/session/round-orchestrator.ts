@@ -714,9 +714,13 @@ export class RoundOrchestrator {
           ...imageOpts,
           enableNativeImageGeneration: nativeImageGenEnabled,
           onBudget: (report) => {
+            const systemNote =
+              report.compactedSystemMode !== undefined
+                ? `、压缩 PTC SDK 注释(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`
+                : ''
             this.#deps.log?.warn(
               `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
-                `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条`,
+                `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条${systemNote}`,
             )
           },
         })
