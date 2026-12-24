@@ -14,7 +14,7 @@ import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessag
 
 type GenerateOptions = LlmGenerateOptions<string>
 
-import { isDirectUserRequest, isTurnDriverRequest } from './transcript.js'
+import { isDirectUserRequest, isTurnDriverRequest, lastAssistantFromOtherProvider } from './transcript.js'
 
 export const ROUTE_FINGERPRINT_VERSION = 3
 
@@ -569,6 +569,53 @@ export function hasMatchingTailOutputWithNewInput(
   const tail = messages.slice(tailStart)
   if (tail.some((message) => message.role === 'tool')) return false
   return incrementalMessages(messages, tailStart).length > 0
+}
+
+/**
+ * 兜底判断：当消息条数因宿主/插件退休历史注入而 `<= sentCount`（且无 `compact-checkpoint`）时，
+ * 验证历史中仍保留上一轮已交付的 `outputHash` 连续 assistant 输出，且其后出现明确来自其它 provider
+ * 的最新回复与新输入（含跨 provider 工具续轮回包）。
+ *
+ * 用于区分「历史注入缩减 + 跨 provider 切回（应平滑 reset-fresh）」与
+ * 「重复发送旧前缀 / 截断回退到早期轮次（仍应保持 unrecoverable）」。
+ */
+export function hasForeignSwitchbackAfterOutput(
+  messages: readonly RequestMessage[],
+  expectedOutputHash: string | undefined,
+  provider: string,
+): boolean {
+  if (expectedOutputHash === undefined || messages.length === 0) return false
+  if (!lastAssistantFromOtherProvider(messages, provider)) return false
+
+  let tailStart = messages.length
+  while (tailStart > 0 && messages[tailStart - 1]!.role !== 'assistant') {
+    tailStart -= 1
+  }
+  if (tailStart === messages.length || tailStart === 0) return false
+  if (incrementalMessages(messages, tailStart).length === 0) return false
+
+  let index = tailStart
+  while (index > 0 && messages[index - 1]!.role === 'assistant') {
+    index -= 1
+  }
+  while (index > 0) {
+    while (index > 0 && messages[index - 1]!.role !== 'assistant') {
+      index -= 1
+    }
+    if (index === 0) break
+    const spanEnd = index
+    while (index > 0 && messages[index - 1]!.role === 'assistant') {
+      index -= 1
+    }
+    const blocks: ContentBlock[] = []
+    for (let cursor = index; cursor < spanEnd; cursor += 1) {
+      blocks.push(...messages[cursor]!.content)
+    }
+    if (outputHash(blocks) === expectedOutputHash) {
+      return lastAssistantFromOtherProvider(messages.slice(spanEnd), provider)
+    }
+  }
+  return false
 }
 
 export function outputHash(blocks: readonly ContentBlock[]): string {
