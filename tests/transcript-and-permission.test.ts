@@ -610,6 +610,117 @@ describe('transcript & prompt-blocks', () => {
     expect(text).not.toContain('TOOL-CODE-0-')
     expect(text).not.toContain('REASON-0-')
   })
+
+  it('protects ContextForm instructions/recall/developer tool deltas, preserves checkpoints & short tool args, and stages lastAssistant reasoning before tool args', async () => {
+    const sys = { role: 'system', content: [{ type: 'text', text: 'SYS' }] } as unknown as RequestMessage
+    const spineCheckpoint = {
+      role: 'user',
+      content: [{ type: 'text', text: 'SPINE-CHECKPOINT-ANCHOR' }],
+      source: { kind: 'spine-checkpoint' },
+    } as unknown as RequestMessage
+    const oldUser = {
+      role: 'user',
+      content: [{ type: 'text', text: `OLD-TURN-${'x'.repeat(2000)}` }],
+      source: { kind: 'user' },
+    } as unknown as RequestMessage
+    const oldAssistant = makeAssistantMessage(`OLD-ANSWER-${'y'.repeat(2000)}`)
+    const req = {
+      role: 'user',
+      content: [{ type: 'text', text: 'current request' }],
+      source: { kind: 'user' },
+    } as unknown as RequestMessage
+    const assistantWithShortArg = {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: `LONG-REASONING-${'r'.repeat(4000)}` },
+        { type: 'tool-call', id: 'call_short', name: 'read', arguments: '{"file_path":"a.ts"}' },
+      ],
+    } as unknown as RequestMessage
+    const shortResult = {
+      role: 'tool',
+      toolCallId: 'call_short',
+      content: [{ type: 'text', text: 'ok' }],
+    } as unknown as RequestMessage
+    const lastAssistantWithLongReasoning = {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: `LAST-REASONING-${'z'.repeat(4500)}` },
+        { type: 'tool-call', id: 'call_last', name: 'edit', arguments: '{"file_path":"keep-last-arg.ts","line":12}' },
+      ],
+    } as unknown as RequestMessage
+    const lastToolResult = {
+      role: 'tool',
+      toolCallId: 'call_last',
+      content: [{ type: 'text', text: 'edit error at line 12' }],
+    } as unknown as RequestMessage
+    const protectedInstructions = {
+      role: 'user',
+      content: [{ type: 'text', text: `PROTECTED-SKILL-INSTRUCTIONS-${'i'.repeat(1200)}` }],
+      source: { kind: 'skill', form: 'instructions' },
+    } as unknown as RequestMessage
+    const protectedRecall = {
+      role: 'user',
+      content: [{ type: 'text', text: `PROTECTED-MEMORY-RECALL-${'m'.repeat(1200)}` }],
+      source: { kind: 'world', form: 'recall' },
+    } as unknown as RequestMessage
+    const protectedDevToolDelta = {
+      role: 'developer',
+      content: [{ type: 'tool-addition', toolName: 'dynamic_tool_keep' }],
+    } as unknown as RequestMessage
+    const transientNotice = {
+      role: 'user',
+      content: [{ type: 'text', text: `TRANSIENT-NOTICE-${'n'.repeat(2500)}` }],
+      source: { kind: 'runtime-context', form: 'notice', summary: 'env' },
+    } as unknown as RequestMessage
+
+    const messages = [
+      sys,
+      spineCheckpoint,
+      oldUser,
+      oldAssistant,
+      req,
+      assistantWithShortArg,
+      shortResult,
+      lastAssistantWithLongReasoning,
+      lastToolResult,
+      protectedInstructions,
+      protectedRecall,
+      protectedDevToolDelta,
+      transientNotice,
+    ]
+
+    let report: { elidedAssistantMessages: number; droppedNotices: number; droppedMessages: number } | undefined
+    const prompt = await buildFullPrompt(undefined, messages, [], {
+      supported: false,
+      byteBudget: 6_500,
+      onBudget: (r) => {
+        report = r
+      },
+    })
+    const text = prompt
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+
+    // 1. 压缩检查点永不被 Step 2 整条丢弃（即使更早普通消息被丢弃）
+    expect(report?.droppedMessages).toBeGreaterThan(0)
+    expect(text).toContain('SPINE-CHECKPOINT-ANCHOR')
+    expect(text).not.toContain('OLD-TURN-')
+
+    // 2. ContextForm=instructions / recall 与含 tool-addition 的 developer 消息受保护，仅省略瞬态 notice
+    expect(report?.droppedNotices).toBe(1)
+    expect(text).toContain('PROTECTED-SKILL-INSTRUCTIONS-')
+    expect(text).toContain('PROTECTED-MEMORY-RECALL-')
+    expect(text).toContain('dynamic_tool_keep')
+    expect(text).not.toContain('TRANSIENT-NOTICE-')
+
+    // 3. 单块门控不误抹 22B 短工具参数；lastAssistant 先压长 reasoning、保留其 tool-call.arguments
+    expect(report?.elidedAssistantMessages).toBe(2)
+    expect(text).toContain('a.ts')
+    expect(text).toContain('keep-last-arg.ts')
+    expect(text).not.toContain('LONG-REASONING-')
+    expect(text).not.toContain('LAST-REASONING-')
+  })
 })
 
 describe('permission handoff & diagnostics', () => {

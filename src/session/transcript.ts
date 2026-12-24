@@ -452,9 +452,23 @@ function elidedToolMessage(message: RequestMessage, originalBytes: number): Requ
   } as RequestMessage
 }
 
+/** 遵循 DSH `ContextForm` 契约：规则/记忆召回/目录/中继绝不当作可丢弃的瞬态通知省略。 */
+const PROTECTED_CONTEXT_FORMS = new Set(['instructions', 'recall', 'catalog', 'relay'])
+
+function messageContextForm(message: RequestMessage): string | undefined {
+  const src = messageSource(message)
+  return typeof src?.form === 'string' ? src.form : undefined
+}
+
+function hasProtectedDeveloperBlocks(message: RequestMessage): boolean {
+  return message.content.some((block) => block.type === 'tool-addition' || block.type === 'tool-removal')
+}
+
 function isBudgetElidableNotice(message: RequestMessage): boolean {
   if (isCompactionCheckpointMessage(message)) return false
-  if (message.role === 'developer') return true
+  const form = messageContextForm(message)
+  if (form !== undefined && PROTECTED_CONTEXT_FORMS.has(form)) return false
+  if (message.role === 'developer') return !hasProtectedDeveloperBlocks(message)
   if (message.role !== 'user') return false
   if (isTurnDriverRequest(message)) return false
   return true
@@ -474,26 +488,47 @@ function elidedNoticeMessage(message: RequestMessage, originalBytes: number): Re
   } as RequestMessage
 }
 
-function elidedAssistantMessage(message: RequestMessage): RequestMessage {
-  // 多步工具续轮会把每一轮的 reasoning 与 tool-call 参数（如整段 run_code 源码）全部写进历史。
-  // 预算紧张时只压缩较早助手消息的这两类内部细节，保留 tool-call id/name、可见回复正文与最近一条助手消息。
+type AssistantElisionTarget = 'reasoning' | 'tool-args'
+
+/**
+ * 按单块级严格长度门控压缩助手消息内部细节（仅当替换后单块严格变短时才替换，绝不误抹短参数）：
+ * - `reasoning`：压缩 `@deepseek-ai/dsh-llm` 的 `reasoning` 块（兼防御性兼容 `thinking`）；
+ * - `tool-args`：压缩较长的 `tool-call.arguments`（如整段 `run_code` 源码），保留 `id`、`name` 与可见回复正文。
+ */
+function elideAssistantDetails(message: RequestMessage, target: AssistantElisionTarget): RequestMessage {
   let changed = false
   const content = message.content.map((block) => {
     const raw = block as unknown as { type?: unknown; text?: unknown; arguments?: unknown }
-    if ((raw.type === 'reasoning' || raw.type === 'thinking') && typeof raw.text === 'string' && raw.text.length > 0) {
+    if (
+      target === 'reasoning' &&
+      (raw.type === 'reasoning' || raw.type === 'thinking') &&
+      typeof raw.text === 'string' &&
+      raw.text.length > 0
+    ) {
+      const originalBytes = utf8Bytes(raw.text)
+      const replacement = `[较早推理已省略（原约 ${originalBytes} 字节）]`
+      if (utf8Bytes(replacement) >= originalBytes) return block
       changed = true
       return {
         ...(block as unknown as Record<string, unknown>),
-        text: `[较早推理已省略（原约 ${utf8Bytes(raw.text)} 字节）]`,
+        text: replacement,
       } as unknown as RequestMessage['content'][number]
     }
-    if (raw.type === 'tool-call' && typeof raw.arguments === 'string' && raw.arguments.length > 0) {
+    if (
+      target === 'tool-args' &&
+      raw.type === 'tool-call' &&
+      typeof raw.arguments === 'string' &&
+      raw.arguments.length > 0
+    ) {
+      const originalBytes = utf8Bytes(raw.arguments)
+      const replacement = JSON.stringify({
+        _dshElided: `较早工具调用参数已省略（原约 ${originalBytes} 字节）`,
+      })
+      if (utf8Bytes(replacement) >= originalBytes) return block
       changed = true
       return {
         ...(block as unknown as Record<string, unknown>),
-        arguments: JSON.stringify({
-          _dshElided: `较早工具调用参数已省略（原约 ${utf8Bytes(raw.arguments)} 字节）`,
-        }),
+        arguments: replacement,
       } as unknown as RequestMessage['content'][number]
     }
     return block
@@ -516,12 +551,12 @@ function droppedMarker(count: number): RequestMessage {
 /**
  * 在字节预算内挑选要重放的消息：
  * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
- * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
+ * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system / 非压缩检查点消息，并插入一条省略说明；
  * 3. 仍超出再省略当前请求之后、最后一条 assistant 之前的工具结果；
- * 4. 仍超出再压缩当前请求之后、最后一条 assistant 之前 assistant 消息的 reasoning/tool-call 参数（保留 id/name/可见正文）；
- * 5. 仍超出再省略当前请求之后、最后一条 assistant 之前的宿主上下文通知与 developer 注入；
- * 6. 最后兜底省略最后一条 assistant 之后仍超限的宿主上下文通知与 developer 注入；极端时压缩最近一条 assistant 的内部细节。
- * 系统消息、最新用户请求、中继驱动消息、压缩检查点、assistant 可见正文与最后一条 assistant 之后的最新工具结果永不省略；短对话原样返回。
+ * 4. 仍超出先压缩当前请求之后、最后一条 assistant 之前 assistant 消息的 reasoning，再按单块门控压缩其长 tool-call 参数；
+ * 5. 仍超出再省略当前请求之后的可省略瞬态宿主通知（先 lastAssistant 之前、再其后，遵循 ContextForm 保护规则/记忆/工具增量）；
+ * 6. 极端超限时先压缩最近一条 assistant 的 reasoning，仍超预算才压缩其长 tool-call 参数（保留 id/name/可见正文）。
+ * 系统消息、压缩检查点、最新用户请求、中继驱动消息、受保护指令/记忆/工具目录增量、assistant 可见正文与最后一条 assistant 之后的最新工具结果永不省略；短对话原样返回。
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -558,6 +593,7 @@ export function fitMessagesToBudget(
   const workingSizes = [...sizes]
   let total = originalBytes
   const markerBytes = utf8Bytes(encodeMessage(droppedMarker(9999)))
+  const trimmedAssistants = new Set<number>()
 
   const elide = (index: number): void => {
     const message = working[index]
@@ -570,16 +606,20 @@ export function fitMessagesToBudget(
     workingSizes[index] = size
     report.elidedToolResults += 1
   }
-  const trimAssistant = (index: number): void => {
+  const trimAssistant = (index: number, target: AssistantElisionTarget): void => {
     const message = working[index]
     if (message?.role !== 'assistant') return
-    const replaced = elidedAssistantMessage(message)
+    const replaced = elideAssistantDetails(message, target)
+    if (replaced === message) return
     const size = utf8Bytes(encodeMessage(replaced))
     if (size >= (workingSizes[index] ?? 0)) return
     total -= (workingSizes[index] ?? 0) - size
     working[index] = replaced
     workingSizes[index] = size
-    report.elidedAssistantMessages += 1
+    if (!trimmedAssistants.has(index)) {
+      trimmedAssistants.add(index)
+      report.elidedAssistantMessages += 1
+    }
   }
 
   for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
@@ -587,7 +627,7 @@ export function fitMessagesToBudget(
   let dropped = 0
   for (let index = 0; index < latestIndex && total + (dropped > 0 ? markerBytes : 0) > budget; index += 1) {
     const message = working[index]
-    if (!message || message.role === 'system') continue
+    if (!message || message.role === 'system' || isCompactionCheckpointMessage(message)) continue
     total -= workingSizes[index] ?? 0
     working[index] = undefined
     dropped += 1
@@ -615,11 +655,17 @@ export function fitMessagesToBudget(
   }
 
   for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) elide(index)
-  for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) trimAssistant(index)
+  for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) {
+    trimAssistant(index, 'reasoning')
+  }
+  for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) {
+    trimAssistant(index, 'tool-args')
+  }
   for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) elideNotice(index)
   for (let index = lastAssistant + 1; index < messages.length && total > budget; index += 1) elideNotice(index)
-  // 极端情况下当前回合只有一个超大助手工具调用：最后才压缩最近一条助手消息的内部细节，仍保留可见正文与调用 id/name。
-  if (total > budget && lastAssistant > latestIndex) trimAssistant(lastAssistant)
+  // 极端情况下先只压缩最近一条助手的 reasoning，保住紧随最新工具结果的 tool-call 参数；仍超预算才压缩其长参数。
+  if (total > budget && lastAssistant > latestIndex) trimAssistant(lastAssistant, 'reasoning')
+  if (total > budget && lastAssistant > latestIndex) trimAssistant(lastAssistant, 'tool-args')
 
   const result: RequestMessage[] = []
   let markerInserted = false
