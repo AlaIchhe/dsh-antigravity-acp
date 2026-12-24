@@ -4,6 +4,17 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.5.2 · 2026-12-24（识别 `dsh-live-compact` 检查点、完善长工具续轮冷重放预算裁剪与同步 `agy 1.6.4` 基线）
+
+- **修复：识别 `dsh-live-compact` 检查点并防止复用误判 `AGY_SESSION_UNRECOVERABLE`（PR #41）**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
+  - 统一抽象 `isCompactionCheckpointMessage()` 识别 `compact-checkpoint`、`spine-checkpoint` 与 `spine-fold`，并在 `hasCompactionCheckpoint()` 与 `isRetirableInjectedMessage()` 中复用；`dsh-live-compact` 剪枝导致消息数缩减时平滑走 `reset-fresh`，同时保护压缩分叉不误分叉过期源会话。
+- **改进：完善长多步工具续轮的冷重放字节预算裁剪并强化 DSH 契约边界（PR #41 及契约修整）**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：
+  - 预算超限时优先对历史段重复的当前用户请求正文去重（保留图片等非文本块，正文仍由末尾 `<dsh-current-request>` 完整携带），再按需执行 PTC SDK 注释压缩与分层裁剪。
+  - 新增单块级长度门控的助手内部细节分层裁剪（先旧 `reasoning` → 再旧长 `tool-call.arguments` → 瞬态宿主通知 → `lastAssistant` `reasoning` → 极端兜底 `lastAssistant` 长 `tool-call.arguments`），绝不误抹短工具参数或反向膨胀；遵循 DSH `ContextForm` 契约保护 `instructions` / `recall` / `catalog` / `relay` 及含 `tool-addition` / `tool-removal` 的 `developer` 消息，并在第 2 步丢弃循环中显式保留压缩检查点。
+  - 扩展 `FullPromptBudgetReport` 与 `onBudget` 日志统计（`elidedAssistantMessages`、`droppedNotices`、`dedupedCurrentRequestSavedBytes`）。
+- **契约基线同步**：同步 `agy 1.6.4` 真实契约快照与文档基线版本号（[tests/contracts/fixtures/agy-contract-snapshot.json](../tests/contracts/fixtures/agy-contract-snapshot.json)、[README.md](../README.md)、[docs/reference.md](reference.md)）。
+- **验证**：`npm run check`（`agy 1.6.4` 基线通过，27 套件，373 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，371 passed / 6 skipped）全部通过；已补充 `spine-checkpoint`/`spine-fold` 复用与分叉、`ContextForm`/工具增量保护、单块门控与分层裁剪回归测试（[tests/session-continuity.test.ts](../tests/session-continuity.test.ts)、[tests/transcript-and-permission.test.ts](../tests/transcript-and-permission.test.ts)）。
+
 ## 2.5.1 · 2026-12-24（修复跨 provider 工具调用切回锁死与超限 PTC SDK system 截断）
 
 - **修复：已有会话映射下从其它 provider 执行工具调用后切回 Antigravity ACP 永久触发 `AGY_SESSION_UNRECOVERABLE`（#39 / PR #40）**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
