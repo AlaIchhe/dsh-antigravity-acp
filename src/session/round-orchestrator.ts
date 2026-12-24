@@ -714,13 +714,25 @@ export class RoundOrchestrator {
           ...imageOpts,
           enableNativeImageGeneration: nativeImageGenEnabled,
           onBudget: (report) => {
-            const systemNote =
-              report.compactedSystemMode !== undefined
-                ? `、压缩 PTC SDK 注释(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`
-                : ''
+            const extraNotes: string[] = []
+            if (report.elidedAssistantMessages > 0) {
+              extraNotes.push(`省略助手旧推理/调用参数 ${report.elidedAssistantMessages} 条`)
+            }
+            if (report.droppedNotices > 0) {
+              extraNotes.push(`宿主通知 ${report.droppedNotices} 条`)
+            }
+            if ((report.dedupedCurrentRequestSavedBytes ?? 0) > 0) {
+              extraNotes.push(`当前请求去重省 ${report.dedupedCurrentRequestSavedBytes}B`)
+            }
+            if (report.compactedSystemMode !== undefined) {
+              extraNotes.push(
+                `压缩 PTC SDK 注释(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`,
+              )
+            }
+            const suffix = extraNotes.length > 0 ? `、${extraNotes.join('、')}` : ''
             this.#deps.log?.warn(
               `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
-                `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条${systemNote}`,
+                `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条${suffix}`,
             )
           },
         })
