@@ -170,6 +170,89 @@ describe('transcript & prompt-blocks', () => {
     expect((midTurn[0] as { type: 'text'; text: string }).text).toContain(MID_TURN_EVENTS_OPEN)
     expect((midTurn[0] as { type: 'text'; text: string }).text).toContain('worker finished')
   })
+
+  it('progressively compacts oversized PTC SDK JSDocs inside system messages without mutating inputs', async () => {
+    const longDoc = `Tool summary line. ${'verbose '.repeat(30)}`
+    const paramDoc = `Parameter detail. ${'detail '.repeat(30)}`
+    const outDoc = `Output detail. ${'field '.repeat(30)}`
+    const systemText = [
+      'You are an AI agent powered by DeepSeek Harness.',
+      '```ts',
+      'interface ToolArgsMap {',
+      `  /** ${longDoc} */`,
+      '  bash: {',
+      `    /** ${paramDoc} */`,
+      '    command: string',
+      '  }',
+      '}',
+      'interface ToolOutputMap {',
+      `  /** ${outDoc} */`,
+      '  bash: { stdout: string }',
+      '}',
+      '```',
+    ].join('\n')
+    const sysMsg = {
+      role: 'system',
+      content: [{ type: 'text', text: systemText }],
+    } as unknown as RequestMessage
+    const userMsg = {
+      role: 'user',
+      content: [{ type: 'text', text: 'first message' }],
+      source: { kind: 'user' },
+    } as unknown as RequestMessage
+
+    const byteLen = (blocks: Awaited<ReturnType<typeof buildFullPrompt>>) =>
+      blocks.reduce((sum, b) => sum + (b.type === 'text' ? Buffer.byteLength(b.text, 'utf8') : 0), 0)
+
+    // 1. 预算充足时保持原文
+    const untouched = await buildFullPrompt(undefined, [sysMsg, userMsg], [], {
+      supported: false,
+      byteBudget: Number.POSITIVE_INFINITY,
+    })
+    const fullBytes = byteLen(untouched)
+    const untouchedText = untouched
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(untouchedText).toContain(paramDoc)
+    expect(untouchedText).toContain(outDoc)
+
+    // 2. 超预算先进入 summary 档：保留工具级单行摘要与结构，去掉参数/输出 JSDoc
+    const summarized = await buildFullPrompt(undefined, [sysMsg, userMsg], [], {
+      supported: false,
+      byteBudget: fullBytes - 1,
+    })
+    const summaryBytes = byteLen(summarized)
+    const summarizedText = summarized
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(summaryBytes).toBeLessThan(fullBytes)
+    expect(summarizedText).toContain('You are an AI agent powered by DeepSeek Harness.')
+    expect(summarizedText).toContain('/** Tool summary line.')
+    expect(summarizedText).toContain('… */')
+    expect(summarizedText).not.toContain(paramDoc)
+    expect(summarizedText).not.toContain(outDoc)
+    expect(summarizedText).toContain('command: string')
+    expect(summarizedText).toContain('stdout: string')
+    expect(summarizedText).toContain('first message')
+    // 不原地修改输入消息
+    expect((sysMsg.content[0] as { type: 'text'; text: string }).text).toBe(systemText)
+
+    // 3. 更紧预算升级为 strip 档：移除两段 SDK 接口内全部独立行 JSDoc
+    const stripped = await buildFullPrompt(undefined, [sysMsg, userMsg], [], {
+      supported: false,
+      byteBudget: summaryBytes - 1,
+    })
+    const strippedText = stripped
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(strippedText).not.toContain('Tool summary line.')
+    expect(strippedText).toContain('command: string')
+    expect(strippedText).toContain('stdout: string')
+    expect(strippedText).toContain('first message')
+  })
 })
 
 describe('permission handoff & diagnostics', () => {
