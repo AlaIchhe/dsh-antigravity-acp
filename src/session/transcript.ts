@@ -47,6 +47,11 @@ const DIRECT_REQUEST_SOURCE_KINDS = new Set([
 /** 子智能体/团队中继任务消息来源：在无直接用户消息的纯子会话中充当主请求，但在主会话工具续轮期间仍视为宿主通知。 */
 const AGENT_RELAY_SOURCE_KINDS = new Set(['agent-message', 'team-message'])
 
+/** 宿主 `/compact` 与 `dsh-live-compact` 产出的上下文压缩检查点来源。 */
+const COMPACTION_CHECKPOINT_SOURCE_KINDS = new Set(['compact-checkpoint', 'spine-checkpoint', 'spine-fold'])
+
+const CURRENT_REQUEST_DEDUP_PLACEHOLDER = '[当前用户消息正文见末尾 <dsh-current-request>。]'
+
 export const TOOL_POLICY_TEXT = [
   'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
   '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
@@ -96,6 +101,12 @@ export function isTurnDriverRequest(message: RequestMessage): boolean {
   const rawSource = (message as { readonly source?: unknown }).source
   if (!isRecord(rawSource)) return false
   return typeof rawSource.kind === 'string' && AGENT_RELAY_SOURCE_KINDS.has(rawSource.kind)
+}
+
+/** 判断消息是否为宿主 `/compact` 或 `dsh-live-compact` 产出的压缩检查点（`compact-checkpoint` / `spine-checkpoint` / `spine-fold`）。 */
+export function isCompactionCheckpointMessage(message: RequestMessage): boolean {
+  const src = messageSource(message)
+  return typeof src?.kind === 'string' && COMPACTION_CHECKPOINT_SOURCE_KINDS.has(src.kind)
 }
 
 export function hasPriorConversation(messages: readonly RequestMessage[]): boolean {
@@ -354,6 +365,52 @@ function compactSystemMessagesForBudget(
   return { messages, originalBytes, savedBytes: 0 }
 }
 
+interface CurrentRequestDedupResult {
+  readonly messages: readonly RequestMessage[]
+  readonly originalBytes: number
+  readonly savedBytes: number
+}
+
+/**
+ * 当冷重放总字节数超出预算且末尾已附带 `<dsh-current-request>` 正文块时，
+ * 先将历史队列中同一条最新用户请求的文本块替换为简短占位提示（保留图片等非文本块），
+ * 避免相同大文本在历史段与末尾当前请求段重复发送而挤占预算、触发不必要裁剪。
+ * 始终返回新对象，绝不原地修改调用方的 `messages`。
+ */
+function dedupeCurrentRequestForBudget(
+  messages: readonly RequestMessage[],
+  hasCurrentBlock: boolean,
+  fixedBytes: number,
+  budget: number,
+): CurrentRequestDedupResult {
+  const originalBytes = fixedBytes + messages.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
+  if (!hasCurrentBlock || !Number.isFinite(budget) || originalBytes <= budget) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const latest = latestUserRequest(messages)
+  const latestIndex = latest ? messages.lastIndexOf(latest) : -1
+  if (!latest || latestIndex < 0) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const hasNonEmptyText = latest.content.some((block) => block.type === 'text' && block.text.trim().length > 0)
+  if (!hasNonEmptyText) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const nonTextBlocks = latest.content.filter((block) => block.type !== 'text')
+  const replaced = {
+    ...latest,
+    content: [{ type: 'text', text: CURRENT_REQUEST_DEDUP_PLACEHOLDER }, ...nonTextBlocks],
+  } as RequestMessage
+  const beforeSize = utf8Bytes(encodeMessage(latest))
+  const afterSize = utf8Bytes(encodeMessage(replaced))
+  if (afterSize >= beforeSize) {
+    return { messages, originalBytes, savedBytes: 0 }
+  }
+  const next = [...messages]
+  next[latestIndex] = replaced
+  return { messages: next, originalBytes, savedBytes: beforeSize - afterSize }
+}
+
 export interface FullPromptBudgetReport {
   /** 裁剪前文本总字节数。 */
   originalBytes: number
@@ -361,8 +418,14 @@ export interface FullPromptBudgetReport {
   finalBytes: number
   /** 被替换为省略标记的工具结果条数。 */
   elidedToolResults: number
+  /** 被压缩掉 reasoning/tool-call 参数细节的 assistant 消息条数。 */
+  elidedAssistantMessages: number
   /** 被整体省略的较早消息条数。 */
   droppedMessages: number
+  /** 被替换为省略标记的宿主上下文通知条数。 */
+  droppedNotices: number
+  /** 通过历史段当前请求去重节省的 UTF-8 字节数（正文仍在末尾 `<dsh-current-request>` 完整保留）。 */
+  dedupedCurrentRequestSavedBytes?: number
   /** 若触发了 PTC SDK system 注释渐进压缩，记录最终档位。 */
   compactedSystemMode?: SystemBudgetCompactionMode
   /** 通过 PTC SDK system 注释压缩节省的 UTF-8 字节数。 */
@@ -389,6 +452,55 @@ function elidedToolMessage(message: RequestMessage, originalBytes: number): Requ
   } as RequestMessage
 }
 
+function isBudgetElidableNotice(message: RequestMessage): boolean {
+  if (isCompactionCheckpointMessage(message)) return false
+  if (message.role === 'developer') return true
+  if (message.role !== 'user') return false
+  if (isTurnDriverRequest(message)) return false
+  return true
+}
+
+function elidedNoticeMessage(message: RequestMessage, originalBytes: number): RequestMessage {
+  const nonTextBlocks = message.content.filter((block) => block.type !== 'text')
+  return {
+    ...message,
+    content: [
+      {
+        type: 'text',
+        text: `[DSH 冷重放字节预算：已省略本条宿主上下文通知（原约 ${originalBytes} 字节）。]`,
+      },
+      ...nonTextBlocks,
+    ],
+  } as RequestMessage
+}
+
+function elidedAssistantMessage(message: RequestMessage): RequestMessage {
+  // 多步工具续轮会把每一轮的 reasoning 与 tool-call 参数（如整段 run_code 源码）全部写进历史。
+  // 预算紧张时只压缩较早助手消息的这两类内部细节，保留 tool-call id/name、可见回复正文与最近一条助手消息。
+  let changed = false
+  const content = message.content.map((block) => {
+    const raw = block as unknown as { type?: unknown; text?: unknown; arguments?: unknown }
+    if ((raw.type === 'reasoning' || raw.type === 'thinking') && typeof raw.text === 'string' && raw.text.length > 0) {
+      changed = true
+      return {
+        ...(block as unknown as Record<string, unknown>),
+        text: `[较早推理已省略（原约 ${utf8Bytes(raw.text)} 字节）]`,
+      } as unknown as RequestMessage['content'][number]
+    }
+    if (raw.type === 'tool-call' && typeof raw.arguments === 'string' && raw.arguments.length > 0) {
+      changed = true
+      return {
+        ...(block as unknown as Record<string, unknown>),
+        arguments: JSON.stringify({
+          _dshElided: `较早工具调用参数已省略（原约 ${utf8Bytes(raw.arguments)} 字节）`,
+        }),
+      } as unknown as RequestMessage['content'][number]
+    }
+    return block
+  })
+  return changed ? ({ ...message, content } as RequestMessage) : message
+}
+
 function droppedMarker(count: number): RequestMessage {
   return {
     role: 'user',
@@ -405,9 +517,11 @@ function droppedMarker(count: number): RequestMessage {
  * 在字节预算内挑选要重放的消息：
  * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
  * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
- * 3. 仍超出再省略当前请求之后、最后一条 assistant 之前的工具结果。
- * 当前请求最后一条 assistant 之后的整批工具结果（含宿主通知穿插）保留，即使超预算。
- * 系统消息、最新用户请求及其后的 assistant 消息永不丢弃；短对话原样返回。
+ * 3. 仍超出再省略当前请求之后、最后一条 assistant 之前的工具结果；
+ * 4. 仍超出再压缩当前请求之后、最后一条 assistant 之前 assistant 消息的 reasoning/tool-call 参数（保留 id/name/可见正文）；
+ * 5. 仍超出再省略当前请求之后、最后一条 assistant 之前的宿主上下文通知与 developer 注入；
+ * 6. 最后兜底省略最后一条 assistant 之后仍超限的宿主上下文通知与 developer 注入；极端时压缩最近一条 assistant 的内部细节。
+ * 系统消息、最新用户请求、中继驱动消息、压缩检查点、assistant 可见正文与最后一条 assistant 之后的最新工具结果永不省略；短对话原样返回。
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -420,7 +534,9 @@ export function fitMessagesToBudget(
     originalBytes,
     finalBytes: originalBytes,
     elidedToolResults: 0,
+    elidedAssistantMessages: 0,
     droppedMessages: 0,
+    droppedNotices: 0,
   }
   if (!Number.isFinite(budget) || originalBytes <= budget) return { messages: [...messages], report }
 
@@ -454,6 +570,17 @@ export function fitMessagesToBudget(
     workingSizes[index] = size
     report.elidedToolResults += 1
   }
+  const trimAssistant = (index: number): void => {
+    const message = working[index]
+    if (message?.role !== 'assistant') return
+    const replaced = elidedAssistantMessage(message)
+    const size = utf8Bytes(encodeMessage(replaced))
+    if (size >= (workingSizes[index] ?? 0)) return
+    total -= (workingSizes[index] ?? 0) - size
+    working[index] = replaced
+    workingSizes[index] = size
+    report.elidedAssistantMessages += 1
+  }
 
   for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
 
@@ -474,7 +601,25 @@ export function fitMessagesToBudget(
       break
     }
   }
+  const elideNotice = (index: number): void => {
+    const message = working[index]
+    if (!message || !isBudgetElidableNotice(message)) return
+    const currentSize = workingSizes[index] ?? 0
+    const replaced = elidedNoticeMessage(message, currentSize)
+    const size = utf8Bytes(encodeMessage(replaced))
+    if (size >= currentSize) return
+    total -= currentSize - size
+    working[index] = replaced
+    workingSizes[index] = size
+    report.droppedNotices += 1
+  }
+
   for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) elide(index)
+  for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) trimAssistant(index)
+  for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) elideNotice(index)
+  for (let index = lastAssistant + 1; index < messages.length && total > budget; index += 1) elideNotice(index)
+  // 极端情况下当前回合只有一个超大助手工具调用：最后才压缩最近一条助手消息的内部细节，仍保留可见正文与调用 id/name。
+  if (total > budget && lastAssistant > latestIndex) trimAssistant(lastAssistant)
 
   const result: RequestMessage[] = []
   let markerInserted = false
@@ -509,14 +654,23 @@ export async function buildFullPrompt(
     0,
   )
   const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
-  const prepared = compactSystemMessagesForBudget(messages, fixedBytes, budget)
+  const deduped = dedupeCurrentRequestForBudget(messages, current !== undefined, fixedBytes, budget)
+  const prepared = compactSystemMessagesForBudget(deduped.messages, fixedBytes, budget)
   const fitted = fitMessagesToBudget(prepared.messages, fixedBytes, budget)
   const report: FullPromptBudgetReport = {
     ...fitted.report,
-    originalBytes: prepared.originalBytes,
+    originalBytes: deduped.originalBytes,
+    ...(deduped.savedBytes > 0 ? { dedupedCurrentRequestSavedBytes: deduped.savedBytes } : {}),
     ...(prepared.mode ? { compactedSystemMode: prepared.mode, compactedSystemSavedBytes: prepared.savedBytes } : {}),
   }
-  if (report.elidedToolResults > 0 || report.droppedMessages > 0 || report.compactedSystemMode !== undefined) {
+  if (
+    report.elidedToolResults > 0 ||
+    report.elidedAssistantMessages > 0 ||
+    report.droppedMessages > 0 ||
+    report.droppedNotices > 0 ||
+    report.dedupedCurrentRequestSavedBytes !== undefined ||
+    report.compactedSystemMode !== undefined
+  ) {
     options.onBudget?.(report)
   }
   await appendMessageContent(content, fitted.messages, options)

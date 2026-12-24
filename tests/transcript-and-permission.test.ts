@@ -390,6 +390,226 @@ describe('transcript & prompt-blocks', () => {
     expect(legacyText).not.toContain(outDoc)
     expect(legacyText).toContain('demo: { ok: boolean }')
   })
+
+  it('deduplicates oversized current user request in cold replay history before stripping SDK docs or dropping earlier turns', async () => {
+    const priorUser = {
+      role: 'user',
+      content: [{ type: 'text', text: 'earlier question kept intact' }],
+      source: { kind: 'user' },
+    } as unknown as RequestMessage
+    const priorAssistant = makeAssistantMessage('earlier answer kept intact')
+    const bigBody = 'DETAIL-BLOCK-'.repeat(400)
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+    const currentWithImage = {
+      role: 'user',
+      content: [
+        { type: 'text', text: bigBody },
+        {
+          type: 'image',
+          attachment: { attachmentId: 'att-dedup', mediaType: 'image/png', bytes: pngBytes.byteLength },
+        },
+      ],
+      source: { kind: 'user' },
+    } as unknown as RequestMessage
+
+    const byteLen = (blocks: Awaited<ReturnType<typeof buildFullPrompt>>) =>
+      blocks.reduce((sum, b) => sum + (b.type === 'text' ? Buffer.byteLength(b.text, 'utf8') : 0), 0)
+
+    const full = await buildFullPrompt('SYS', [priorUser, priorAssistant, currentWithImage], [], {
+      supported: true,
+      readImage: async (ref) => ({ ref, data: pngBytes }),
+      byteBudget: Number.POSITIVE_INFINITY,
+    })
+    const fullBytes = byteLen(full)
+
+    // 设定预算小于双份字节数、但大于去重后字节数：仅靠当前请求去重即可达标，不丢更早历史且保留图片块
+    const tightBudget = fullBytes - Math.floor(Buffer.byteLength(bigBody, 'utf8') / 2)
+    let report:
+      | {
+          originalBytes: number
+          finalBytes: number
+          droppedMessages: number
+          droppedNotices: number
+          dedupedCurrentRequestSavedBytes?: number
+        }
+      | undefined
+    const deduped = await buildFullPrompt('SYS', [priorUser, priorAssistant, currentWithImage], [], {
+      supported: true,
+      readImage: async (ref) => ({ ref, data: pngBytes }),
+      byteBudget: tightBudget,
+      onBudget: (r) => {
+        report = r
+      },
+    })
+    expect(byteLen(deduped)).toBeLessThanOrEqual(tightBudget)
+    expect(report?.dedupedCurrentRequestSavedBytes).toBeGreaterThan(4000)
+    expect(report?.droppedMessages).toBe(0)
+    expect(report?.droppedNotices).toBe(0)
+    expect(deduped.some((b) => b.type === 'image')).toBe(true)
+    const texts = deduped.filter((b) => b.type === 'text').map((b) => b.text)
+    expect(texts.join('\n')).toContain('earlier question kept intact')
+    expect(texts.join('\n')).toContain('earlier answer kept intact')
+    expect(texts.at(-1)).toContain(bigBody)
+    // 历史部分不再重复整段大文本，且绝不原地修改调用方的原始消息对象
+    expect(texts.slice(0, -1).join('\n')).not.toContain(bigBody)
+    expect((currentWithImage.content[0] as { type: 'text'; text: string }).text).toBe(bigBody)
+  })
+
+  it('elides oversized trailing host notices as last resort while preserving turn drivers, checkpoints, and latest tool results', async () => {
+    const userReq = {
+      role: 'user',
+      content: [{ type: 'text', text: 'do the task' }],
+      source: { kind: 'user' },
+    } as unknown as RequestMessage
+    const a1 = makeAssistantMessage('step 1')
+    const staleNotice = {
+      role: 'user',
+      content: [{ type: 'text', text: `STALE-NOTICE-${'S'.repeat(3000)}` }],
+      source: { kind: 'runtime-context', form: 'notice' },
+    } as unknown as RequestMessage
+    const devNotice = {
+      role: 'developer',
+      content: [{ type: 'text', text: `DEV-SNAPSHOT-${'D'.repeat(2500)}` }],
+    } as unknown as RequestMessage
+    const relayMsg = {
+      role: 'user',
+      content: [{ type: 'text', text: `AGENT-RELAY-${'R'.repeat(600)}` }],
+      source: { kind: 'agent-message' },
+    } as unknown as RequestMessage
+    const spineCard = {
+      role: 'user',
+      content: [{ type: 'text', text: `SPINE-CARD-${'C'.repeat(600)}` }],
+      source: { kind: 'spine-checkpoint' },
+    } as unknown as RequestMessage
+    const a2 = makeAssistantMessage('step 2')
+    const freshTool = {
+      role: 'tool',
+      toolCallId: 'tc-fresh',
+      isError: false,
+      content: [{ type: 'text', text: `FRESH-TOOL-${'T'.repeat(800)}` }],
+    } as unknown as RequestMessage
+    const freshNotice = {
+      role: 'user',
+      content: [{ type: 'text', text: `FRESH-NOTICE-${'F'.repeat(3500)}` }],
+      source: { kind: 'runtime-context', form: 'notice' },
+    } as unknown as RequestMessage
+
+    const messages = [userReq, a1, staleNotice, devNotice, relayMsg, spineCard, a2, freshTool, freshNotice]
+    // 1. 预算足以在仅省略 lastAssistant 之前的过期通知后达标：优先保留 lastAssistant 之后的新通知
+    const byteLen = (blocks: Awaited<ReturnType<typeof buildFullPrompt>>) =>
+      blocks.reduce((sum, b) => sum + (b.type === 'text' ? Buffer.byteLength(b.text, 'utf8') : 0), 0)
+    const full = await buildFullPrompt('SYS', messages, [], {
+      supported: false,
+      byteBudget: Number.POSITIVE_INFINITY,
+    })
+    const midBudget = byteLen(full) - 4000
+    let midReport: { droppedNotices: number; finalBytes: number } | undefined
+    const midPrompt = await buildFullPrompt('SYS', messages, [], {
+      supported: false,
+      byteBudget: midBudget,
+      onBudget: (r) => {
+        midReport = r
+      },
+    })
+    const midJoined = midPrompt
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(byteLen(midPrompt)).toBeLessThanOrEqual(midBudget)
+    expect(midReport?.droppedNotices).toBe(2)
+    expect(midJoined).not.toContain('STALE-NOTICE-')
+    expect(midJoined).not.toContain('DEV-SNAPSHOT-')
+    expect(midJoined).toContain('FRESH-NOTICE-')
+    expect(midJoined).toContain('AGENT-RELAY-')
+    expect(midJoined).toContain('SPINE-CARD-')
+    expect(midJoined).toContain('FRESH-TOOL-')
+
+    // 2. 预算更紧时连带省略 lastAssistant 之后的超大宿主通知，但仍保护中继消息、spine 检查点与最新工具结果
+    let tightReport: { droppedNotices: number; finalBytes: number } | undefined
+    const tightPrompt = await buildFullPrompt('SYS', messages, [], {
+      supported: false,
+      byteBudget: 4500,
+      onBudget: (r) => {
+        tightReport = r
+      },
+    })
+    const tightJoined = tightPrompt
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(tightReport?.droppedNotices).toBe(3)
+    expect(tightJoined).not.toContain('FRESH-NOTICE-')
+    expect(tightJoined).toContain('已省略本条宿主上下文通知')
+    expect(tightJoined).toContain('AGENT-RELAY-')
+    expect(tightJoined).toContain('SPINE-CARD-')
+    expect(tightJoined).toContain('FRESH-TOOL-')
+    expect(tightJoined).toContain('do the task')
+  })
+
+  it('elides old assistant reasoning and tool-call arguments before failing the budget on long multi-step tool loops', async () => {
+    const sys = {
+      role: 'system',
+      content: [{ type: 'text', text: `SYS-${'S'.repeat(12000)}` }],
+    } as unknown as RequestMessage
+    const req = {
+      role: 'user',
+      content: [{ type: 'text', text: 'continue the long tool loop' }],
+      source: { kind: 'user' },
+    } as unknown as RequestMessage
+    const steps: RequestMessage[] = []
+    for (let i = 0; i < 24; i += 1) {
+      steps.push({
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: `REASON-${i}-${'R'.repeat(900)}` },
+          {
+            type: 'tool-call',
+            id: `call-${i}`,
+            name: 'run_code',
+            arguments: JSON.stringify({ code: `TOOL-CODE-${i}-${'C'.repeat(1400)}` }),
+          },
+        ],
+      } as unknown as RequestMessage)
+      steps.push({
+        role: 'tool',
+        toolCallId: `call-${i}`,
+        isError: false,
+        content: [{ type: 'text', text: `TOOL-RESULT-${i}-${'T'.repeat(200)}` }],
+      } as unknown as RequestMessage)
+    }
+    const finalAssistant = {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'FINAL VISIBLE ANSWER' }],
+    } as unknown as RequestMessage
+    const messages = [sys, req, ...steps, finalAssistant]
+    let report:
+      | {
+          elidedToolResults: number
+          elidedAssistantMessages: number
+          droppedNotices: number
+          finalBytes: number
+        }
+      | undefined
+    const prompt = await buildFullPrompt(undefined, messages, [], {
+      supported: false,
+      byteBudget: 32_000,
+      onBudget: (r) => {
+        report = r
+      },
+    })
+    const text = prompt
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(report?.elidedAssistantMessages).toBeGreaterThan(0)
+    expect(report?.finalBytes).toBeLessThanOrEqual(32_000)
+    expect(text).toContain('continue the long tool loop')
+    expect(text).toContain('FINAL VISIBLE ANSWER')
+    expect(text).toContain('较早工具调用参数已省略')
+    expect(text).toContain('较早推理已省略')
+    expect(text).not.toContain('TOOL-CODE-0-')
+    expect(text).not.toContain('REASON-0-')
+  })
 })
 
 describe('permission handoff & diagnostics', () => {

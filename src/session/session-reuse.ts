@@ -14,7 +14,12 @@ import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessag
 
 type GenerateOptions = LlmGenerateOptions<string>
 
-import { isDirectUserRequest, isTurnDriverRequest, lastAssistantFromOtherProvider } from './transcript.js'
+import {
+  isCompactionCheckpointMessage,
+  isDirectUserRequest,
+  isTurnDriverRequest,
+  lastAssistantFromOtherProvider,
+} from './transcript.js'
 
 export const ROUTE_FINGERPRINT_VERSION = 3
 
@@ -49,14 +54,14 @@ const RETIRABLE_USER_CONTEXT_FORMS = new Set(['notice', 'snapshot'])
  * 判断消息是否为允许被宿主/插件原地退休而不破坏热复用的注入上下文：
  * - 全部 `role === 'developer'` 注入消息（如 `dsh-mnemon` 快照 / 工具目录增量）；
  * - `role === 'user'` 且非真实用户或子智能体驱动请求（`!isTurnDriverRequest(message)`）、
- *   非压缩检查点（`compact-checkpoint`）、且 `source.form` 明确声明为 `'notice'` / `'snapshot'`
+ *   非压缩检查点（`compact-checkpoint` / `spine-checkpoint` / `spine-fold`）、且 `source.form` 明确声明为 `'notice'` / `'snapshot'`
  *   的瞬态上下文（如 `dsh-world` 自动联想与闹钟快照、宿主 `runtime-context` 等）。
  */
 export function isRetirableInjectedMessage(message: RequestMessage): boolean {
+  if (isCompactionCheckpointMessage(message)) return false
   if (message.role === 'developer') return true
   if (message.role !== 'user') return false
   if (isTurnDriverRequest(message)) return false
-  if (messageSourceKind(message) === 'compact-checkpoint') return false
   const form = messageSourceForm(message)
   return form !== undefined && RETIRABLE_USER_CONTEXT_FORMS.has(form)
 }
@@ -153,9 +158,9 @@ export function systemMessagesDigest(messages: readonly RequestMessage[]): strin
     .digest('hex')
 }
 
-/** 判断消息序列是否包含宿主上下文压缩产生的 `compact-checkpoint`。 */
+/** 判断消息序列是否包含宿主 `/compact` 或 `dsh-live-compact` 产生的压缩检查点。 */
 export function hasCompactionCheckpoint(messages: readonly RequestMessage[]): boolean {
-  return messages.some((message) => messageSourceKind(message) === 'compact-checkpoint')
+  return messages.some((message) => isCompactionCheckpointMessage(message))
 }
 
 function stripImageOffloadedBlock(block: ContentBlock): unknown {

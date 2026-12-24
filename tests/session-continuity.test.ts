@@ -34,6 +34,7 @@ import {
   coreSkeletonPrefixHash,
   DSH_TOOL_RESULT_PRUNE_MARKER,
   developerMessageDigests,
+  hasCompactionCheckpoint,
   historyMessageMatches,
   incrementalMessages,
   isRetirableInjectedMessage,
@@ -3445,6 +3446,92 @@ describe('session continuity, persistence, fork & compaction', () => {
     } finally {
       await adapter2.dispose()
       await store2.close()
+    }
+  })
+
+  it('recognizes dsh-live-compact spine-checkpoint and spine-fold as compaction checkpoints across reuse and fork guards', () => {
+    const base = { provider: 'antigravity-acp', model: 'gemini-4-neon', system: 'SYS' }
+    const sys = createSystemMessage('sys')
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } })
+    const a1 = createAssistantMessage({
+      content: [{ type: 'text', text: 'reply 1' }],
+      source: { provider: base.provider, model: base.model },
+    })
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } })
+    const a2 = createAssistantMessage({
+      content: [{ type: 'text', text: 'reply 2' }],
+      source: { provider: base.provider, model: base.model },
+    })
+    const u3 = createUserMessage({ content: [{ type: 'text', text: 'turn 3' }], source: { kind: 'user' } })
+    const sentBeforeCut = [sys, u1, a1, u2, a2, u3]
+    const record: SessionMapEntry = {
+      sessionId: 'acp-spine-old',
+      cwd: '/work',
+      route: routeFingerprint(base),
+      routeBase: routeBaseFingerprint(base),
+      routeSystem: routeSystemFingerprint(base),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      sentCount: sentBeforeCut.length,
+      sentHash: prefixHash(sentBeforeCut),
+      coreSentCount: coreMessages(sentBeforeCut).length,
+      coreSentHash: corePrefixHash(sentBeforeCut),
+      coreSkeletonHash: coreSkeletonPrefixHash(sentBeforeCut),
+      outputHash: outputHash(a2.content),
+      accountId: 'primary',
+      updatedAt: Date.now(),
+    }
+
+    for (const kind of ['spine-checkpoint', 'spine-fold'] as const) {
+      const checkpoint = createUserMessage({
+        content: [{ type: 'text', text: `Spine extract (${kind})` }],
+        source: { kind, form: 'notice' } as never,
+      })
+      expect(hasCompactionCheckpoint([sys, checkpoint])).toBe(true)
+      expect(isRetirableInjectedMessage(checkpoint)).toBe(false)
+
+      // dsh-live-compact 原地切分历史后消息条数缩减（messages.length <= record.sentCount），应走 reset-fresh 而非锁死
+      const afterCut = [sys, checkpoint, u3]
+      expect(afterCut.length).toBeLessThanOrEqual(record.sentCount)
+      expect(evaluateRecordContinuity(record, { ...base, messages: afterCut }, '/work', 'primary')).toMatchObject({
+        ok: false,
+        kind: 'reset-fresh',
+      })
+
+      // 新会话送完含 spine 检查点的历史后，下一轮正常追加必须继续热复用，不得反复触发 reset-fresh
+      const a3 = createAssistantMessage({
+        content: [{ type: 'text', text: 'reply 3' }],
+        source: { provider: base.provider, model: base.model },
+      })
+      const u4 = createUserMessage({ content: [{ type: 'text', text: 'turn 4' }], source: { kind: 'user' } })
+      const postCutRecord: SessionMapEntry = {
+        ...record,
+        sessionId: `acp-spine-new-${kind}`,
+        sentCount: afterCut.length,
+        sentHash: prefixHash(afterCut),
+        coreSentCount: coreMessages(afterCut).length,
+        coreSentHash: corePrefixHash(afterCut),
+        coreSkeletonHash: coreSkeletonPrefixHash(afterCut),
+        outputHash: outputHash(a3.content),
+      }
+      expect(
+        evaluateRecordContinuity(postCutRecord, { ...base, messages: [...afterCut, a3, u4] }, '/work', 'primary'),
+      ).toMatchObject({ ok: true })
+
+      // 压缩分叉若 shadowedPrefix 已含 spine 检查点且未命中源会话锚点，必须拒绝分叉过期源会话
+      const compactCmd = createUserMessage({
+        content: [{ type: 'text', text: 'Summarize the conversation' }],
+        source: { kind: 'user' },
+      })
+      const fork = evaluateCompactionForkSource(
+        record,
+        { ...base, messages: [sys, checkpoint, u3, a3, compactCmd] },
+        '/work',
+        'primary',
+      )
+      expect(fork).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining('既有压缩检查点'),
+      })
     }
   })
 })
