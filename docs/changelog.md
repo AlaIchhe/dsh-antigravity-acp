@@ -4,6 +4,16 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.5.1 · 2026-12-24（修复跨 provider 工具调用切回锁死与超限 PTC SDK system 截断）
+
+- **修复：已有会话映射下从其它 provider 执行工具调用后切回 Antigravity ACP 永久触发 `AGY_SESSION_UNRECOVERABLE`（#39 / PR #40）**（[src/session/session-coordinator.ts](../src/session/session-coordinator.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
+  - 在 `evaluateRecordContinuity()` 对齐前缀后优先识别增量段中最新助手回复来自其它 provider（`lastAssistantFromOtherProvider(fresh, options.provider)`），直接走 `reset-fresh`（带完整历史冷重放重建新 ACP 会话并落盘 `resetPending: true`），同步修复 `record.cancelled === true` 切回误复用与 `tryForkFromParent` 跳过过期父会话边界。
+  - 在历史注入消息缩减导致 `messages.length <= record.sentCount` 且随后跨 provider 切回的场景下，通过 `hasForeignSwitchbackAfterOutput()` 锚定旧 `outputHash` 后平滑走 `reset-fresh`，同时保留同 provider 孤儿工具结果、来源不明助手、重复旧前缀、截断回退与系统提示变化等原有安全防线。
+- **修复：超限 PTC 模式 `system` 消息按需两档渐进压缩（同时支持 DSH `0.3.x` 与 `0.4.x` 渲染格式，PR #38 及补强）**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/round-orchestrator.ts](../src/session/round-orchestrator.ts)）：
+  - 将冷重放 `FULL_PROMPT_BYTE_BUDGET` 由 `150_000` 调整至 `140_000`（对齐 `agy 1.6.3` ~148–149 KB 单次 `USER_INPUT` 截断上限并保留余量）。
+  - 仅在总字节超预算时对 `role === 'system'` 中的 PTC SDK 文档执行两档非破坏渐进压缩（`summary` → `strip`），完整保留全部工具名、参数/返回 TypeScript 类型签名且绝不原地修改输入消息；同时兼容 DSH `0.3.x`（`interface ToolArgsMap` / `ToolOutputMap`，按独占行关闭围栏防内嵌反引号提前截断）与 DSH `0.4.x`（`Available \`run_code\` tool` 逐工具分节），并将压缩档位与节省字节接入 `FullPromptBudgetReport` / `onBudget` 日志。
+- **验证**：`npm run check`（27 套件，368 passed / 4 skipped）与 `CI=true npm run check`（26 套件通过 / 1 跳过，366 passed / 6 skipped）全部通过；已补齐跨 provider 切回全路径与 DSH `0.3.x`/`0.4.x` 双格式 PTC 压缩回归测试（[tests/session-continuity.test.ts](../tests/session-continuity.test.ts)、[tests/transcript-and-permission.test.ts](../tests/transcript-and-permission.test.ts)）。
+
 ## 2.5.0 · 2026-12-24（无破坏适配 DSH `v0.4.0-alpha.1`，同时兼容 DSH `0.3.x` 与 `0.4.x`）
 
 - **兼容：放宽宿主版本区间并升级开发期类型基线至 DSH `0.4.0-alpha.1` / `cordis@4.2.2-alpha.3`**（[package.json](../package.json)、[package-lock.json](../package-lock.json)、[README.md](../README.md)、[docs/reference.md](reference.md)）：
