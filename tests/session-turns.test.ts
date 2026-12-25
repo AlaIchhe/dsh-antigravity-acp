@@ -54,7 +54,7 @@ import { parsePromptTranscript } from './helpers/transcript-parser.js'
 
 const dirs: string[] = []
 afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
 })
 
 describe('session turns, tool continuation, cancellation & permissions', () => {

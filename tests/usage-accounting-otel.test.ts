@@ -227,7 +227,7 @@ describe('OTel receiver & McpToolBridge /v1/traces integration', () => {
   })
 
   it('rejects unauthorized token (401), gzip bomb & oversized body (413), and slow/hung POST body (408) asynchronously', async () => {
-    const bridge = new McpToolBridge({ otelBodyTimeoutMs: 60 })
+    const bridge = new McpToolBridge({ otelBodyTimeoutMs: 2_000 })
     bridges.push(bridge)
     await bridge.start()
 
@@ -261,41 +261,12 @@ describe('OTel receiver & McpToolBridge /v1/traces integration', () => {
     // 3. Oversized raw body (> OTEL_MAX_BODY_BYTES) rejected with 413 via streaming chunked upload
     const oversizedStatus = await new Promise<number>((resolve, reject) => {
       const target = new URL(url)
-      const req = httpRequest(
-        {
-          hostname: target.hostname,
-          port: target.port,
-          path: target.pathname,
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'transfer-encoding': 'chunked',
-            [OTEL_AUTH_HEADER]: otel.token,
-          },
-        },
-        (res) => {
-          res.resume()
-          resolve(res.statusCode ?? 0)
-        },
-      )
-      req.on('error', (err) => {
-        // Ignore EPIPE/ECONNRESET if server closed early after replying 413
-        if ((err as NodeJS.ErrnoException).code === 'EPIPE' || (err as NodeJS.ErrnoException).code === 'ECONNRESET')
-          return
-        reject(err)
-      })
-      const chunk = Buffer.alloc(512 * 1024, 0x20)
-      for (let i = 0; i < 5; i += 1) {
-        if (req.destroyed) break
-        req.write(chunk)
+      let settled = false
+      const settle = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        fn()
       }
-      if (!req.destroyed) req.end()
-    })
-    expect(oversizedStatus).toBe(413)
-
-    // 4. Slow/hung POST body times out cleanly with 408 without hanging server
-    const slowStatus = await new Promise<number>((resolve, reject) => {
-      const target = new URL(url)
       const req = httpRequest(
         {
           hostname: target.hostname,
@@ -310,13 +281,67 @@ describe('OTel receiver & McpToolBridge /v1/traces integration', () => {
         },
         (res) => {
           res.resume()
-          resolve(res.statusCode ?? 0)
+          settle(() => resolve(res.statusCode ?? 0))
           req.destroy()
         },
       )
       req.on('error', (err) => {
-        if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') return
-        reject(err)
+        const code = (err as NodeJS.ErrnoException).code
+        if (settled && (code === 'EPIPE' || code === 'ECONNRESET')) return
+        settle(() => reject(err))
+      })
+      const chunk = Buffer.alloc(64 * 1024, 0x20)
+      const totalChunks = Math.ceil((OTEL_MAX_BODY_BYTES + 64 * 1024) / chunk.byteLength)
+      let sent = 0
+      const pump = () => {
+        while (!settled && !req.destroyed && sent < totalChunks) {
+          sent += 1
+          if (!req.write(chunk)) {
+            req.once('drain', pump)
+            return
+          }
+        }
+        if (!settled && !req.destroyed) req.end()
+      }
+      pump()
+    })
+    expect(oversizedStatus).toBe(413)
+
+    // 4. Slow/hung POST body times out cleanly with 408 without hanging server
+    const slowBridge = new McpToolBridge({ otelBodyTimeoutMs: 80 })
+    bridges.push(slowBridge)
+    await slowBridge.start()
+    const slowOtel = slowBridge.otelConfig!
+    const slowUrl = `${slowOtel.endpoint}${OTEL_TRACES_PATH}`
+    const slowStatus = await new Promise<number>((resolve, reject) => {
+      const target = new URL(slowUrl)
+      let settled = false
+      const settle = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        fn()
+      }
+      const req = httpRequest(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: target.pathname,
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+            [OTEL_AUTH_HEADER]: slowOtel.token,
+          },
+        },
+        (res) => {
+          res.resume()
+          settle(() => resolve(res.statusCode ?? 0))
+          req.destroy()
+        },
+      )
+      req.on('error', (err) => {
+        if (settled && (err as NodeJS.ErrnoException).code === 'ECONNRESET') return
+        settle(() => reject(err))
       })
       req.write('{"partial":')
       // Intentionally never call req.end() to simulate hung sender
