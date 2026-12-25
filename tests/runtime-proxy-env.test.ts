@@ -1308,8 +1308,8 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       geminiDir: overrides.geminiDir,
       cliDirName: overrides.cliDirName,
     })
-    expect(paths.sourcePath).toBe('/home/alice/.gemini-work/antigravity-cli/settings.json')
-    expect(paths.targetPath).toBe('/home/alice/.gemini-work/antigravity-cli/custom-cli/settings.json')
+    expect(paths.sourcePath).toBe(join('/home/alice', '.gemini-work', 'antigravity-cli', 'settings.json'))
+    expect(paths.targetPath).toBe(join('/home/alice', '.gemini-work', 'antigravity-cli', 'custom-cli', 'settings.json'))
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)(

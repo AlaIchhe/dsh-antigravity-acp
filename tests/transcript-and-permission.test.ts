@@ -4,6 +4,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -845,7 +846,7 @@ describe('media-path-guard (Issue #13 offloaded image whitelist)', () => {
         toolCallId: 'tc-img-ok',
         name: 'read_file',
         kind: 'read',
-        rawInput: { Path: `file://${validFile}` },
+        rawInput: { Path: pathToFileURL(validFile).href },
       },
     })
     expect(
@@ -944,7 +945,7 @@ describe('media-path-guard (Issue #13 offloaded image whitelist)', () => {
           Prompt: 'a blue square icon',
           ImageName: 'blue_sq',
           AspectRatio: '16:9',
-          ImagePaths: [wsRefImg, `file://${generatedImg}`],
+          ImagePaths: [wsRefImg, pathToFileURL(generatedImg).href],
         }),
         enabledCtx,
       ),

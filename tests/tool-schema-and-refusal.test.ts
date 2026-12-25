@@ -5,6 +5,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import {
@@ -555,7 +556,7 @@ describe('agy verification URL unescaping & refusal classification', () => {
 
       // 2. 本回合已回传图片：允许读取当前账号当前会话的 media_0.png
       expect(
-        matchOffloadedMediaRead(mkReq(`file://${mediaFile}`), {
+        matchOffloadedMediaRead(mkReq(pathToFileURL(mediaFile).href), {
           sessionId: sid,
           hasDeliveredImage: true,
           allowedBrainRoots: [brainRoot],
@@ -568,7 +569,7 @@ describe('agy verification URL unescaping & refusal classification', () => {
         matchOffloadedMediaRead(
           mkReq(`file:///C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`),
           { sessionId: sid, hasDeliveredImage: true, allowedBrainRoots: [winBrain] },
-        ),
+        )?.replace(/\\/g, '/'),
       ).toBe(`C:/Users/demo/.gemini/antigravity-cli/brain/${sid}/.system_generated/steps/4/media_0.png`)
 
       // 4. 跨会话 / 跨账号 / 路径穿越 / 软链逃逸 / 非只读工具 / 多路径夹带一律拒绝

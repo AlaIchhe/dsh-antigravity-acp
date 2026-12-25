@@ -862,7 +862,8 @@ async function* readResponseChunks(
  */
 export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyCliInstallResult> {
   const target = options.target ?? resolveAgyCliTarget()
-  const isWindowsTarget = process.platform === 'win32' || target.platform.startsWith('windows_')
+  const isWindowsHost = process.platform === 'win32'
+  const isWindowsTarget = target.platform.startsWith('windows_')
   const destination = join(options.targetDir, target.executable)
   const exists =
     options.exists ??
@@ -870,7 +871,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       try {
         const info = await stat(path)
         if (!info.isFile()) return false
-        if (!isWindowsTarget) {
+        if (!isWindowsHost && !isWindowsTarget) {
           await access(path, constants.X_OK)
           if ((info.mode & 0o111) === 0) return false
         }
@@ -1114,11 +1115,11 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       const out = await openTempFile()
       await out.sync()
       await closeTempHandle()
-      if (!isWindowsTarget) {
+      if (!isWindowsHost && !isWindowsTarget) {
         await chmod(temporary, 0o755).catch(() => undefined)
       }
       await renameWithRetry(temporary, destination, {
-        platform: isWindowsTarget ? 'win32' : process.platform,
+        platform: isWindowsHost || isWindowsTarget ? 'win32' : process.platform,
         retries: 10,
         baseDelayMs: 250,
       })
@@ -1127,7 +1128,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
       if (error instanceof AgyCliInstallError) throw error
       const code = (error as NodeJS.ErrnoException | null)?.code
       const lockedHint =
-        isWindowsTarget && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+        (isWindowsHost || isWindowsTarget) && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
           ? '（请检查目录权限，或确认 agy.exe 未被其他进程占用）'
           : ''
       throw new AgyCliInstallError(

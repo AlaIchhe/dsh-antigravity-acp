@@ -152,7 +152,7 @@ async function isExecutableFile(path: string, platform: NodeJS.Platform): Promis
   try {
     const info = await stat(path)
     if (!info.isFile()) return false
-    if (platform !== 'win32') {
+    if (process.platform !== 'win32' && platform !== 'win32') {
       await access(path, constants.X_OK)
       if ((info.mode & 0o111) === 0) return false
     }
