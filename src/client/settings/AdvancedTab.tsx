@@ -1,65 +1,27 @@
 /**
- * 设置页「连接与高级」标签（适配 `dsh-provider-ui@1.2.3` `SettingsGroup` + `SettingsRow` + `Switch`）。
+ * 设置页「连接与高级」标签（全面适配 `dsh-provider-ui@1.3.0`：
+ * `useOptimisticSettings` 乐观即时更新 + `useCommittedInput` CJK 安全输入 + `SettingsRow` 行内 `busy` / `error` / `onRetry`）。
  */
 
 import {
   Button,
   ConfirmButton,
   Notice,
+  type OptimisticSettingsState,
   Row,
   SettingsGroup,
   SettingsRow,
   Stack,
   Switch,
   TextInput,
+  useCommittedInput,
 } from 'dsh-provider-ui'
 import React from 'react'
 import { errorMessage } from '../../shared/guards.js'
 import type { StorageMaintenanceAction, StorageStatsResult } from '../../shared/rpc-contract.js'
+import type { AntigravitySettingsValues } from '../hooks.js'
 import { resolveLocalizedMessage, type TranslateFn } from '../i18n.js'
 import type { AntigravityClientApi } from '../remote.js'
-
-export interface AdvancedSettingsDraft {
-  proxyUrl: string
-  agyCliPath: string
-  resumeSessions: boolean
-  showComposerQuota: boolean
-  enableNativeImageGeneration: boolean
-  idleRecycleMs: string
-  cancelGraceMs: string
-}
-
-export function extractAdvancedSettings(value: Record<string, unknown> | undefined): AdvancedSettingsDraft {
-  const idleRaw =
-    typeof value?.idleRecycleMs === 'number' && Number.isFinite(value.idleRecycleMs)
-      ? String(Math.trunc(value.idleRecycleMs))
-      : '900000'
-  const graceRaw =
-    typeof value?.cancelGraceMs === 'number' && Number.isFinite(value.cancelGraceMs)
-      ? String(Math.trunc(value.cancelGraceMs))
-      : '30000'
-  return {
-    proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
-    agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
-    resumeSessions: value?.resumeSessions !== false,
-    showComposerQuota: value?.showComposerQuota !== false,
-    enableNativeImageGeneration: value?.enableNativeImageGeneration === true,
-    idleRecycleMs: idleRaw,
-    cancelGraceMs: graceRaw,
-  }
-}
-
-export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettingsDraft): boolean {
-  return (
-    a.proxyUrl.trim() === b.proxyUrl.trim() &&
-    a.agyCliPath.trim() === b.agyCliPath.trim() &&
-    a.resumeSessions === b.resumeSessions &&
-    a.showComposerQuota === b.showComposerQuota &&
-    a.enableNativeImageGeneration === b.enableNativeImageGeneration &&
-    a.idleRecycleMs.trim() === b.idleRecycleMs.trim() &&
-    a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
-  )
-}
 
 export function parseBoundedInt(raw: string, min: number, max: number): number | undefined {
   const trimmed = raw.trim()
@@ -69,23 +31,91 @@ export function parseBoundedInt(raw: string, min: number, max: number): number |
   return num
 }
 
+function formatRowError(error: unknown): string | undefined {
+  if (!error) return undefined
+  return errorMessage(error)
+}
+
+function useBoundedIntInput(value: number, min: number, max: number, onCommit: (next: number) => void) {
+  const committedStr = String(value)
+  const [invalidDraft, setInvalidDraft] = React.useState<{ base: string; text: string } | null>(null)
+  const activeInvalid = invalidDraft?.base === committedStr ? invalidDraft.text : null
+
+  const input = useCommittedInput({
+    value: activeInvalid ?? committedStr,
+    trim: true,
+    onCommit: (raw) => {
+      const parsed = parseBoundedInt(raw, min, max)
+      if (parsed === undefined) {
+        setInvalidDraft({ base: committedStr, text: raw })
+        return
+      }
+      setInvalidDraft(null)
+      if (parsed !== value) onCommit(parsed)
+    },
+  })
+
+  const valid = parseBoundedInt(input.value, min, max) !== undefined
+
+  const onKeyDown = React.useCallback(
+    (event: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (event.key === 'Escape' && !event.nativeEvent.isComposing && activeInvalid !== null) {
+        event.preventDefault()
+        input.revert()
+        setInvalidDraft(null)
+        return
+      }
+      input.inputProps.onKeyDown(event)
+    },
+    [input, activeInvalid],
+  )
+
+  return {
+    valid,
+    inputProps: {
+      ...input.inputProps,
+      onKeyDown,
+    },
+  }
+}
+
 export function AdvancedTab({
-  draft,
+  settings,
   disabled,
-  onChange,
   api,
   active,
   t,
 }: {
-  draft: AdvancedSettingsDraft
+  settings: OptimisticSettingsState<AntigravitySettingsValues>
   disabled: boolean
-  onChange: (next: AdvancedSettingsDraft) => void
   api?: AntigravityClientApi
   active?: boolean
   t: TranslateFn
 }) {
-  const idleValid = parseBoundedInt(draft.idleRecycleMs, 0, 3_600_000) !== undefined
-  const graceValid = parseBoundedInt(draft.cancelGraceMs, 0, 60_000) !== undefined
+  const proxyInput = useCommittedInput({
+    value: settings.value.proxyUrl,
+    trim: true,
+    onCommit: (next) => {
+      void settings.setField('proxyUrl', next)
+    },
+  })
+
+  const cliPathInput = useCommittedInput({
+    value: settings.value.agyCliPath,
+    trim: true,
+    onCommit: (next) => {
+      void settings.setField('agyCliPath', next)
+    },
+  })
+
+  const idleInput = useBoundedIntInput(settings.value.idleRecycleMs, 0, 3_600_000, (next) => {
+    void settings.setField('idleRecycleMs', next)
+  })
+
+  const graceInput = useBoundedIntInput(settings.value.cancelGraceMs, 0, 60_000, (next) => {
+    void settings.setField('cancelGraceMs', next)
+  })
+
   const [storage, setStorage] = React.useState<StorageStatsResult | null>(null)
   const [storageBusy, setStorageBusy] = React.useState<'idle' | 'loading' | StorageMaintenanceAction>('idle')
   const storageLoadedRef = React.useRef(false)
@@ -176,14 +206,18 @@ export function AdvancedTab({
           title={t('advanced.proxyUrl.label')}
           controlWidth="wide"
           disabled={disabled}
+          busy={settings.isPending('proxyUrl')}
+          error={formatRowError(settings.errorOf('proxyUrl'))}
+          onRetry={() => {
+            void settings.retry('proxyUrl')
+          }}
           control={
             <TextInput
               type="text"
               aria-label={t('advanced.proxyUrl.label')}
               disabled={disabled}
               placeholder={t('advanced.proxyUrl.placeholder')}
-              value={draft.proxyUrl}
-              onChange={(e) => onChange({ ...draft, proxyUrl: e.target.value })}
+              {...proxyInput.inputProps}
             />
           }
         />
@@ -191,14 +225,18 @@ export function AdvancedTab({
           title={t('advanced.agyCliPath.label')}
           controlWidth="wide"
           disabled={disabled}
+          busy={settings.isPending('agyCliPath')}
+          error={formatRowError(settings.errorOf('agyCliPath'))}
+          onRetry={() => {
+            void settings.retry('agyCliPath')
+          }}
           control={
             <TextInput
               type="text"
               aria-label={t('advanced.agyCliPath.label')}
               disabled={disabled}
               placeholder={t('advanced.agyCliPath.placeholder')}
-              value={draft.agyCliPath}
-              onChange={(e) => onChange({ ...draft, agyCliPath: e.target.value })}
+              {...cliPathInput.inputProps}
             />
           }
         />
@@ -208,36 +246,57 @@ export function AdvancedTab({
         <SettingsRow
           title={t('advanced.resumeSessions.label')}
           disabled={disabled}
+          busy={settings.isPending('resumeSessions')}
+          error={formatRowError(settings.errorOf('resumeSessions'))}
+          onRetry={() => {
+            void settings.retry('resumeSessions')
+          }}
           control={
             <Switch
               aria-label={t('advanced.resumeSessions.label')}
-              checked={draft.resumeSessions}
+              checked={settings.value.resumeSessions}
               disabled={disabled}
-              onChange={(checked) => onChange({ ...draft, resumeSessions: checked })}
+              onChange={(checked) => {
+                void settings.setField('resumeSessions', checked)
+              }}
             />
           }
         />
         <SettingsRow
           title={t('advanced.showComposerQuota.label')}
           disabled={disabled}
+          busy={settings.isPending('showComposerQuota')}
+          error={formatRowError(settings.errorOf('showComposerQuota'))}
+          onRetry={() => {
+            void settings.retry('showComposerQuota')
+          }}
           control={
             <Switch
               aria-label={t('advanced.showComposerQuota.label')}
-              checked={draft.showComposerQuota}
+              checked={settings.value.showComposerQuota}
               disabled={disabled}
-              onChange={(checked) => onChange({ ...draft, showComposerQuota: checked })}
+              onChange={(checked) => {
+                void settings.setField('showComposerQuota', checked)
+              }}
             />
           }
         />
         <SettingsRow
           title={t('advanced.enableNativeImageGeneration.label')}
           disabled={disabled}
+          busy={settings.isPending('enableNativeImageGeneration')}
+          error={formatRowError(settings.errorOf('enableNativeImageGeneration'))}
+          onRetry={() => {
+            void settings.retry('enableNativeImageGeneration')
+          }}
           control={
             <Switch
               aria-label={t('advanced.enableNativeImageGeneration.label')}
-              checked={draft.enableNativeImageGeneration}
+              checked={settings.value.enableNativeImageGeneration}
               disabled={disabled}
-              onChange={(checked) => onChange({ ...draft, enableNativeImageGeneration: checked })}
+              onChange={(checked) => {
+                void settings.setField('enableNativeImageGeneration', checked)
+              }}
             />
           }
         />
@@ -246,9 +305,14 @@ export function AdvancedTab({
       <SettingsGroup title={t('advanced.group.timeouts')}>
         <SettingsRow
           title={t('advanced.idleRecycleMs.label')}
-          note={!idleValid ? t('advanced.invalidRange') : undefined}
-          noteTone="warn"
+          note={!idleInput.valid ? t('advanced.invalidRange') : undefined}
+          noteTone="error"
           disabled={disabled}
+          busy={settings.isPending('idleRecycleMs')}
+          error={formatRowError(settings.errorOf('idleRecycleMs'))}
+          onRetry={() => {
+            void settings.retry('idleRecycleMs')
+          }}
           control={
             <TextInput
               type="number"
@@ -257,17 +321,21 @@ export function AdvancedTab({
               max={3_600_000}
               step={60_000}
               disabled={disabled}
-              aria-invalid={!idleValid}
-              value={draft.idleRecycleMs}
-              onChange={(e) => onChange({ ...draft, idleRecycleMs: e.target.value })}
+              aria-invalid={!idleInput.valid}
+              {...idleInput.inputProps}
             />
           }
         />
         <SettingsRow
           title={t('advanced.cancelGraceMs.label')}
-          note={!graceValid ? t('advanced.invalidRange') : undefined}
-          noteTone="warn"
+          note={!graceInput.valid ? t('advanced.invalidRange') : undefined}
+          noteTone="error"
           disabled={disabled}
+          busy={settings.isPending('cancelGraceMs')}
+          error={formatRowError(settings.errorOf('cancelGraceMs'))}
+          onRetry={() => {
+            void settings.retry('cancelGraceMs')
+          }}
           control={
             <TextInput
               type="number"
@@ -276,9 +344,8 @@ export function AdvancedTab({
               max={60_000}
               step={1_000}
               disabled={disabled}
-              aria-invalid={!graceValid}
-              value={draft.cancelGraceMs}
-              onChange={(e) => onChange({ ...draft, cancelGraceMs: e.target.value })}
+              aria-invalid={!graceInput.valid}
+              {...graceInput.inputProps}
             />
           }
         />

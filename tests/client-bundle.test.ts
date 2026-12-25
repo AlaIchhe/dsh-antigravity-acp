@@ -4,9 +4,9 @@
  * 验证：
  * 1. `dist/client.js` 注册到 `window.__ModuleLoader__.load`，不含任何 Node 原生模块导入；
  * 2. 客户端导出严格符合 DSH Typert Gateway 的 13 个方法 arity 与深层严格 codec 契约；
- * 3. `dsh-provider-ui@1.2.3` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
- *    严格校验 DSH 0.3.0 `slots.register(options, component)` 签名）
- *    与 `conversation.input.right` 额度药丸自动桥接 `UiProvider`（portal/viewport/theme selector/mobile）；
+ * 3. `dsh-provider-ui@1.3.0` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
+ *    严格校验 DSH 0.3.0/0.4.0 `slots.register(options, component)` 签名）
+ *    与 `conversation.input.right` 额度药丸自动桥接 `UiProvider`（portal/viewport/theme selector/mobile）及 DSH 0.4.0 `pluginNavigation`；
  * 4. 客户端 `$mount` 遇 HMR `already registered` 冲突自动退避重试，遇致命错误不崩溃。
  */
 import { existsSync, readFileSync } from 'node:fs'
@@ -125,7 +125,7 @@ function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code
   return { id: loadedId, plugin: factory(requireShim) as LoadedClientPlugin, code }
 }
 
-describe('dist/client.js bundle contract & dsh-provider-ui v1.2.3 smoke', () => {
+describe('dist/client.js bundle contract & dsh-provider-ui v1.3.0 smoke', () => {
   it('registers under package name, forbids Node builtins, and declares valid DSH client inject list', () => {
     const { id, plugin, code } = loadBuiltClientPlugin()
     expect(id).toBe(PACKAGE_NAME)
@@ -179,7 +179,23 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.2.3 smoke', () => 
       getStorageStats: async () => ({ status: 'ok', count: 1, totalSize: '10 KB' }),
     }
 
+    let openedBundle: string | null = null
+    let exposePluginNavigation = false
+    const serviceListeners = new Set<(name: unknown) => void>()
+    const emitService = (name: string) => {
+      for (const listener of serviceListeners) listener(name)
+    }
     const ctx = {
+      on(event: string, listener: (...args: unknown[]) => void) {
+        if (event === 'internal/service') {
+          const wrapped = (name: unknown) => listener(name)
+          serviceListeners.add(wrapped)
+          return () => {
+            serviceListeners.delete(wrapped)
+          }
+        }
+        return () => undefined
+      },
       slots: {
         register(options: Record<string, unknown>, component: React.ComponentType<Record<string, unknown>>) {
           expect(typeof options).toBe('object')
@@ -216,6 +232,16 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.2.3 smoke', () => 
       },
       get(name: string) {
         if (name === 'remote:antigravity') return remoteFace
+        if (name === 'pluginNavigation' && exposePluginNavigation) {
+          return {
+            openBundle(pkg: string) {
+              openedBundle = pkg
+            },
+            openItem: () => undefined,
+            openList: () => undefined,
+            openSection: () => undefined,
+          }
+        }
         if (name === 'remote:settings') {
           return {
             describe: async () => ({
@@ -329,7 +355,7 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.2.3 smoke', () => 
       // ComposerQuotaPill 1.1.2+ renders inline mini quota bars inside the pill trigger
       const miniBars = mounted.container.querySelectorAll('.antigravity-usage-pill .dp2-quota-mini-bar')
       expect(miniBars).toHaveLength(1)
-      // ComposerQuotaPill 1.2.0 uses showClose={false} + refreshPlacement="header" (subtle header refresh, no footer)
+      // ComposerQuotaPill 1.2.0+ uses showClose={false} + refreshPlacement="header" (subtle header refresh, no footer without pluginNavigation)
       const pillBtn = mounted.container.querySelector<HTMLButtonElement>('.antigravity-usage-pill')
       expect(pillBtn).not.toBeNull()
       await clickElement(pillBtn)
@@ -339,6 +365,30 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.2.3 smoke', () => 
       expect(
         document.querySelector('.dp2-popover .dp2-overlay-actions .dp2-button')?.getAttribute('data-variant'),
       ).toBe('subtle')
+      // When DSH 0.4.0 pluginNavigation arrives asynchronously via Cordis internal/service (no parent rerender),
+      // popover footer reactively exposes Settings shortcut calling openBundle(PACKAGE_NAME)
+      exposePluginNavigation = true
+      await React.act(async () => {
+        emitService('pluginNavigation')
+      })
+      await mounted.flush(20)
+      const settingsShortcut = document.querySelector<HTMLButtonElement>('.dp2-popover .dp2-quota-settings-btn')
+      expect(settingsShortcut).not.toBeNull()
+      await clickElement(settingsShortcut)
+      await mounted.flush(20)
+      expect(openedBundle).toBe(PACKAGE_NAME)
+      // When pluginNavigation is later disposed, shortcut disappears reactively
+      exposePluginNavigation = false
+      await React.act(async () => {
+        emitService('pluginNavigation')
+      })
+      await clickElement(pillBtn)
+      await mounted.flush(20)
+      expect(document.querySelector('.dp2-popover .dp2-quota-settings-btn')).toBeNull()
+      await React.act(async () => {
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      })
+      await mounted.flush(20)
       // Model menu option & pane contract smoke
       const menuOptionBtn = mounted.container.querySelector<HTMLButtonElement>(
         'button[role="menuitem"][data-model-menu-pane="antigravity-account-quota"]',

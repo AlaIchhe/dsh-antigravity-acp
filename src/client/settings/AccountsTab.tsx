@@ -1,5 +1,5 @@
 /**
- * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.2.3` 原语 + `watchEvents` 实时同步）。
+ * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.3.0` 原语 + `watchEvents` 实时同步）。
  */
 
 import {
@@ -323,7 +323,13 @@ export function AccountsTab({
   return (
     <Stack gap="12px">
       {notice ? (
-        <Notice kind={notice.kind}>
+        <Notice
+          kind={notice.kind}
+          dismissible={notice.kind !== 'busy' && (state !== null || notice.kind !== 'error')}
+          onDismiss={() => {
+            setNotice(null)
+          }}
+        >
           <Row between>
             <span>{notice.text}</span>
             {!state && notice.kind === 'error' ? (
@@ -392,6 +398,7 @@ export function AccountsTab({
             <strong className="dp2-field-label">{t('accounts.importRtTitle')}</strong>
             <Row gap="8px" wrap>
               <SecretInput
+                hideOnBlur
                 aria-label={t('accounts.importRtLabel')}
                 placeholder={t('accounts.importRtPlaceholder')}
                 showLabel={t('accounts.showToken')}

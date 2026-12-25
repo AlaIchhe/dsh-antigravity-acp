@@ -141,3 +141,18 @@ export async function setInputValue(input: HTMLInputElement | null, value: strin
     input.dispatchEvent(new window.Event('change', { bubbles: true }))
   })
 }
+
+export async function pressKey(el: Element | null, key: string): Promise<void> {
+  if (!el) throw new Error('Expected keyboard target element')
+  await React.act(async () => {
+    el.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+  })
+}
+
+export async function blurElement(el: HTMLElement | null): Promise<void> {
+  if (!el) throw new Error('Expected blur target element')
+  await React.act(async () => {
+    el.dispatchEvent(new window.FocusEvent('blur', { bubbles: false }))
+    el.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true }))
+  })
+}

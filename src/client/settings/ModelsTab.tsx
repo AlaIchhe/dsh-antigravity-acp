@@ -1,9 +1,9 @@
 /**
- * 设置页「模型」标签（适配 `dsh-provider-ui@1.2.3` `ModelList`）。
+ * 设置页「模型」标签（适配 `dsh-provider-ui@1.3.0` `ModelList`：骨架屏加载、仅看已启用筛选与写入失败重试）。
  */
 
 import type { ModelItem } from 'dsh-provider-ui'
-import { ModelList, Notice, Stack } from 'dsh-provider-ui'
+import { Button, ModelList, Notice, Row, Stack } from 'dsh-provider-ui'
 import { compareModelDisplayGroups, type ModelDisplayGroup, modelDisplayGroup } from '../../shared/model-groups.js'
 import type { ModelRowView } from '../../shared/rpc-contract.js'
 import { createStaticTranslator, type TranslateFn } from '../i18n.js'
@@ -14,7 +14,11 @@ export function ModelsTab({
   models,
   hiddenModels,
   disabled,
+  loading = false,
   refreshing,
+  saveError,
+  onRetrySave,
+  onDismissSaveError,
   onToggle,
   onBatchToggle,
   onRefresh,
@@ -23,7 +27,11 @@ export function ModelsTab({
   models: readonly ModelRowView[]
   hiddenModels: readonly string[]
   disabled: boolean
+  loading?: boolean
   refreshing: boolean
+  saveError?: string | null
+  onRetrySave?: () => void
+  onDismissSaveError?: () => void
   onToggle: (id: string, enabled: boolean) => void
   onBatchToggle?: (ids: readonly string[], enabled: boolean) => void
   onRefresh: () => void
@@ -66,13 +74,28 @@ export function ModelsTab({
 
   return (
     <Stack gap="10px">
+      {saveError ? (
+        <Notice kind="error" dismissible={Boolean(onDismissSaveError)} onDismiss={onDismissSaveError}>
+          <Row between wrap>
+            <span>{saveError}</span>
+            {onRetrySave ? (
+              <Button size="sm" onClick={onRetrySave}>
+                {t('ui.retry')}
+              </Button>
+            ) : null}
+          </Row>
+        </Notice>
+      ) : null}
       {allHidden ? <Notice kind="warn">{t('models.allHiddenWarn')}</Notice> : null}
       <ModelList
         models={items}
         enabledIds={enabledIds}
         searchable={rows.length > 6}
         searchPlaceholder={t('models.searchPlaceholder')}
+        showEnabledFilter={rows.length > 6 || hiddenModels.length > 0}
+        enabledOnlyLabel={t('ui.enabledOnly')}
         collapsibleGroups
+        loading={loading}
         onToggle={onToggle}
         onBatchToggle={disabled ? undefined : onBatchToggle}
         onRefresh={onRefresh}

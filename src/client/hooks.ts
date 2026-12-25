@@ -1,12 +1,22 @@
 /**
  * Web Client 共享 React Hooks：
  * - `useQuotaSnapshot`：药丸与账号卡片共用的 SWR 额度拉取、订阅与轮询逻辑；
+ * - `useBundleChanging`：监听 DSH 0.4.0 `pluginChanges` 服务，在 bundle 更新/重载期间暂停后台轮询；
  * - `useComposerQuotaVisibility`：`showComposerQuota` 热更新设置监听（严格丢弃乱序旧响应）；
- * - `useAntigravitySettings`：设置页文档读取、防并发冲突重试提交、即时模型开关与高级草稿状态机。
+ * - `useAntigravitySettings`：基于 `dsh-provider-ui@1.3.0` `useOptimisticSettings` 的乐观即时设置状态机，
+ *   统一管理模型可见性与连接/行为/超时配置，兼容 `DshConfigPageForm` 与 `remote.settings` 双通道。
  */
+import {
+  commitDshConfigForm,
+  type DshConfigPageForm,
+  type DshPluginChangesService,
+  type OptimisticSettingsState,
+  toDshSettingsPathOps,
+  useOptimisticSettings,
+} from 'dsh-provider-ui'
 import React from 'react'
-import { errorMessage } from '../shared/guards.js'
-import { canonicalHiddenModels, sameHiddenModels } from '../shared/model-groups.js'
+import { errorMessage, isRecord } from '../shared/guards.js'
+import { canonicalHiddenModels } from '../shared/model-groups.js'
 import {
   isMatchingSettingsNamespaceId,
   type ModelRowView,
@@ -19,14 +29,9 @@ import {
   type AntigravityClientApi,
   type ClientContextLike,
   isTransientTransportError,
+  type SettingsMutationOp,
   unwrapEnvelope,
 } from './remote.js'
-import {
-  type AdvancedSettingsDraft,
-  extractAdvancedSettings,
-  parseBoundedInt,
-  sameAdvancedSettings,
-} from './settings/AdvancedTab.js'
 
 interface SettingsDocument {
   writable?: boolean
@@ -295,19 +300,107 @@ export function useComposerQuotaVisibility(
   return visible
 }
 
-const DEFAULT_ADVANCED = extractAdvancedSettings(undefined)
+/** 监听 DSH 0.4.0 `pluginChanges` 服务：当本 bundle 正在更新/重载时返回 true，以便暂停后台额度轮询。 */
+export function useBundleChanging(pluginChanges: DshPluginChangesService | undefined, packageName: string): boolean {
+  const observable = React.useMemo(
+    () => (pluginChanges ? pluginChanges.bundle(packageName) : undefined),
+    [pluginChanges, packageName],
+  )
+  const subscribe = React.useCallback(
+    (onStoreChange: () => void) => (observable ? observable.subscribe(onStoreChange) : () => undefined),
+    [observable],
+  )
+  const getSnapshot = React.useCallback(() => (observable ? observable.getSnapshot() === true : false), [observable])
+  return React.useSyncExternalStore(subscribe, getSnapshot, () => false)
+}
 
-export function useAntigravitySettings(remote: ClientContextLike['remote'], api: AntigravityClientApi, t: TranslateFn) {
+export interface AntigravitySettingsValues {
+  hiddenModels: string[]
+  proxyUrl: string
+  agyCliPath: string
+  resumeSessions: boolean
+  showComposerQuota: boolean
+  enableNativeImageGeneration: boolean
+  idleRecycleMs: number
+  cancelGraceMs: number
+}
+
+export function extractAntigravitySettings(value: Record<string, unknown> | undefined): AntigravitySettingsValues {
+  return {
+    hiddenModels: canonicalHiddenModels(value?.hiddenModels),
+    proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
+    agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
+    resumeSessions: value?.resumeSessions !== false,
+    showComposerQuota: value?.showComposerQuota !== false,
+    enableNativeImageGeneration: value?.enableNativeImageGeneration === true,
+    idleRecycleMs:
+      typeof value?.idleRecycleMs === 'number' && Number.isFinite(value.idleRecycleMs)
+        ? Math.trunc(value.idleRecycleMs)
+        : 900_000,
+    cancelGraceMs:
+      typeof value?.cancelGraceMs === 'number' && Number.isFinite(value.cancelGraceMs)
+        ? Math.trunc(value.cancelGraceMs)
+        : 30_000,
+  }
+}
+
+const DEFAULT_SETTINGS = extractAntigravitySettings(undefined)
+
+function isSettingsConflictError(error: unknown): boolean {
+  if (error instanceof Error && error.name === 'SettingsConflictError') return true
+  const msg = errorMessage(error)
+  return /changed since it was read|expected revision|revision conflict/i.test(msg)
+}
+
+function extractMutationRevision(result: unknown, fallbackRevision: number): number {
+  if (isRecord(result) && typeof result.revision === 'number' && Number.isFinite(result.revision)) {
+    return result.revision
+  }
+  return fallbackRevision
+}
+
+function normalizeSettingsPatch(patch: Partial<AntigravitySettingsValues>): Partial<AntigravitySettingsValues> {
+  const next: Partial<AntigravitySettingsValues> = { ...patch }
+  if (next.hiddenModels !== undefined) {
+    next.hiddenModels = canonicalHiddenModels(next.hiddenModels)
+  }
+  if (typeof next.proxyUrl === 'string') {
+    next.proxyUrl = next.proxyUrl.trim()
+  }
+  if (typeof next.agyCliPath === 'string') {
+    next.agyCliPath = next.agyCliPath.trim()
+  }
+  return next
+}
+
+export function useAntigravitySettings(
+  remote: ClientContextLike['remote'],
+  api: AntigravityClientApi,
+  t: TranslateFn,
+  form?: DshConfigPageForm<Record<string, unknown>>,
+): {
+  models: ModelRowView[]
+  loadingModels: boolean
+  refreshingModels: boolean
+  writable: boolean
+  settingsLoaded: boolean
+  settings: OptimisticSettingsState<AntigravitySettingsValues>
+  modelsError: string | null
+  settingsError: string | null
+  clearModelsError: () => void
+  loadModels: (force: boolean) => Promise<void>
+  toggleModel: (id: string, enabled: boolean) => void
+  batchToggleModels: (ids: readonly string[], enabled: boolean) => void
+} {
   const [models, setModels] = React.useState<ModelRowView[]>([])
+  const [loadingModels, setLoadingModels] = React.useState(true)
   const [refreshingModels, setRefreshingModels] = React.useState(false)
-  const [writable, setWritable] = React.useState(false)
-  const [settingsLoaded, setSettingsLoaded] = React.useState(false)
-  const [hiddenDraft, setHiddenDraft] = React.useState<string[]>([])
-  const [advBaseline, setAdvBaseline] = React.useState<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
-  const [advDraft, setAdvDraft] = React.useState<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
-  const [saving, setSaving] = React.useState(false)
+  const [remoteWritable, setRemoteWritable] = React.useState(false)
+  const [remoteLoaded, setRemoteLoaded] = React.useState(false)
+  const [remoteSource, setRemoteSource] = React.useState<AntigravitySettingsValues>(DEFAULT_SETTINGS)
+  const [remoteRevision, setRemoteRevision] = React.useState<number | undefined>(undefined)
   const [modelsError, setModelsError] = React.useState<string | null>(null)
-  const [status, setStatus] = React.useState<{ kind: 'ok' | 'error' | 'busy'; text: string } | null>(null)
+  const [settingsError, setSettingsError] = React.useState<string | null>(null)
 
   const aliveRef = React.useRef(true)
   const metaRef = React.useRef<{ ns: string | null; revision: number | null; writable: boolean }>({
@@ -315,12 +408,6 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
     revision: null,
     writable: false,
   })
-  const hiddenStateRef = React.useRef<{ baseline: string[]; desired: string[]; flushing: boolean }>({
-    baseline: [],
-    desired: [],
-    flushing: false,
-  })
-  const advBaselineRef = React.useRef<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
   const modelsReqRef = React.useRef(0)
 
   React.useEffect(() => {
@@ -331,10 +418,9 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
   }, [])
 
   const loadSettings = React.useCallback(async () => {
+    if (form) return
     if (!remote?.settings?.describe) {
-      const msg = t('settings.noDescribe')
-      setStatus({ kind: 'error', text: msg })
-      setModelsError(msg)
+      setSettingsError(t('settings.noDescribe'))
       return
     }
     try {
@@ -345,32 +431,20 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
       const nextWritable = doc.writable === true && nsId !== null
       const nextRevision = typeof ns?.revision === 'number' ? ns.revision : null
       metaRef.current = { ns: nsId, revision: nextRevision, writable: nextWritable }
-      setWritable(nextWritable)
-      setSettingsLoaded(true)
+      setRemoteWritable(nextWritable)
+      setRemoteLoaded(true)
+      setSettingsError(null)
 
-      const hidden = canonicalHiddenModels(ns?.value?.hiddenModels)
-      const hs = hiddenStateRef.current
-      const prevBaseline = hs.baseline
-      hs.baseline = hidden
-      if (!hs.flushing) {
-        hs.desired = hidden
-        setHiddenDraft((current) => (sameHiddenModels(current, prevBaseline) ? hidden : current))
-      }
-
-      const nextAdv = extractAdvancedSettings(ns?.value)
-      const prevAdv = advBaselineRef.current
-      advBaselineRef.current = nextAdv
-      setAdvBaseline(nextAdv)
-      api.setComposerQuotaVisible(nextAdv.showComposerQuota)
-      setAdvDraft((current) => (sameAdvancedSettings(current, prevAdv) ? nextAdv : current))
+      const nextSource = extractAntigravitySettings(ns?.value)
+      setRemoteSource(nextSource)
+      setRemoteRevision(nextRevision ?? undefined)
+      api.setComposerQuotaVisible(nextSource.showComposerQuota)
     } catch (error) {
       if (aliveRef.current) {
-        const msg = errorMessage(error)
-        setStatus({ kind: 'error', text: msg })
-        setModelsError(msg)
+        setSettingsError(errorMessage(error))
       }
     }
-  }, [api, remote, t])
+  }, [api, form, remote, t])
 
   const loadModels = React.useCallback(
     async (force: boolean) => {
@@ -390,7 +464,10 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
           setModelsError(errorMessage(error))
         }
       } finally {
-        if (aliveRef.current && reqId === modelsReqRef.current) setRefreshingModels(false)
+        if (aliveRef.current && reqId === modelsReqRef.current) {
+          setLoadingModels(false)
+          setRefreshingModels(false)
+        }
       }
     },
     [api, t],
@@ -400,7 +477,7 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
     void loadSettings()
     void loadModels(false)
     const offRemote =
-      typeof remote?.$on === 'function'
+      !form && typeof remote?.$on === 'function'
         ? remote.$on('settings/document-updated', (ns) => {
             if (isMatchingSettingsNamespaceId(ns, metaRef.current.ns)) {
               void loadSettings()
@@ -418,10 +495,10 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
       offAccount()
       offEvents()
     }
-  }, [api, remote, loadModels, loadSettings])
+  }, [api, form, remote, loadModels, loadSettings])
 
   const mutateWithRevisionRetry = React.useCallback(
-    async (ops: Array<{ op: 'set'; path: string[]; value: unknown }>): Promise<void> => {
+    async (ops: readonly SettingsMutationOp[]): Promise<void> => {
       if (!remote?.settings?.mutate) throw new Error(t('settings.noDescribe'))
       let attempts = 0
       while (attempts < 2) {
@@ -430,12 +507,12 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
           throw new Error(t('settings.readonly'))
         }
         try {
-          unwrapEnvelope(await remote.settings.mutate(ns, ops, revision))
-          metaRef.current.revision = revision + 1
+          const result = unwrapEnvelope(await remote.settings.mutate(ns, ops, revision))
+          metaRef.current.revision = extractMutationRevision(result, revision + 1)
           return
         } catch (error) {
           attempts += 1
-          if (attempts >= 2) throw error
+          if (attempts >= 2 || !isSettingsConflictError(error)) throw error
           await loadSettings()
         }
       }
@@ -443,44 +520,85 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
     [remote, loadSettings, t],
   )
 
-  const flushHiddenModels = React.useCallback(async () => {
-    const hs = hiddenStateRef.current
-    if (hs.flushing) return
-    if (!metaRef.current.writable || metaRef.current.ns === null || metaRef.current.revision === null) return
-    hs.flushing = true
-    try {
-      while (aliveRef.current && !sameHiddenModels(hs.desired, hs.baseline)) {
-        const target = hs.desired
-        await mutateWithRevisionRetry([{ op: 'set', path: ['hiddenModels'], value: target }])
-        hs.baseline = target
-        if (aliveRef.current) setModelsError(null)
-      }
-    } catch (error) {
-      if (aliveRef.current) {
-        setModelsError(errorMessage(error))
-        hs.desired = hs.baseline
-        setHiddenDraft(hs.baseline)
-      }
-    } finally {
-      hs.flushing = false
-      if (aliveRef.current) void loadSettings()
+  const formSource = React.useMemo(
+    () => (form ? extractAntigravitySettings(form.state.value) : undefined),
+    [form, form?.state.value],
+  )
+
+  React.useEffect(() => {
+    if (formSource) {
+      api.setComposerQuotaVisible(formSource.showComposerQuota)
     }
-  }, [loadSettings, mutateWithRevisionRetry])
+  }, [api, formSource])
+
+  const source = formSource ?? remoteSource
+  const revision = form ? form.state.revision : remoteRevision
+  const writable = form ? form.state.writable : remoteWritable
+  const settingsLoaded = form ? form.state.status !== 'loading' : remoteLoaded
+
+  const handleCommit = React.useCallback(
+    async (patch: Partial<AntigravitySettingsValues>): Promise<boolean> => {
+      const normalized = normalizeSettingsPatch(patch)
+      const connectionChanged = 'proxyUrl' in normalized || 'agyCliPath' in normalized
+
+      if (form) {
+        if (!form.state.writable) throw new Error(t('settings.readonly'))
+        const accepted = await commitDshConfigForm(form, normalized as Partial<Record<string, unknown>>)
+        if (!accepted) throw new Error(t('settings.saveFailed'))
+        if (typeof normalized.showComposerQuota === 'boolean') {
+          api.setComposerQuotaVisible(normalized.showComposerQuota)
+        }
+        if (connectionChanged) {
+          api.notifyAccountChanged({ invalidate: true })
+        }
+        return true
+      }
+
+      const ops = toDshSettingsPathOps(normalized)
+      if (ops.length === 0) return true
+      try {
+        await mutateWithRevisionRetry(ops)
+        if (!aliveRef.current) return true
+        setRemoteSource((prev) => ({ ...prev, ...normalized }))
+        setRemoteRevision(metaRef.current.revision ?? undefined)
+        if (typeof normalized.showComposerQuota === 'boolean') {
+          api.setComposerQuotaVisible(normalized.showComposerQuota)
+        }
+        if (connectionChanged) {
+          api.notifyAccountChanged({ invalidate: true })
+        }
+        void loadSettings()
+        return true
+      } catch (error) {
+        if (aliveRef.current) void loadSettings()
+        throw error
+      }
+    },
+    [api, form, loadSettings, mutateWithRevisionRetry, t],
+  )
+
+  const settings = useOptimisticSettings<AntigravitySettingsValues>({
+    source,
+    revision,
+    onCommit: handleCommit,
+  })
+
+  const latestHiddenRef = React.useRef<string[]>(settings.value.hiddenModels)
+  latestHiddenRef.current = settings.value.hiddenModels
 
   const applyHiddenModels = React.useCallback(
     (nextHidden: string[]) => {
-      if (!metaRef.current.writable) return
+      if (!writable) return
       const canonical = canonicalHiddenModels(nextHidden)
-      hiddenStateRef.current.desired = canonical
-      setHiddenDraft(canonical)
-      void flushHiddenModels()
+      latestHiddenRef.current = canonical
+      void settings.setField('hiddenModels', canonical)
     },
-    [flushHiddenModels],
+    [settings, writable],
   )
 
   const toggleModel = React.useCallback(
     (id: string, enabled: boolean) => {
-      const next = new Set(hiddenStateRef.current.desired)
+      const next = new Set(latestHiddenRef.current)
       if (enabled) next.delete(id)
       else next.add(id)
       applyHiddenModels([...next])
@@ -490,7 +608,7 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
 
   const batchToggleModels = React.useCallback(
     (ids: readonly string[], enabled: boolean) => {
-      const next = new Set(hiddenStateRef.current.desired)
+      const next = new Set(latestHiddenRef.current)
       for (const id of ids) {
         if (enabled) next.delete(id)
         else next.add(id)
@@ -500,105 +618,22 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
     [applyHiddenModels],
   )
 
-  const idleParsed = parseBoundedInt(advDraft.idleRecycleMs, 0, 3_600_000)
-  const graceParsed = parseBoundedInt(advDraft.cancelGraceMs, 0, 60_000)
-  const advValid = idleParsed !== undefined && graceParsed !== undefined
-  const advDirty = !sameAdvancedSettings(advDraft, advBaseline)
-
-  const saveAdvanced = React.useCallback(() => {
-    if (!advDirty || !advValid || idleParsed === undefined || graceParsed === undefined) return
-    const ops: Array<{ op: 'set'; path: string[]; value: unknown }> = []
-    const connectionChanged =
-      advDraft.proxyUrl.trim() !== advBaseline.proxyUrl.trim() ||
-      advDraft.agyCliPath.trim() !== advBaseline.agyCliPath.trim()
-    if (advDraft.proxyUrl.trim() !== advBaseline.proxyUrl.trim()) {
-      ops.push({ op: 'set', path: ['proxyUrl'], value: advDraft.proxyUrl.trim() })
-    }
-    if (advDraft.agyCliPath.trim() !== advBaseline.agyCliPath.trim()) {
-      ops.push({ op: 'set', path: ['agyCliPath'], value: advDraft.agyCliPath.trim() })
-    }
-    if (advDraft.resumeSessions !== advBaseline.resumeSessions) {
-      ops.push({ op: 'set', path: ['resumeSessions'], value: advDraft.resumeSessions })
-    }
-    if (advDraft.showComposerQuota !== advBaseline.showComposerQuota) {
-      ops.push({ op: 'set', path: ['showComposerQuota'], value: advDraft.showComposerQuota })
-    }
-    if (advDraft.enableNativeImageGeneration !== advBaseline.enableNativeImageGeneration) {
-      ops.push({ op: 'set', path: ['enableNativeImageGeneration'], value: advDraft.enableNativeImageGeneration })
-    }
-    if (advDraft.idleRecycleMs.trim() !== advBaseline.idleRecycleMs.trim()) {
-      ops.push({ op: 'set', path: ['idleRecycleMs'], value: idleParsed })
-    }
-    if (advDraft.cancelGraceMs.trim() !== advBaseline.cancelGraceMs.trim()) {
-      ops.push({ op: 'set', path: ['cancelGraceMs'], value: graceParsed })
-    }
-    if (ops.length === 0) return
-
-    const normalized: AdvancedSettingsDraft = {
-      proxyUrl: advDraft.proxyUrl.trim(),
-      agyCliPath: advDraft.agyCliPath.trim(),
-      resumeSessions: advDraft.resumeSessions,
-      showComposerQuota: advDraft.showComposerQuota,
-      enableNativeImageGeneration: advDraft.enableNativeImageGeneration,
-      idleRecycleMs: String(idleParsed),
-      cancelGraceMs: String(graceParsed),
-    }
-
-    void (async () => {
-      setSaving(true)
-      setStatus({ kind: 'busy', text: t('settings.saving') })
-      try {
-        await mutateWithRevisionRetry(ops)
-        if (!aliveRef.current) return
-        advBaselineRef.current = normalized
-        setAdvBaseline(normalized)
-        setAdvDraft(normalized)
-        api.setComposerQuotaVisible(normalized.showComposerQuota)
-        if (connectionChanged) {
-          api.notifyAccountChanged({ invalidate: true })
-        }
-        setStatus({ kind: 'ok', text: t('settings.saved') })
-        await loadSettings()
-      } catch (error) {
-        if (aliveRef.current) {
-          setStatus({ kind: 'error', text: errorMessage(error) })
-          await loadSettings()
-        }
-      } finally {
-        if (aliveRef.current) setSaving(false)
-      }
-    })()
-  }, [
-    advBaseline,
-    advDirty,
-    advDraft,
-    advValid,
-    api,
-    graceParsed,
-    idleParsed,
-    loadSettings,
-    mutateWithRevisionRetry,
-    t,
-  ])
+  const clearModelsError = React.useCallback(() => {
+    setModelsError(null)
+  }, [])
 
   return {
     models,
+    loadingModels,
     refreshingModels,
     writable,
     settingsLoaded,
-    hiddenDraft,
-    advBaseline,
-    advDraft,
-    setAdvDraft,
-    advValid,
-    advDirty,
-    saving,
+    settings,
     modelsError,
-    status,
+    settingsError,
+    clearModelsError,
     loadModels,
     toggleModel,
     batchToggleModels,
-    saveAdvanced,
-    discardAdvanced: () => setAdvDraft(advBaseline),
   }
 }

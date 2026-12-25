@@ -1,10 +1,11 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.2.3`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.3.0`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
- *   无需手动透传 `useDocumentPortal` / `useDocumentViewport`；
- * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，标题单行省略并保留悬停全称，刷新按钮自动采用 `subtle` 样式。
+ *   开启 `compact="auto"` 在移动端窄输入框自动收起文字保留圆点与进度条；
+ * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，在 DSH 0.4.0 `pluginNavigation` 可用时
+ *   提供页脚「设置」快捷入口一键跳转插件配置页。
  */
 
 import {
@@ -32,6 +33,7 @@ import {
   createStaticTranslator,
   resolveLocalizedMessage,
   type TranslateFn,
+  useClientLocaleTag,
   useClientTranslator,
 } from './i18n.js'
 import type { AntigravityClientApi, ClientContextLike } from './remote.js'
@@ -288,20 +290,25 @@ export function AgYQuotaPill({
   api,
   remote,
   locale,
+  onOpenSettings,
+  paused = false,
 }: {
   store?: ModelDirectoryStoreLike
   api: AntigravityClientApi
   remote?: ClientContextLike['remote']
   locale?: ClientLocaleServiceLike
+  onOpenSettings?: () => void
+  paused?: boolean
 }) {
   const t = useClientTranslator(locale)
+  const localeTag = useClientLocaleTag(locale)
   const uiMessages = React.useMemo(() => buildProviderUiMessages(t), [t])
   const { provider, model } = useSelectedModel(store)
   const isAcp = provider === PROVIDER_ID
   const pillEnabled = useComposerQuotaVisibility(remote, api, isAcp)
   const { data, refreshing, refresh } = useQuotaSnapshot({
     api,
-    enabled: isAcp && pillEnabled === true,
+    enabled: isAcp && pillEnabled === true && !paused,
     pollIntervalMs: POLL_INTERVAL_MS,
   })
 
@@ -331,7 +338,7 @@ export function AgYQuotaPill({
       : undefined
 
   return (
-    <UiProvider messages={uiMessages}>
+    <UiProvider locale={localeTag} messages={uiMessages}>
       <ComposerQuotaPill
         className="antigravity-usage-pill"
         label={`${familyName} · ${value}`}
@@ -342,6 +349,7 @@ export function AgYQuotaPill({
         tone={tone}
         stale={stale}
         unavailable={unavailable}
+        compact="auto"
         showClose={false}
         refreshPlacement="header"
         onRefresh={() => {
@@ -349,6 +357,8 @@ export function AgYQuotaPill({
         }}
         refreshing={refreshing}
         refreshLabel={t('quota.refresh')}
+        onOpenSettings={onOpenSettings}
+        settingsLabel={t('ui.settings')}
       >
         <QuotaDetails data={data} t={t} />
       </ComposerQuotaPill>

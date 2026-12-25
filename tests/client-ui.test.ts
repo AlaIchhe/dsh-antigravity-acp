@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.2.3`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.3.0`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -10,7 +10,12 @@ import { describe, expect, it } from 'vitest'
 import { CLIENT_LOCALE_EN, CLIENT_LOCALE_ZH, createStaticTranslator } from '../src/client/i18n.js'
 import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from '../src/client/model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from '../src/client/quota-view.js'
-import { type ClientContextLike, createAntigravityClientApi, INSTALL_CLI_TIMEOUT_MS } from '../src/client/remote.js'
+import {
+  type ClientContextLike,
+  createAntigravityClientApi,
+  INSTALL_CLI_TIMEOUT_MS,
+  type SettingsMutationOp,
+} from '../src/client/remote.js'
 import { AntigravitySettingsCard } from '../src/client/settings/SettingsCard.js'
 import { AGY_CLI_DOWNLOAD_TIMEOUT_MS, AGY_CLI_INSTALL_TIMEOUT_MS } from '../src/runtime/agy-cli-install.js'
 import {
@@ -20,7 +25,7 @@ import {
   type QuotaSnapshot,
   SETTINGS_ENTRY_ID,
 } from '../src/shared/rpc-contract.js'
-import { clickElement, mountInDom, setInputValue } from './helpers/dom-env.js'
+import { blurElement, clickElement, mountInDom, pressKey, setInputValue } from './helpers/dom-env.js'
 
 function createModelStore(initial: { provider?: string; model?: string }) {
   let state = { current: initial }
@@ -45,9 +50,10 @@ function createFakeSettingsRemote(initialValue: Record<string, unknown> = {}) {
   let revision = 1
   let value = { ...initialValue }
   const listeners = new Map<string, Set<(ns?: string) => void>>()
-  const mutations: Array<{ ns: string; ops: Array<{ op: 'set'; path: string[]; value: unknown }>; revision: number }> =
-    []
+  const mutations: Array<{ ns: string; ops: readonly SettingsMutationOp[]; revision: number }> = []
   let customDescribe: (() => Promise<unknown>) | undefined
+  let mutateFailureRemaining = 0
+  let mutateFailureMessage = 'Persist failed'
 
   const emitUpdated = (ns = SETTINGS_ENTRY_ID) => {
     for (const fn of listeners.get('settings/document-updated') ?? []) fn(ns)
@@ -75,6 +81,10 @@ function createFakeSettingsRemote(initialValue: Record<string, unknown> = {}) {
       },
       async mutate(ns, ops, rev) {
         mutations.push({ ns, ops, revision: rev })
+        if (mutateFailureRemaining > 0) {
+          mutateFailureRemaining -= 1
+          throw new Error(mutateFailureMessage)
+        }
         if (rev !== revision) throw new Error('Revision conflict')
         for (const op of ops) {
           if (op.op === 'set' && op.path.length === 1) {
@@ -93,6 +103,10 @@ function createFakeSettingsRemote(initialValue: Record<string, unknown> = {}) {
     mutations,
     setDescribe(fn: (() => Promise<unknown>) | undefined) {
       customDescribe = fn
+    },
+    failNextMutates(count: number, message = 'Persist failed') {
+      mutateFailureRemaining = count
+      mutateFailureMessage = message
     },
     setValue(next: Record<string, unknown>) {
       value = { ...next }
@@ -133,7 +147,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -238,7 +252,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.2.3 SettingsPage/Tabs, applies immediate model toggles, invalidates quota on proxy save, and reacts to watchEvents stream', async () => {
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.3.0 optimistic immediate updates, invalidates quota on proxy commit, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',
@@ -380,32 +394,35 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
       await mounted.flush(40)
       expect(settings.mutations.some((m) => m.ops.some((op) => op.path[0] === 'hiddenModels'))).toBe(true)
 
-      // Switch to Advanced tab, edit proxyUrl, save -> invalidates client quota cache
+      // Switch to Advanced tab, edit proxyUrl and press Enter -> commits immediately (trimmed) & invalidates client quota cache
       const advTab = tabs.find((el) => el.textContent?.includes('连接与高级')) ?? null
       await clickElement(advTab)
       await mounted.flush(40)
       expect(mounted.container.textContent).toContain('已保存 4 个会话')
       expect(mounted.container.textContent).not.toContain('以下配置支持热更新')
       expect(mounted.container.textContent).not.toContain('支持 HTTP/HTTPS/SOCKS5')
+      expect(mounted.container.querySelector('.dp2-dirty-bar')).toBeNull()
 
       const proxyInput = mounted.container.querySelector<HTMLInputElement>('input[aria-label="出网代理地址"]')
-      await setInputValue(proxyInput, 'http://127.0.0.1:7890')
+      await setInputValue(proxyInput, '  http://127.0.0.1:7890  ')
+      await pressKey(proxyInput, 'Enter')
+      await mounted.flush(40)
+
       const genImgSwitch = mounted.container.querySelector<HTMLElement>(
         '[role="switch"][aria-label*="enableNativeImageGeneration"]',
       )
       expect(genImgSwitch).not.toBeNull()
       await clickElement(genImgSwitch)
-      await mounted.flush(20)
-
-      const saveBtn =
-        [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('保存高级配置')) ?? null
-      await clickElement(saveBtn)
       await mounted.flush(40)
 
-      expect(settings.mutations.some((m) => m.ops.some((op) => op.path[0] === 'proxyUrl'))).toBe(true)
       expect(
         settings.mutations.some((m) =>
-          m.ops.some((op) => op.path[0] === 'enableNativeImageGeneration' && op.value === true),
+          m.ops.some((op) => op.op === 'set' && op.path[0] === 'proxyUrl' && op.value === 'http://127.0.0.1:7890'),
+        ),
+      ).toBe(true)
+      expect(
+        settings.mutations.some((m) =>
+          m.ops.some((op) => op.op === 'set' && op.path[0] === 'enableNativeImageGeneration' && op.value === true),
         ),
       ).toBe(true)
       expect(api.getCachedCurrentQuota()).toBeNull()
@@ -473,7 +490,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
     }
   })
 
-  it('keeps AgYQuotaPill clickable when all buckets are disabled and keeps DirtyBar discard clickable on invalid draft', async () => {
+  it('keeps AgYQuotaPill clickable when all buckets are disabled and validates bounded numbers with error note + Escape revert', async () => {
     const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
     const settings = createFakeSettingsRemote({ showComposerQuota: true, idleRecycleMs: 900000 })
     const face = {
@@ -525,18 +542,18 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
       const idleInput = cardMounted.container.querySelector<HTMLInputElement>('input[aria-label*="空闲回收时长"]')
       expect(idleInput).not.toBeNull()
       await setInputValue(idleInput, '999999999')
+      await pressKey(idleInput, 'Enter')
       await cardMounted.flush(20)
-      const warnNote = cardMounted.container.querySelector('.dp2-settings-row-note[data-tone="warn"]')
-      expect(warnNote).not.toBeNull()
-      const discardBtn =
-        [...cardMounted.container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
-          b.textContent?.includes('放弃修改'),
-        ) ?? null
-      expect(discardBtn).not.toBeNull()
-      expect(discardBtn?.disabled).toBe(false)
-      await clickElement(discardBtn)
+      const errorNote = cardMounted.container.querySelector('.dp2-settings-row-note[data-tone="error"]')
+      expect(errorNote).not.toBeNull()
+      expect(settings.mutations).toHaveLength(0)
+      // Editing again while holding an invalid committed draft, then pressing Escape must still revert to last valid value
+      await setInputValue(idleInput, '999999998')
+      await cardMounted.flush(10)
+      await pressKey(idleInput, 'Escape')
       await cardMounted.flush(20)
       expect(idleInput?.value).toBe('900000')
+      expect(cardMounted.container.querySelector('.dp2-settings-row-note[data-tone="error"]')).toBeNull()
     } finally {
       await cardMounted.unmount()
     }
@@ -945,6 +962,340 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
       expect(lockedRows.every((btn) => btn.disabled)).toBe(true)
     } finally {
       await lockedMount.unmount()
+    }
+  })
+
+  it('supports dsh-provider-ui 1.3.0 row rollback + retry, ModelList skeleton + enabled-only filter, SecretInput hideOnBlur + dismissible Notice, and compact mobile quota pill + settings link', async () => {
+    // 1. Optimistic rollback & inline row retry + ModelList skeleton & enabled-only filter
+    const settings = createFakeSettingsRemote({
+      hiddenModels: ['claude-sonnet-4-6'],
+      resumeSessions: true,
+      showComposerQuota: true,
+      enableNativeImageGeneration: false,
+      idleRecycleMs: 900_000,
+      cancelGraceMs: 30_000,
+    })
+    let resolveModels!: (res: { status: 'ok'; models: Array<{ id: string; name: string }> }) => void
+    const face = {
+      readQuota: async () => makeQuota(),
+      listModels: () =>
+        new Promise<{ status: 'ok'; models: Array<{ id: string; name: string }> }>((resolve) => {
+          resolveModels = resolve
+        }),
+      listAccounts: async () => makeAccounts({ message: '已刷新账号列表' }),
+      getStorageStats: async () => ({ status: 'ok' as const, count: 1, totalSize: '100 KB' }),
+    }
+    const api = createAntigravityClientApi({
+      remote: settings.remote,
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
+    })
+
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote: settings.remote, api }),
+      ),
+    )
+    try {
+      await mounted.flush(40)
+
+      // AccountsTab: SecretInput hideOnBlur re-masks when focus leaves
+      const importBtn =
+        [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('导入 RT')) ?? null
+      await clickElement(importBtn)
+      await mounted.flush(20)
+      const secretField = mounted.container.querySelector<HTMLInputElement>('.dp2-secret-input-field')
+      const secretToggle = mounted.container.querySelector<HTMLButtonElement>('.dp2-secret-input-toggle')
+      expect(secretField?.type).toBe('password')
+      await clickElement(secretToggle)
+      await mounted.flush(10)
+      expect(secretField?.type).toBe('text')
+      await blurElement(secretField)
+      await mounted.flush(10)
+      expect(secretField?.type).toBe('password')
+
+      // ModelsTab: shows skeleton while initial listModels is pending, then enabled-only chip after load
+      const tabs = [...mounted.container.querySelectorAll('[role="tab"]')]
+      await clickElement(tabs.find((el) => el.textContent?.includes('模型')) ?? null)
+      await mounted.flush(20)
+      // Initially hiddenModels has 1 item so rows isn't empty; verify skeleton on fresh empty hiddenModels separately below
+      resolveModels({
+        status: 'ok',
+        models: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+        ],
+      })
+      await mounted.flush(40)
+      const enabledFilterChip = mounted.container.querySelector<HTMLButtonElement>('.dp2-model-enabled-filter')
+      expect(enabledFilterChip).not.toBeNull()
+      expect(mounted.container.textContent).toContain('Claude Sonnet 4.6')
+      await clickElement(enabledFilterChip)
+      await mounted.flush(20)
+      expect(mounted.container.textContent).toContain('Gemini 4 Neon')
+      expect(mounted.container.textContent).not.toContain('Claude Sonnet 4.6')
+
+      // AdvancedTab: non-conflict failure fails immediately on first attempt (no blind duplicate write),
+      // rolls back switch, shows inline role="alert" + retry button, and succeeds on retry
+      await clickElement(tabs.find((el) => el.textContent?.includes('连接与高级')) ?? null)
+      await mounted.flush(30)
+      const mutationsBeforeFail = settings.mutations.length
+      settings.failNextMutates(1, 'Disk read-only')
+      const resumeSwitch = mounted.container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label*="resumeSessions"]',
+      )
+      expect(resumeSwitch?.getAttribute('aria-checked')).toBe('true')
+      await clickElement(resumeSwitch)
+      await mounted.flush(50)
+      expect(settings.mutations.length).toBe(mutationsBeforeFail + 1)
+      expect(resumeSwitch?.getAttribute('aria-checked')).toBe('true')
+      const rowAlert = mounted.container.querySelector('.dp2-settings-row-error[role="alert"]')
+      expect(rowAlert?.textContent).toContain('Disk read-only')
+      const retryBtn = rowAlert?.querySelector<HTMLButtonElement>('.dp2-settings-row-retry') ?? null
+      expect(retryBtn).not.toBeNull()
+      await clickElement(retryBtn)
+      await mounted.flush(50)
+      expect(resumeSwitch?.getAttribute('aria-checked')).toBe('false')
+      expect(mounted.container.querySelector('.dp2-settings-row-error')).toBeNull()
+    } finally {
+      await mounted.unmount()
+    }
+
+    // 2. ModelList skeleton when models=[] & initial request is pending;
+    // initial AccountsTab load error (!state) must NOT be dismissible (protects sole Retry button),
+    // while post-load notices remain dismissible.
+    const emptySettings = createFakeSettingsRemote({ hiddenModels: [] })
+    let failInitialAccounts = true
+    const skeletonApi = createAntigravityClientApi({
+      remote: emptySettings.remote,
+      get: (name) =>
+        name === 'remote:antigravity'
+          ? {
+              readQuota: async () => makeQuota(),
+              listModels: () => new Promise(() => {}),
+              listAccounts: async () => {
+                if (failInitialAccounts) throw new Error('temporary list failure')
+                return makeAccounts()
+              },
+              activateAccount: async () => makeAccounts({ message: '已切换账号' }),
+              getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+            }
+          : undefined,
+    })
+    const skeletonMount = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote: emptySettings.remote, api: skeletonApi }),
+      ),
+    )
+    try {
+      await skeletonMount.flush(40)
+      expect(skeletonMount.container.textContent).toContain('temporary list failure')
+      expect(skeletonMount.container.querySelector('.dp2-notice-dismiss')).toBeNull()
+      // Retry loads accounts, then an action notice is dismissible
+      failInitialAccounts = false
+      const accountsRetryBtn =
+        [...skeletonMount.container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+          b.textContent?.includes('重试'),
+        ) ?? null
+      await clickElement(accountsRetryBtn)
+      await skeletonMount.flush(40)
+      const useAccountBtn =
+        [...skeletonMount.container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+          b.textContent?.includes('使用此账号'),
+        ) ?? null
+      await clickElement(useAccountBtn)
+      await skeletonMount.flush(40)
+      const dismissBtn = skeletonMount.container.querySelector<HTMLButtonElement>('.dp2-notice-dismiss')
+      expect(dismissBtn).not.toBeNull()
+      await clickElement(dismissBtn)
+      await skeletonMount.flush(20)
+      expect(skeletonMount.container.querySelector('.dp2-notice-dismiss')).toBeNull()
+
+      const tabs = [...skeletonMount.container.querySelectorAll('[role="tab"]')]
+      await clickElement(tabs.find((el) => el.textContent?.includes('模型')) ?? null)
+      await skeletonMount.flush(20)
+      expect(skeletonMount.container.querySelector('.dp2-model-skeleton')).not.toBeNull()
+    } finally {
+      await skeletonMount.unmount()
+    }
+
+    // 3. Idempotent mutate returning unchanged revision preserves exact server revision on next write,
+    // and DshConfigPageForm rejection surfaces localized error instead of hardcoded English.
+    const seenRevisions: number[] = []
+    const idempotentRemote: NonNullable<ClientContextLike['remote']> = {
+      $on: () => () => undefined,
+      settings: {
+        describe: async () => ({
+          writable: true,
+          namespaces: [
+            { ns: SETTINGS_ENTRY_ID, revision: 7, value: { resumeSessions: true, showComposerQuota: true } },
+          ],
+        }),
+        mutate: async (_ns, _ops, rev) => {
+          seenRevisions.push(rev)
+          // Host reports unchanged revision (7) for first write, then 8 for second write
+          return { ok: true, value: { revision: seenRevisions.length === 1 ? 7 : 8 } }
+        },
+      },
+    }
+    const idempotentApi = createAntigravityClientApi({
+      remote: idempotentRemote,
+      get: (name) =>
+        name === 'remote:antigravity'
+          ? {
+              readQuota: async () => makeQuota(),
+              listModels: async () => ({ status: 'ok', models: [] }),
+              listAccounts: async () => makeAccounts(),
+              getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+            }
+          : undefined,
+    })
+    const idempotentMount = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote: idempotentRemote, api: idempotentApi }),
+      ),
+    )
+    try {
+      await idempotentMount.flush(40)
+      const advTab =
+        [...idempotentMount.container.querySelectorAll('[role="tab"]')].find((el) =>
+          el.textContent?.includes('连接与高级'),
+        ) ?? null
+      await clickElement(advTab)
+      await idempotentMount.flush(30)
+      const resumeSwitch = idempotentMount.container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label*="resumeSessions"]',
+      )
+      const quotaSwitch = idempotentMount.container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label*="showComposerQuota"]',
+      )
+      await clickElement(resumeSwitch)
+      await idempotentMount.flush(40)
+      await clickElement(quotaSwitch)
+      await idempotentMount.flush(40)
+      expect(seenRevisions).toEqual([7, 7])
+    } finally {
+      await idempotentMount.unmount()
+    }
+
+    const formRejectMount = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, {
+          remote: undefined,
+          form: {
+            state: {
+              status: 'ready',
+              value: { resumeSessions: true },
+              base: {},
+              user: {},
+              revision: 3,
+              writable: true,
+            },
+            mutate: async () => false,
+          },
+          api: idempotentApi,
+        }),
+      ),
+    )
+    try {
+      await formRejectMount.flush(30)
+      const advTab =
+        [...formRejectMount.container.querySelectorAll('[role="tab"]')].find((el) =>
+          el.textContent?.includes('连接与高级'),
+        ) ?? null
+      await clickElement(advTab)
+      await formRejectMount.flush(20)
+      const resumeSwitch = formRejectMount.container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label*="resumeSessions"]',
+      )
+      await clickElement(resumeSwitch)
+      await formRejectMount.flush(40)
+      const alertText = formRejectMount.container.querySelector('.dp2-settings-row-error[role="alert"]')?.textContent
+      expect(alertText).toContain('保存配置失败')
+    } finally {
+      await formRejectMount.unmount()
+    }
+
+    // 4. AgYQuotaPill compact="auto" on mobile, onOpenSettings shortcut, and paused={true} keeps pill visible while pausing quota reads
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const pillSettings = createFakeSettingsRemote({ showComposerQuota: true })
+    let pausedQuotaReads = 0
+    const pillApi = createAntigravityClientApi({
+      remote: pillSettings.remote,
+      get: (name) =>
+        name === 'remote:antigravity'
+          ? {
+              readQuota: async () => {
+                pausedQuotaReads += 1
+                return makeQuota()
+              },
+              listModels: async () => ({ status: 'ok', models: [] }),
+              listAccounts: async () => makeAccounts(),
+              getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+            }
+          : undefined,
+    })
+    const pausedPillMount = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AgYQuotaPill, {
+          store,
+          api: pillApi,
+          remote: pillSettings.remote,
+          paused: true,
+        }),
+      ),
+    )
+    try {
+      await pausedPillMount.flush(40)
+      expect(pausedPillMount.container.querySelector('.antigravity-usage-pill')).not.toBeNull()
+      expect(pausedQuotaReads).toBe(0)
+    } finally {
+      await pausedPillMount.unmount()
+    }
+
+    let openedSettings = 0
+    const mobilePillMount = await mountInDom(
+      React.createElement(
+        UiProvider,
+        { isMobile: true },
+        React.createElement(AgYQuotaPill, {
+          store,
+          api: pillApi,
+          remote: pillSettings.remote,
+          onOpenSettings: () => {
+            openedSettings += 1
+          },
+        }),
+      ),
+    )
+    try {
+      await mobilePillMount.flush(40)
+      const pillBtn = mobilePillMount.container.querySelector<HTMLButtonElement>('.antigravity-usage-pill')
+      expect(pillBtn?.getAttribute('data-compact')).toBe('true')
+      expect(pillBtn?.querySelector('.dp2-quota-pill-label')).toBeNull()
+      expect(pillBtn?.querySelectorAll('.dp2-quota-mini-bar').length).toBeGreaterThan(0)
+      expect(pillBtn?.getAttribute('aria-label')).toContain('86%')
+
+      document.body.setAttribute('data-dpui-motion', 'reduced')
+      await clickElement(pillBtn)
+      await mobilePillMount.flush(20)
+      const settingsBtn = document.querySelector<HTMLButtonElement>('.dp2-popover .dp2-quota-settings-btn')
+      expect(settingsBtn).not.toBeNull()
+      await clickElement(settingsBtn)
+      await mobilePillMount.flush(20)
+      expect(openedSettings).toBe(1)
+      expect(document.querySelector('.dp2-popover')).toBeNull()
+    } finally {
+      await mobilePillMount.unmount()
     }
   })
 })

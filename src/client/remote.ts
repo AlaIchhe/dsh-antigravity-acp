@@ -49,6 +49,10 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   })
 }
 
+export type SettingsMutationOp =
+  | { readonly op: 'set'; readonly path: string[]; readonly value: unknown }
+  | { readonly op: 'unset'; readonly path: string[] }
+
 export interface ClientContextLike {
   get?(name: string): unknown
   remote?: {
@@ -59,11 +63,7 @@ export interface ClientContextLike {
     $on?(event: string, listener: (ns?: string) => void): () => void
     settings?: {
       describe(): Promise<unknown>
-      mutate(
-        entryId: string,
-        ops: Array<{ op: 'set'; path: string[]; value: unknown }>,
-        revision: number,
-      ): Promise<unknown>
+      mutate(entryId: string, ops: readonly SettingsMutationOp[], revision: number): Promise<unknown>
     }
   }
 }
