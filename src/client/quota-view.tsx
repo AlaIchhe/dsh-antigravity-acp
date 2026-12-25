@@ -30,6 +30,7 @@ import {
   buildProviderUiMessages,
   type ClientLocaleServiceLike,
   createStaticTranslator,
+  resolveLocalizedMessage,
   type TranslateFn,
   useClientTranslator,
 } from './i18n.js'
@@ -107,10 +108,11 @@ function isSafeVerificationUrl(url: string | undefined): url is string {
 }
 
 function QuotaErrorNotice({ error, t }: { error: NonNullable<QuotaSnapshot['error']>; t: TranslateFn }) {
+  const message = resolveLocalizedMessage(t, error) ?? error.message
   return (
     <Notice kind="error">
       <Stack gap="4px">
-        <span>{error.message}</span>
+        <span>{message}</span>
         {isSafeVerificationUrl(error.verificationUrl) ? (
           <a href={error.verificationUrl} target="_blank" rel="noreferrer noopener">
             {t('quota.openVerification')}
@@ -309,8 +311,9 @@ export function AgYQuotaPill({
     summarizeModelQuota(data, model, t)
 
   const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
+  const errorText = resolveLocalizedMessage(t, data?.error)
   const ariaLabel = failed
-    ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `${t('quota.separator')}${data.error.message}` : ''}`
+    ? `${familyName} ${t('quota.readFailed')}${errorText ? `${t('quota.separator')}${errorText}` : ''}`
     : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${formatBucketValue(b, t)}`).join(' · ')}` : ''}`
 
   const miniBars: ComposerQuotaMiniBar[] | undefined =

@@ -75,6 +75,7 @@
     "accounts.refreshing": "刷新中…",
     "accounts.notReadyQuotaHint": "未登录，完成登录后将自动读取额度",
     "accounts.groupTitle": "已连接账号",
+    "accounts.systemAccountAlias": "主账号（系统登录）",
 
     "models.hint": "点击开关即时生效，立即同步至 DSH 模型选择器（无需手动保存）",
     "models.searchPlaceholder": "搜索模型名称或 ID…",
@@ -156,6 +157,26 @@
 
     "remote.methodUnavailable": "远程方法不可用",
     "remote.requestTimeout": "请求 Host 超时，请稍后重试",
-    "remote.unknownError": "未知错误"
+    "remote.unknownError": "未知错误",
+
+    "rpc.auth.preparing": "正在启动官方 agy 登录流程…",
+    "rpc.auth.waitingBrowser": "已打开浏览器，请在页面完成 Google 授权并粘贴回调地址或授权码…",
+    "rpc.auth.waitingManual": "请点击授权链接在浏览器完成登录，再将回调页面 URL 或授权码粘贴到下方提交",
+    "rpc.auth.exchanging": "已提交授权码，官方 agy 正在完成登录…",
+    "rpc.auth.callbackSubmitted": "已提交给官方 agy，正在完成登录…",
+    "rpc.auth.importingRt": "正在交由官方 agy 验证并刷新 refresh_token…",
+    "rpc.auth.loginDoneActivated": "登录成功，已切换到该账号",
+    "rpc.auth.loginDone": "登录成功；点「使用此账号」切换",
+    "rpc.auth.rtDoneActivated": "RT 导入成功（已由官方 agy 校验），已切换到该账号",
+    "rpc.auth.rtDone": "RT 导入成功（已由官方 agy 校验）；点「使用此账号」切换",
+    "rpc.auth.noActiveLogin": "当前没有进行中的登录",
+    "rpc.auth.cancelled": "已取消登录",
+    "rpc.auth.targetRemovedCancelled": "目标账号已删除，登录已取消",
+    "rpc.accounts.switched": "已切换当前账号（将在下次连接时生效）",
+    "rpc.accounts.removed": "已删除账号「{name}」",
+    "rpc.cli.alreadyInstalled": "官方 CLI 已存在：{path}",
+    "rpc.cli.installed": "已安装官方 CLI {version}（{path}）",
+    "rpc.storage.cliMissing": "未找到官方 agy CLI",
+    "rpc.quota.cliMissing": "未找到官方 agy CLI：请先安装 agy CLI 或在「连接与高级」中配置 agyCliPath"
   }
 }

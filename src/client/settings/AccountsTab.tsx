@@ -20,7 +20,12 @@ import React from 'react'
 import { errorMessage } from '../../shared/guards.js'
 import type { AccountsResult, AccountView, CliInstallProgress } from '../../shared/rpc-contract.js'
 import { useQuotaSnapshot } from '../hooks.js'
-import { createStaticTranslator, type TranslateFn } from '../i18n.js'
+import {
+  createStaticTranslator,
+  resolveAccountDisplayAlias,
+  resolveLocalizedMessage,
+  type TranslateFn,
+} from '../i18n.js'
 import { QuotaDetails } from '../quota-view.js'
 import type { AntigravityClientApi } from '../remote.js'
 
@@ -164,11 +169,11 @@ export function AccountsTab({
     (next: AccountsResult) => {
       setState(next)
       if (next.auth.phase === 'done') {
-        setNotice({ kind: 'ok', text: next.auth.message ?? t('accounts.loginSuccess') })
+        setNotice({ kind: 'ok', text: resolveLocalizedMessage(t, next.auth, t('accounts.loginSuccess')) ?? '' })
         setCallbackUrl('')
         api.notifyAccountChanged({ invalidate: true })
       } else if (next.auth.phase === 'failed') {
-        setNotice({ kind: 'error', text: next.auth.message ?? t('accounts.loginFailed') })
+        setNotice({ kind: 'error', text: resolveLocalizedMessage(t, next.auth, t('accounts.loginFailed')) ?? '' })
       } else if (next.cliInstalled) {
         setInstallProgress(null)
         setNotice((prev) => (prev?.kind === 'busy' ? null : prev))
@@ -268,9 +273,15 @@ export function AccountsTab({
       setState(next)
       if (next.auth.phase === 'done') setCallbackUrl('')
       if (next.auth.phase === 'failed') {
-        setNotice({ kind: 'error', text: next.auth.message ?? next.message ?? t('accounts.loginFailed') })
-      } else if (next.message) {
-        setNotice({ kind: 'ok', text: next.message })
+        setNotice({
+          kind: 'error',
+          text: resolveLocalizedMessage(t, next.auth) ?? resolveLocalizedMessage(t, next) ?? t('accounts.loginFailed'),
+        })
+      } else {
+        const localized = resolveLocalizedMessage(t, next)
+        if (localized) {
+          setNotice({ kind: 'ok', text: localized })
+        }
       }
       if (notifyOptions !== false || next.auth.phase === 'done') {
         const invalidate =
@@ -292,7 +303,7 @@ export function AccountsTab({
       const outcome = await api.installCli()
       if (!aliveRef.current) return
       setInstallProgress(null)
-      setNotice({ kind: 'ok', text: outcome.message })
+      setNotice({ kind: 'ok', text: resolveLocalizedMessage(t, outcome) ?? outcome.message })
       await refresh()
     } catch (error) {
       if (aliveRef.current) {
@@ -429,7 +440,7 @@ export function AccountsTab({
         <Card aria-label={t('accounts.authInProgress')}>
           <Stack gap="8px">
             <Row between>
-              <strong>{auth?.message ?? t('accounts.waitingAuth')}</strong>
+              <strong>{resolveLocalizedMessage(t, auth, t('accounts.waitingAuth'))}</strong>
               <Button
                 onClick={() => {
                   void runAction(() => api.cancelAccountLogin())
@@ -486,7 +497,7 @@ export function AccountsTab({
               <Stack gap="8px">
                 <Row between wrap>
                   <Row gap="8px" wrap>
-                    <strong>{account.alias}</strong>
+                    <strong>{resolveAccountDisplayAlias(account, t)}</strong>
                     {account.email ? <span>{account.email}</span> : null}
                     {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
                     <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>

@@ -16,7 +16,7 @@ import {
 import React from 'react'
 import { errorMessage } from '../../shared/guards.js'
 import type { StorageMaintenanceAction, StorageStatsResult } from '../../shared/rpc-contract.js'
-import type { TranslateFn } from '../i18n.js'
+import { resolveLocalizedMessage, type TranslateFn } from '../i18n.js'
 import type { AntigravityClientApi } from '../remote.js'
 
 export interface AdvancedSettingsDraft {
@@ -291,7 +291,7 @@ export function AdvancedTab({
               {storageBusy === 'loading' && !storage ? (
                 <span className="dp2-field-description">{t('advanced.storage.loading')}</span>
               ) : storage?.status === 'error' ? (
-                <Notice kind="error">{storage.message || t('advanced.storage.readFailed')}</Notice>
+                <Notice kind="error">{resolveLocalizedMessage(t, storage) || t('advanced.storage.readFailed')}</Notice>
               ) : storage ? (
                 <Stack gap="4px">
                   <span>
@@ -303,7 +303,9 @@ export function AdvancedTab({
                         })
                       : t('advanced.storage.summary', { count: storage.count, size: storage.totalSize })}
                   </span>
-                  {storage.message ? <Notice kind="ok">{storage.message}</Notice> : null}
+                  {resolveLocalizedMessage(t, storage) ? (
+                    <Notice kind="ok">{resolveLocalizedMessage(t, storage)}</Notice>
+                  ) : null}
                 </Stack>
               ) : null}
               <Row gap="8px" wrap>

@@ -21,7 +21,7 @@ import React from 'react'
 import { errorMessage } from '../shared/guards.js'
 import { type AccountsResult, PROVIDER_ID, type QuotaSnapshot } from '../shared/rpc-contract.js'
 import { mergeQuotaUpdate, useQuotaSnapshot } from './hooks.js'
-import { type ClientLocaleServiceLike, useClientTranslator } from './i18n.js'
+import { type ClientLocaleServiceLike, resolveAccountDisplayAlias, useClientTranslator } from './i18n.js'
 import { type ModelDirectoryStoreLike, QuotaDetails, summarizeModelQuota, useSelectedModel } from './quota-view.js'
 import type { AntigravityClientApi } from './remote.js'
 
@@ -344,7 +344,7 @@ export function AgYModelMenuPane({
                   >
                     <span style={ACCOUNT_COPY_STYLE}>
                       <Row gap="6px" wrap={false}>
-                        <span style={TRUNCATE_STYLE}>{account.alias}</span>
+                        <span style={TRUNCATE_STYLE}>{resolveAccountDisplayAlias(account, t)}</span>
                         {!account.ready ? <Tag>{t('accounts.notReadyTag')}</Tag> : null}
                       </Row>
                       {account.email ? (

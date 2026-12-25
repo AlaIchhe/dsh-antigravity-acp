@@ -75,6 +75,7 @@
     "accounts.refreshing": "Refreshing…",
     "accounts.notReadyQuotaHint": "Not signed in; quota will load after signing in.",
     "accounts.groupTitle": "Connected accounts",
+    "accounts.systemAccountAlias": "Primary account (system login)",
 
     "models.hint": "Toggles apply immediately to the DSH model picker (no manual save needed).",
     "models.searchPlaceholder": "Search model name or ID…",
@@ -156,6 +157,26 @@
 
     "remote.methodUnavailable": "Remote method unavailable",
     "remote.requestTimeout": "Host request timed out; please retry",
-    "remote.unknownError": "Unknown error"
+    "remote.unknownError": "Unknown error",
+
+    "rpc.auth.preparing": "Starting official agy sign-in flow…",
+    "rpc.auth.waitingBrowser": "Browser opened; complete Google sign-in and paste the callback URL or authorization code below…",
+    "rpc.auth.waitingManual": "Open the sign-in link in your browser, then paste the redirected callback URL or authorization code below.",
+    "rpc.auth.exchanging": "Authorization code submitted; official agy is completing sign-in…",
+    "rpc.auth.callbackSubmitted": "Submitted to official agy; completing sign-in…",
+    "rpc.auth.importingRt": "Verifying and refreshing refresh_token with official agy…",
+    "rpc.auth.loginDoneActivated": "Signed in and switched to this account.",
+    "rpc.auth.loginDone": "Signed in. Click \"Use account\" to switch.",
+    "rpc.auth.rtDoneActivated": "Refresh token imported (verified by official agy) and switched to this account.",
+    "rpc.auth.rtDone": "Refresh token imported (verified by official agy). Click \"Use account\" to switch.",
+    "rpc.auth.noActiveLogin": "No sign-in is currently in progress.",
+    "rpc.auth.cancelled": "Sign-in cancelled.",
+    "rpc.auth.targetRemovedCancelled": "Target account was deleted; sign-in cancelled.",
+    "rpc.accounts.switched": "Active account switched (takes effect on next connection).",
+    "rpc.accounts.removed": "Deleted account \"{name}\".",
+    "rpc.cli.alreadyInstalled": "Official CLI already installed: {path}",
+    "rpc.cli.installed": "Installed official CLI {version} ({path})",
+    "rpc.storage.cliMissing": "Official agy CLI not found.",
+    "rpc.quota.cliMissing": "Official agy CLI not found: install agy CLI or set agyCliPath under Connection & Advanced."
   }
 }

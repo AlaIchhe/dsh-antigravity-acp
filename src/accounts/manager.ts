@@ -54,6 +54,8 @@ export interface AccountsSnapshot {
 export interface AccountActionResult {
   snapshot: AccountsSnapshot
   message: string
+  messageKey?: string
+  messageParams?: Record<string, string | number>
 }
 
 export interface AccountsManagerOptions {
@@ -270,6 +272,7 @@ export class AccountsManager {
     this.setAuth({
       phase: 'preparing',
       message: '正在启动官方 agy 登录流程…',
+      messageKey: 'rpc.auth.preparing',
       accountId: target.id,
       startedAt: this.now(),
     })
@@ -313,13 +316,20 @@ export class AccountsManager {
 
     const opened = await this.openBrowser?.(session.authUrl).catch(() => false)
     if (active.cancelled || this.disposed || this.activeOp !== active) {
-      return { snapshot: this.snapshot(), message: this.auth.message ?? '已取消登录' }
+      return {
+        snapshot: this.snapshot(),
+        message: this.auth.message ?? '已取消登录',
+        messageKey: this.auth.messageKey ?? 'rpc.auth.cancelled',
+        ...(this.auth.messageParams ? { messageParams: this.auth.messageParams } : {}),
+      }
     }
+    const waitingKey = opened ? 'rpc.auth.waitingBrowser' : 'rpc.auth.waitingManual'
     this.setAuth({
       phase: 'waiting',
       message: opened
         ? '已打开浏览器，请在页面完成 Google 授权并粘贴回调地址或授权码…'
         : '请点击授权链接在浏览器完成登录，再将回调页面 URL 或授权码粘贴到下方提交',
+      messageKey: waitingKey,
       authUrl: session.authUrl,
       accountId: target.id,
       startedAt: this.auth.startedAt,
@@ -327,7 +337,11 @@ export class AccountsManager {
 
     active.done = this.finishLogin(active, beforeStore)
     void active.done
-    return { snapshot: this.snapshot(), message: this.auth.message ?? '等待 Google 授权…' }
+    return {
+      snapshot: this.snapshot(),
+      message: this.auth.message ?? '等待 Google 授权…',
+      messageKey: this.auth.messageKey ?? waitingKey,
+    }
   }
 
   submitCallback(callbackUrl: string): AccountActionResult {
@@ -336,11 +350,16 @@ export class AccountsManager {
     this.setAuth({
       phase: 'exchanging',
       message: '已提交授权码，官方 agy 正在完成登录…',
+      messageKey: 'rpc.auth.exchanging',
       authUrl: this.auth.authUrl,
       accountId: this.activeOp.target.id,
       startedAt: this.auth.startedAt,
     })
-    return { snapshot: this.snapshot(), message: '已提交给官方 agy，正在完成登录…' }
+    return {
+      snapshot: this.snapshot(),
+      message: '已提交给官方 agy，正在完成登录…',
+      messageKey: 'rpc.auth.callbackSubmitted',
+    }
   }
 
   /**
@@ -378,6 +397,7 @@ export class AccountsManager {
     this.setAuth({
       phase: 'exchanging',
       message: '正在交由官方 agy 验证并刷新 refresh_token…',
+      messageKey: 'rpc.auth.importingRt',
       accountId: target.id,
       startedAt: this.now(),
     })
@@ -436,9 +456,10 @@ export class AccountsManager {
       const doneMessage = autoActivated
         ? 'RT 导入成功（已由官方 agy 校验），已切换到该账号'
         : 'RT 导入成功（已由官方 agy 校验）；点「使用此账号」切换'
-      this.setAuth({ phase: 'done', message: doneMessage, accountId: target.id })
+      const doneMessageKey = autoActivated ? 'rpc.auth.rtDoneActivated' : 'rpc.auth.rtDone'
+      this.setAuth({ phase: 'done', message: doneMessage, messageKey: doneMessageKey, accountId: target.id })
       this.emitChange({ kind: 'login', accountId: target.id })
-      return { snapshot: this.snapshot(), message: doneMessage }
+      return { snapshot: this.snapshot(), message: doneMessage, messageKey: doneMessageKey }
     } catch (error) {
       await removePathQuietly(target.staging, this.log)
       if (movedToTarget) await this.rollbackMovedTarget(target)
@@ -456,13 +477,18 @@ export class AccountsManager {
 
   async cancelLogin(): Promise<AccountActionResult> {
     const op = this.activeOp
-    if (!op) return { snapshot: this.snapshot(), message: '当前没有进行中的登录' }
+    if (!op) return { snapshot: this.snapshot(), message: '当前没有进行中的登录', messageKey: 'rpc.auth.noActiveLogin' }
     this.activeOp = undefined
     const done = abortAuthOp(op)
-    this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: op.target.id })
+    this.setAuth({
+      phase: 'cancelled',
+      message: '已取消登录',
+      messageKey: 'rpc.auth.cancelled',
+      accountId: op.target.id,
+    })
     const settled = await settleAuthOpBounded(done, CANCEL_SETTLE_WAIT_MS)
     if (settled) await removePathQuietly(op.target.staging, this.log)
-    return { snapshot: this.snapshot(), message: '已取消登录' }
+    return { snapshot: this.snapshot(), message: '已取消登录', messageKey: 'rpc.auth.cancelled' }
   }
 
   activate(id: string): AccountActionResult {
@@ -473,7 +499,11 @@ export class AccountsManager {
     this.file.activeAccountId = id
     this.persist()
     this.emitChange({ kind: 'activate', accountId: id })
-    return { snapshot: this.snapshot(), message: '已切换当前账号（将在下次连接时生效）' }
+    return {
+      snapshot: this.snapshot(),
+      message: '已切换当前账号（将在下次连接时生效）',
+      messageKey: 'rpc.accounts.switched',
+    }
   }
 
   async remove(id: string): Promise<AccountActionResult> {
@@ -486,7 +516,12 @@ export class AccountsManager {
       cancelledOp = this.activeOp
       this.activeOp = undefined
       abortAuthOp(cancelledOp)
-      this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id })
+      this.setAuth({
+        phase: 'cancelled',
+        message: '目标账号已删除，登录已取消',
+        messageKey: 'rpc.auth.targetRemovedCancelled',
+        accountId: id,
+      })
     }
     const [removed] = this.file.accounts.splice(index, 1)
     if (this.file.activeAccountId === id) this.file.activeAccountId = SYSTEM_ACCOUNT_ID
@@ -499,7 +534,13 @@ export class AccountsManager {
     await this.runBeforeReplaceOrRemoveAccountDir(id)
     await removePathQuietly(removed?.dir, this.log)
     this.emitChange({ kind: 'remove', accountId: id })
-    return { snapshot: this.snapshot(), message: `已删除账号「${removed?.alias ?? id}」` }
+    const removedName = removed?.alias ?? id
+    return {
+      snapshot: this.snapshot(),
+      message: `已删除账号「${removedName}」`,
+      messageKey: 'rpc.accounts.removed',
+      messageParams: { name: removedName },
+    }
   }
 
   async dispose(): Promise<void> {
@@ -589,7 +630,8 @@ export class AccountsManager {
 
       if (this.activeOp === active) this.activeOp = undefined
       const doneMessage = autoActivated ? '登录成功，已切换到该账号' : '登录成功；点「使用此账号」切换'
-      this.setAuth({ phase: 'done', message: doneMessage, accountId: target.id })
+      const doneMessageKey = autoActivated ? 'rpc.auth.loginDoneActivated' : 'rpc.auth.loginDone'
+      this.setAuth({ phase: 'done', message: doneMessage, messageKey: doneMessageKey, accountId: target.id })
       this.emitChange({ kind: 'login', accountId: target.id })
     } catch (error) {
       const ownedLock = this.activeOp === active
@@ -619,7 +661,12 @@ export class AccountsManager {
       await removePathQuietly(target.staging, this.log)
       if (reason) {
         if (this.activeOp?.target.id === target.id) this.activeOp = undefined
-        this.setAuth({ phase: 'cancelled', message: reason, accountId: target.id })
+        this.setAuth({
+          phase: 'cancelled',
+          message: reason,
+          messageKey: 'rpc.auth.targetRemovedCancelled',
+          accountId: target.id,
+        })
       }
       return undefined
     }

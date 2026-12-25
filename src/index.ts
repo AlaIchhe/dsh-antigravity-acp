@@ -37,6 +37,7 @@ import { CatalogStore } from './session/catalog-store.js'
 import { createFileSessionStore } from './session/session-store.js'
 import type { AntigravityPluginConfig } from './settings.js'
 import { liveHostConfig } from './settings.js'
+import type { InstallCliResult } from './shared/rpc-contract.js'
 
 export { AGY_PROVIDER_ID } from './session/adapter.js'
 export type { AntigravityHostConfig } from './settings.js'
@@ -299,9 +300,16 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         }
       }
     },
-    installCli: async (onProgress) => {
+    installCli: async (onProgress): Promise<InstallCliResult> => {
       const existing = findCli()
-      if (existing) return { installed: false, message: `官方 CLI 已存在：${existing}` }
+      if (existing) {
+        return {
+          installed: false,
+          message: `官方 CLI 已存在：${existing}`,
+          messageKey: 'rpc.cli.alreadyInstalled',
+          messageParams: { path: existing },
+        }
+      }
       const outcome = await installAgyCli({
         targetDir: resolveDefaultAgyCliInstallDir(),
         fetchImpl: pluginFetch as unknown as typeof fetch,
@@ -310,7 +318,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       catalogRef?.clearCliModels()
       notifyCatalogChanged()
       log.info(`antigravity-acp: 已安装官方 CLI ${outcome.version} → ${outcome.path}`)
-      return { installed: true, message: `已安装官方 CLI ${outcome.version}（${outcome.path}）` }
+      return {
+        installed: true,
+        message: `已安装官方 CLI ${outcome.version}（${outcome.path}）`,
+        messageKey: 'rpc.cli.installed',
+        messageParams: { version: outcome.version, path: outcome.path },
+      }
     },
     log,
   })

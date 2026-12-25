@@ -6,6 +6,7 @@ import type { UiMessages } from 'dsh-provider-ui'
 import React from 'react'
 import enLocale from '../../locale/en.json' with { type: 'json' }
 import zhLocale from '../../locale/zh.json' with { type: 'json' }
+import type { LocalizedMessageFields } from '../shared/rpc-contract.js'
 
 export const CLIENT_LOCALE_NS = 'dsh-bundle-antigravity-acp'
 
@@ -31,6 +32,30 @@ function formatTemplate(template: string, params?: Record<string, string | numbe
 export function createStaticTranslator(lang: 'zh' | 'en' = 'zh'): TranslateFn {
   const dict = lang === 'en' ? CLIENT_LOCALE_EN : CLIENT_LOCALE_ZH
   return (key, params) => formatTemplate(dict[key] ?? CLIENT_LOCALE_ZH[key] ?? key, params)
+}
+
+export function resolveLocalizedMessage(
+  t: TranslateFn,
+  payload: (LocalizedMessageFields & { message?: string }) | undefined,
+  fallback?: string,
+): string | undefined {
+  if (payload?.messageKey) {
+    const translated = t(payload.messageKey, payload.messageParams)
+    if (translated && translated !== payload.messageKey) return translated
+  }
+  return payload?.message ?? fallback
+}
+
+const DEFAULT_SYSTEM_ACCOUNT_ALIAS = '主账号（系统登录）'
+
+export function resolveAccountDisplayAlias(
+  account: { readonly system: boolean; readonly alias: string },
+  t: TranslateFn,
+): string {
+  if (account.system && account.alias === DEFAULT_SYSTEM_ACCOUNT_ALIAS) {
+    return t('accounts.systemAccountAlias')
+  }
+  return account.alias
 }
 
 export function registerClientLocales(locale: ClientLocaleServiceLike | undefined): () => void {

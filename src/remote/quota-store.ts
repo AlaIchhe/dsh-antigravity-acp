@@ -76,6 +76,7 @@ function cliMissingSnapshot(updatedAt: string): QuotaSnapshot {
     error: {
       code: 'cli-missing',
       message: '未找到官方 agy CLI：请先安装 agy CLI 或在「连接与高级」中配置 agyCliPath',
+      messageKey: 'rpc.quota.cliMissing',
     },
   }
 }

@@ -39,6 +39,13 @@ export function matchSettingsNamespace<T extends SettingsNamespaceLike>(
 
 /* ── 共享 DTO 类型 ─────────────────────────────────────────────────── */
 
+export type MessageParams = Record<string, string | number>
+
+export interface LocalizedMessageFields {
+  messageKey?: string
+  messageParams?: MessageParams
+}
+
 export const QUOTA_ERROR_CODES = [
   'cli-missing',
   'token-missing',
@@ -81,7 +88,13 @@ export interface QuotaSnapshot {
   stale?: boolean
   /** Host 侧是否正在后台异步刷新（完成后通过 `watchEvents` 推送 `quota-updated`）。 */
   refreshing?: boolean
-  error?: { code: QuotaErrorCode; message: string; verificationUrl?: string }
+  error?: {
+    code: QuotaErrorCode
+    message: string
+    messageKey?: string
+    messageParams?: MessageParams
+    verificationUrl?: string
+  }
 }
 
 export interface AccountView {
@@ -106,7 +119,7 @@ export const ACCOUNT_AUTH_PHASES = [
 
 export type AccountAuthPhase = (typeof ACCOUNT_AUTH_PHASES)[number]
 
-export interface AccountAuthView {
+export interface AccountAuthView extends LocalizedMessageFields {
   phase: AccountAuthPhase
   message?: string
   authUrl?: string
@@ -114,7 +127,7 @@ export interface AccountAuthView {
   startedAt?: number
 }
 
-export interface AccountsResult {
+export interface AccountsResult extends LocalizedMessageFields {
   accounts: AccountView[]
   activeAccountId: string
   auth: AccountAuthView
@@ -127,13 +140,13 @@ export interface ModelRowView {
   name: string
 }
 
-export interface ModelsResult {
+export interface ModelsResult extends LocalizedMessageFields {
   status: 'ok' | 'error'
   models: ModelRowView[]
   message?: string
 }
 
-export interface InstallCliResult {
+export interface InstallCliResult extends LocalizedMessageFields {
   installed: boolean
   message: string
 }
@@ -144,7 +157,7 @@ export interface MaintainStorageRequest {
   action: StorageMaintenanceAction
 }
 
-export interface StorageStatsResult {
+export interface StorageStatsResult extends LocalizedMessageFields {
   status: 'ok' | 'error'
   count: number
   totalSize: string
@@ -246,6 +259,29 @@ function assertOptionalFiniteNumber(value: unknown, label: string): number | und
   return value
 }
 
+function parseOptionalMessageParams(value: unknown, label: string): MessageParams | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new TypeError(`Invalid ${label}`)
+  const out: MessageParams = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string' || (typeof item === 'number' && Number.isFinite(item))) {
+      out[key] = item
+    } else {
+      throw new TypeError(`Invalid ${label}.${key}`)
+    }
+  }
+  return out
+}
+
+function parseLocalizedFields(value: Record<string, unknown>, label: string): LocalizedMessageFields {
+  const messageKey = assertOptionalString(value.messageKey, `${label}.messageKey`)
+  const messageParams = parseOptionalMessageParams(value.messageParams, `${label}.messageParams`)
+  return {
+    ...(messageKey === undefined ? {} : { messageKey }),
+    ...(messageParams === undefined ? {} : { messageParams }),
+  }
+}
+
 function parseQuotaBucket(value: unknown): QuotaBucket {
   if (!isRecord(value)) throw new TypeError('Invalid QuotaBucket')
   if (typeof value.name !== 'string') throw new TypeError('Invalid QuotaBucket.name')
@@ -335,9 +371,11 @@ export function parseQuotaSnapshot(value: unknown): QuotaSnapshot {
     }
     if (typeof value.error.message !== 'string') throw new TypeError('Invalid QuotaSnapshot.error.message')
     const verificationUrl = assertOptionalString(value.error.verificationUrl, 'QuotaSnapshot.error.verificationUrl')
+    const localized = parseLocalizedFields(value.error, 'QuotaSnapshot.error')
     error = {
       code: value.error.code as QuotaErrorCode,
       message: value.error.message,
+      ...localized,
       ...(verificationUrl === undefined ? {} : { verificationUrl }),
     }
   }
@@ -374,10 +412,12 @@ export function parseModelsResult(value: unknown): ModelsResult {
     return { id: item.id, name: item.name }
   })
   const message = assertOptionalString(value.message, 'ModelsResult.message')
+  const localized = parseLocalizedFields(value, 'ModelsResult')
   return {
     status: value.status,
     models,
     ...(message === undefined ? {} : { message }),
+    ...localized,
   }
 }
 
@@ -458,12 +498,14 @@ function parseAccountAuthView(value: unknown): AccountAuthView {
     throw new TypeError('Invalid AccountAuthView.phase')
   }
   const message = assertOptionalString(value.message, 'AccountAuthView.message')
+  const localized = parseLocalizedFields(value, 'AccountAuthView')
   const authUrl = assertOptionalString(value.authUrl, 'AccountAuthView.authUrl')
   const accountId = assertOptionalString(value.accountId, 'AccountAuthView.accountId')
   const startedAt = assertOptionalFiniteNumber(value.startedAt, 'AccountAuthView.startedAt')
   return {
     phase: value.phase as AccountAuthPhase,
     ...(message === undefined ? {} : { message }),
+    ...localized,
     ...(authUrl === undefined ? {} : { authUrl }),
     ...(accountId === undefined ? {} : { accountId }),
     ...(startedAt === undefined ? {} : { startedAt }),
@@ -476,12 +518,14 @@ export function parseAccountsResult(value: unknown): AccountsResult {
   if (typeof value.activeAccountId !== 'string') throw new TypeError('Invalid AccountsResult.activeAccountId')
   if (typeof value.cliInstalled !== 'boolean') throw new TypeError('Invalid AccountsResult.cliInstalled')
   const message = assertOptionalString(value.message, 'AccountsResult.message')
+  const localized = parseLocalizedFields(value, 'AccountsResult')
   return {
     accounts: value.accounts.map(parseAccountView),
     activeAccountId: value.activeAccountId,
     auth: parseAccountAuthView(value.auth),
     cliInstalled: value.cliInstalled,
     ...(message === undefined ? {} : { message }),
+    ...localized,
   }
 }
 
@@ -489,7 +533,8 @@ export function parseInstallCliResult(value: unknown): InstallCliResult {
   if (!isRecord(value) || typeof value.installed !== 'boolean' || typeof value.message !== 'string') {
     throw new TypeError('Invalid InstallCliResult')
   }
-  return { installed: value.installed, message: value.message }
+  const localized = parseLocalizedFields(value, 'InstallCliResult')
+  return { installed: value.installed, message: value.message, ...localized }
 }
 
 export function parseMaintainStorageRequest(value: unknown): MaintainStorageRequest {
@@ -508,12 +553,14 @@ export function parseStorageStatsResult(value: unknown): StorageStatsResult {
   if (typeof value.totalSize !== 'string') throw new TypeError('Invalid StorageStatsResult.totalSize')
   const backupsSize = assertOptionalString(value.backupsSize, 'StorageStatsResult.backupsSize')
   const message = assertOptionalString(value.message, 'StorageStatsResult.message')
+  const localized = parseLocalizedFields(value, 'StorageStatsResult')
   return {
     status: value.status,
     count: value.count,
     totalSize: value.totalSize,
     ...(backupsSize === undefined ? {} : { backupsSize }),
     ...(message === undefined ? {} : { message }),
+    ...localized,
   }
 }
 
