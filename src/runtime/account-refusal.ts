@@ -30,7 +30,7 @@ export interface AgyAccountRefusal {
  */
 export function extractVerificationUrl(text: string): string | undefined {
   if (typeof text !== 'string' || text.length === 0 || text.length > MAX_VERIFICATION_TEXT) return undefined
-  const unescaped = text.replace(/\\u0026/gi, '&').replace(/&amp;/gi, '&')
+  const unescaped = text.replace(/\\u0026|&amp;/gi, '&')
   if (!VERIFICATION_TEXT_RE.test(unescaped)) return undefined
   const matches = unescaped.match(VERIFICATION_URL_RE)
   if (!matches) return undefined

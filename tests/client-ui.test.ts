@@ -466,10 +466,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
     try {
       await mounted.flush(40)
       // Unsafe authUrl must NOT be rendered as an <a href>
-      const unsafeLinks = [...mounted.container.querySelectorAll('a')].filter((a) =>
-        a.getAttribute('href')?.startsWith('javascript:'),
-      )
-      expect(unsafeLinks).toHaveLength(0)
+      expect(mounted.container.querySelectorAll('a')).toHaveLength(0)
 
       // Cancel in-flight login so Import RT becomes enabled
       const cancelBtn =

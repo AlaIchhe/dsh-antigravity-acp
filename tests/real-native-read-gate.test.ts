@@ -13,14 +13,16 @@
  */
 import { randomUUID } from 'node:crypto'
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmdirSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -162,12 +164,20 @@ function validatedOffloadedOutput(
       /^\d+$/.test(segments[3] ?? '') &&
       segments[4] === 'output.txt'
     if (!matches) continue
+    let fd: number | undefined
     try {
-      if (!statSync(resolved).isFile()) return undefined
-      if (readFileSync(resolved, 'utf8') !== expectedContent) return undefined
+      fd = openSync(resolved, 'r')
+      if (!fstatSync(fd).isFile()) return undefined
+      if (readFileSync(fd, 'utf8') !== expectedContent) return undefined
       return resolved
     } catch {
       return undefined
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch {}
+      }
     }
   }
   return undefined
@@ -178,8 +188,13 @@ function readTranscriptSteps(acpSessionId: string): TranscriptStep[] | undefined
   const geminiDir = join(homedir(), '.gemini')
   for (const appDir of ['antigravity-cli', 'antigravity']) {
     const file = join(geminiDir, appDir, 'brain', acpSessionId, '.system_generated', 'logs', 'transcript.jsonl')
-    if (!existsSync(file)) continue
-    return readFileSync(file, 'utf8')
+    let raw: string
+    try {
+      raw = readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    return raw
       .split('\n')
       .filter(Boolean)
       .map((line) => {

@@ -436,6 +436,10 @@ describe('agy verification URL unescaping & refusal classification', () => {
     const htmlEscaped = `Please verify your account in your browser to continue: https://accounts.google.com/v3/signin/continue?hl=en&amp;continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini`
     expect(extractVerificationUrl(htmlEscaped)).toContain('hl=en&continue=')
 
+    // 单遍反转义：不得对 \u0026amp; 做二次反转义（应保留为 &amp; 而不是 &）
+    const singlePass = `VALIDATION_REQUIRED: https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini\\u0026amp;flow=1`
+    expect(extractVerificationUrl(singlePass)).toContain('&amp;flow=1')
+
     const evilUrl = `VALIDATION_REQUIRED: https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fevil.example.com%2Fphish`
     expect(extractVerificationUrl(evilUrl)).toBeUndefined()
   })

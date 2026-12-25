@@ -16,7 +16,7 @@
  * 因此本模块把用户 `settings.json` 复制到 `<appDataDir>/<cliDirName>/settings.json` 并剔除
  * `permissions` / `toolPermission`，**绝不修改用户原文件**。
  */
-import { readFile, stat } from 'node:fs/promises'
+import { open } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { isRecord } from '../core/guards.js'
 import { writeAtomicIfChanged } from '../storage/atomic-fs.js'
@@ -129,13 +129,29 @@ export function buildIsolatedSettingsText(sourceText: string | undefined): {
 }
 
 async function readBoundedSourceSettings(sourcePath: string): Promise<string | undefined> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
-    const info = await stat(sourcePath)
+    handle = await open(sourcePath, 'r')
+    const info = await handle.stat()
     if (!info.isFile() || info.size > MAX_SOURCE_SETTINGS_BYTES) return undefined
-    const text = await readFile(sourcePath, 'utf8')
-    return Buffer.byteLength(text, 'utf8') <= MAX_SOURCE_SETTINGS_BYTES ? text : undefined
+    const maxRead = MAX_SOURCE_SETTINGS_BYTES + 1
+    const chunkSize = Math.min(Math.max(info.size + 1, 4096), 64 * 1024)
+    const chunks: Buffer[] = []
+    let total = 0
+    while (total < maxRead) {
+      const toRead = Math.min(chunkSize, maxRead - total)
+      const chunk = Buffer.allocUnsafe(toRead)
+      const { bytesRead } = await handle.read(chunk, 0, toRead, null)
+      if (bytesRead === 0) break
+      chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead))
+      total += bytesRead
+    }
+    if (total > MAX_SOURCE_SETTINGS_BYTES) return undefined
+    return Buffer.concat(chunks, total).toString('utf8')
   } catch {
     return undefined
+  } finally {
+    await handle?.close().catch(() => undefined)
   }
 }
 
