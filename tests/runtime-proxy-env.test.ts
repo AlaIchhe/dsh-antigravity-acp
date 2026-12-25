@@ -291,34 +291,37 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
   it('locates official agy CLI from config.agyCliPath, AGY_CLI_BIN, PATH, and default install dirs without downloading', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-bin-'))
     tempDirs.push(dir)
+    const isWin = process.platform === 'win32'
+    const hostPlatform = process.platform
+    const binName = isWin ? 'agy.exe' : 'agy'
 
     // PATH / 默认目录均无 agy 时明确报错
-    await expect(ensureAgentBinary({ platform: 'linux', env: {}, home: dir })).rejects.toMatchObject({
+    await expect(ensureAgentBinary({ platform: hostPlatform, env: {}, home: dir })).rejects.toMatchObject({
       code: AGY_BINARY_ERROR.BINARY_MISSING,
     })
 
     // 同名目录或无执行权限文件不得误判为有效 agy 二进制
-    const localBinDir = join(dir, '.local', 'bin')
+    const localBinDir = isWin ? join(dir, 'AppData', 'Local', 'agy', 'bin') : join(dir, '.local', 'bin')
     mkdirSync(localBinDir, { recursive: true })
-    const localAgy = join(localBinDir, 'agy')
+    const localAgy = join(localBinDir, binName)
     mkdirSync(localAgy)
-    await expect(ensureAgentBinary({ platform: 'linux', env: {}, home: dir })).rejects.toMatchObject({
+    await expect(ensureAgentBinary({ platform: hostPlatform, env: {}, home: dir })).rejects.toMatchObject({
       code: AGY_BINARY_ERROR.BINARY_MISSING,
     })
     rmSync(localAgy, { recursive: true, force: true })
 
-    if (process.platform !== 'win32') {
+    if (!isWin) {
       writeFileSync(localAgy, '#!/bin/sh\n', { mode: 0o644 })
-      await expect(ensureAgentBinary({ platform: 'linux', env: {}, home: dir })).rejects.toMatchObject({
+      await expect(ensureAgentBinary({ platform: hostPlatform, env: {}, home: dir })).rejects.toMatchObject({
         code: AGY_BINARY_ERROR.BINARY_MISSING,
       })
       rmSync(localAgy, { force: true })
     }
 
-    // 默认安装目录（~/.local/bin/agy）存在且可执行时自动发现
+    // 默认安装目录存在且可执行时自动发现
     writeFileSync(localAgy, '#!/bin/sh\n', { mode: 0o755 })
     const fromDefaultCli = await ensureAgentBinary({
-      platform: 'linux',
+      platform: hostPlatform,
       env: {},
       home: dir,
     })
@@ -327,33 +330,33 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     // PATH 中的 agy 优先于默认安装目录
     const pathBinDir = join(dir, 'path-bin')
     mkdirSync(pathBinDir, { recursive: true })
-    const pathAgy = join(pathBinDir, 'agy')
+    const pathAgy = join(pathBinDir, binName)
     writeFileSync(pathAgy, '#!/bin/sh\n', { mode: 0o755 })
     const fromPathCli = await ensureAgentBinary({
-      platform: 'linux',
+      platform: hostPlatform,
       env: { PATH: pathBinDir },
       home: dir,
     })
     expect(fromPathCli).toEqual({ executablePath: pathAgy, source: 'cli' })
 
     // AGY_CLI_BIN 优先于 PATH
-    const envAgy = join(dir, 'env-dir', 'agy')
+    const envAgy = join(dir, 'env-dir', binName)
     mkdirSync(join(dir, 'env-dir'), { recursive: true })
     writeFileSync(envAgy, '#!/bin/sh\n', { mode: 0o755 })
     const fromEnvCli = await ensureAgentBinary({
-      platform: 'darwin',
+      platform: hostPlatform,
       env: { AGY_CLI_BIN: envAgy, PATH: pathBinDir },
       home: dir,
     })
     expect(fromEnvCli).toEqual({ executablePath: envAgy, source: 'cli' })
 
     // 显式 cliPath（对应 config.agyCliPath）优先于 AGY_CLI_BIN / PATH
-    const customAgy = join(dir, 'custom-dir', 'agy')
+    const customAgy = join(dir, 'custom-dir', binName)
     mkdirSync(join(dir, 'custom-dir'), { recursive: true })
     writeFileSync(customAgy, '#!/bin/sh\n', { mode: 0o755 })
     const fromCliPath = await ensureAgentBinary({
       cliPath: customAgy,
-      platform: 'linux',
+      platform: hostPlatform,
       env: { AGY_CLI_BIN: envAgy, PATH: pathBinDir },
       home: dir,
     })
