@@ -93,7 +93,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.20.0",
-    "undici": "8.12.2"
+    "undici": "8.14.1"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
