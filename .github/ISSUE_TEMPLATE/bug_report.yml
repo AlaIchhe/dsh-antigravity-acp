@@ -1,0 +1,88 @@
+name: Bug Report
+description: Report a bug, regression, or compatibility problem
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please **never paste** refresh tokens, OAuth callback URLs, authorization codes, or unredacted session transcripts.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly, including expected vs. actual behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Install plugin version ...
+        2. Select model ...
+        3. Run ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux
+        - macOS
+        - Windows
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: Plugin version (`dsh-bundle-antigravity-acp`)
+      placeholder: "e.g. 2.5.2"
+    validations:
+      required: true
+
+  - type: input
+    id: dsh_version
+    attributes:
+      label: DeepSeek Harness (`dsh`) version
+      placeholder: "e.g. 0.4.0-alpha.1 or 0.3.x"
+    validations:
+      required: true
+
+  - type: input
+    id: agy_version
+    attributes:
+      label: Official `agy` CLI version (`agy --version`)
+      placeholder: "e.g. 1.6.4"
+    validations:
+      required: true
+
+  - type: input
+    id: node_version
+    attributes:
+      label: Node.js version (`node -v`)
+      placeholder: "e.g. v24.22.3"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted error output / logs
+      description: Paste only redacted error messages or relevant log snippets.
+      render: text
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Privacy & triage checklist
+      options:
+        - label: I have redacted all tokens, OAuth callback URLs, and personal secrets from this report.
+          required: true
+        - label: I have checked the FAQ and Compatibility section in the README.
+          required: true
