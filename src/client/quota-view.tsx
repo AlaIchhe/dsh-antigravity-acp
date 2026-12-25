@@ -1,5 +1,5 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.3.0`）。
+ * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.4.0`）。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
@@ -16,6 +16,7 @@ import {
   QuotaProgressBar,
   resolveQuotaTone,
   Stack,
+  Text,
   UiProvider,
 } from 'dsh-provider-ui'
 import React from 'react'
@@ -127,28 +128,44 @@ function QuotaErrorNotice({ error, t }: { error: NonNullable<QuotaSnapshot['erro
 
 export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | null | undefined; t?: TranslateFn }) {
   if (!data || (data.status === 'loading' && data.groups.length === 0)) {
-    return <span className="dp2-field-description">{t('quota.loadingQuota')}</span>
+    return (
+      <Text size="xs" tone="muted">
+        {t('quota.loadingQuota')}
+      </Text>
+    )
   }
   const groups = groupedQuotas(data, t)
   if (data.status === 'error' && groups.length === 0) {
     if (data.error?.code === 'account-missing') {
       const message = resolveLocalizedMessage(t, data.error) ?? data.error.message
-      return <span className="dp2-field-description">{message}</span>
+      return (
+        <Text size="xs" tone="muted">
+          {message}
+        </Text>
+      )
     }
     if (data.error) return <QuotaErrorNotice error={data.error} t={t} />
     return <Notice kind="error">{t('quota.readFailed')}</Notice>
   }
   if (groups.length === 0) {
-    return <span className="dp2-field-description">{t('quota.noData')}</span>
+    return (
+      <Text size="xs" tone="muted">
+        {t('quota.noData')}
+      </Text>
+    )
   }
   return (
     <Stack gap="10px">
       {data.status === 'error' && data.error ? <QuotaErrorNotice error={data.error} t={t} /> : null}
       {groups.map((group) => (
         <Stack key={group.key} gap="4px">
-          <strong className="dp2-field-label">{group.name}</strong>
+          <Text as="strong" size="sm" weight="semibold">
+            {group.name}
+          </Text>
           {group.buckets.length === 0 ? (
-            <span className="dp2-field-description">{t('quota.noBuckets')}</span>
+            <Text size="xs" tone="muted">
+              {t('quota.noBuckets')}
+            </Text>
           ) : (
             group.buckets.map((bucket) => {
               const pct = bucketPercentage(bucket)

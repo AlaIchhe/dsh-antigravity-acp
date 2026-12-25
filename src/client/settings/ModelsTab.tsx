@@ -1,9 +1,9 @@
 /**
- * 设置页「模型」标签（适配 `dsh-provider-ui@1.3.0` `ModelList`：骨架屏加载、仅看已启用筛选与写入失败重试）。
+ * 设置页「模型」标签（适配 `dsh-provider-ui@1.4.0` `ModelList` + `Notice.action` + `EmptyState`）。
  */
 
 import type { ModelItem } from 'dsh-provider-ui'
-import { Button, ModelList, Notice, Row, Stack } from 'dsh-provider-ui'
+import { Button, EmptyState, ModelList, Notice, Stack } from 'dsh-provider-ui'
 import { compareModelDisplayGroups, type ModelDisplayGroup, modelDisplayGroup } from '../../shared/model-groups.js'
 import type { ModelRowView } from '../../shared/rpc-contract.js'
 import { createStaticTranslator, type TranslateFn } from '../i18n.js'
@@ -75,15 +75,19 @@ export function ModelsTab({
   return (
     <Stack gap="10px">
       {saveError ? (
-        <Notice kind="error" dismissible={Boolean(onDismissSaveError)} onDismiss={onDismissSaveError}>
-          <Row between wrap>
-            <span>{saveError}</span>
-            {onRetrySave ? (
+        <Notice
+          kind="error"
+          dismissible={Boolean(onDismissSaveError)}
+          onDismiss={onDismissSaveError}
+          action={
+            onRetrySave ? (
               <Button size="sm" onClick={onRetrySave}>
                 {t('ui.retry')}
               </Button>
-            ) : null}
-          </Row>
+            ) : undefined
+          }
+        >
+          {saveError}
         </Notice>
       ) : null}
       {allHidden ? <Notice kind="warn">{t('models.allHiddenWarn')}</Notice> : null}
@@ -104,7 +108,7 @@ export function ModelsTab({
         refreshingLabel={t('models.refreshing')}
         enableAllLabel={t('models.selectAll')}
         disableAllLabel={t('models.selectNone')}
-        emptyState={<span className="dp2-field-description">{t('models.empty')}</span>}
+        emptyState={<EmptyState surface="plain" compact title={t('models.empty')} />}
       />
     </Stack>
   )

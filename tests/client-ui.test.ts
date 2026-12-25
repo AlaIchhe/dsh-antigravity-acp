@@ -1299,7 +1299,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
     }
   })
 
-  it('renders clean empty states in AccountsTab and AgYModelMenuPane, and shows not-signed-in on AgYQuotaPill when no accounts exist', async () => {
+  it('renders v1.4.0 EmptyState/Menu primitives, Enter-to-submit login, non-duplicated storage heading, and graceful zero-account states', async () => {
     const emptyAccounts: AccountsResult = {
       accounts: [],
       activeAccountId: null,
@@ -1316,26 +1316,46 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
         messageKey: 'rpc.quota.accountMissing',
       },
     }
+    const startedLogins: Array<Record<string, unknown>> = []
     const face = {
       readQuota: async () => missingQuota,
       listAccounts: async () => emptyAccounts,
       listModels: async () => ({ status: 'ok', models: [] }),
+      startAccountLogin: async (req?: Record<string, unknown>) => {
+        startedLogins.push(req ?? {})
+        return emptyAccounts
+      },
+      getStorageStats: async () => ({
+        status: 'error',
+        count: 0,
+        totalSize: '0 B',
+        message: '尚未登录 Antigravity 账号',
+        messageKey: 'rpc.storage.accountMissing',
+      }),
     }
     const api = createAntigravityClientApi({
       get: (name) => (name === 'remote:antigravity' ? face : undefined),
     })
 
-    // 1. AccountsTab 空态引导
+    // 1. AccountsTab 使用 v1.4.0 EmptyState 与 Row 原生弹性输入，并支持 Enter 直接提交登录
     const accountsMount = await mountInDom(React.createElement(AccountsTab, { api }))
     try {
       await accountsMount.flush(40)
+      expect(accountsMount.container.querySelector('.dp2-empty-state')).not.toBeNull()
       expect(accountsMount.container.textContent).toContain('尚未添加账号')
       expect(accountsMount.container.textContent).not.toContain('主账号')
+      const aliasInput = accountsMount.container.querySelector<HTMLInputElement>('input[aria-label="账号备注名"]')
+      expect(aliasInput?.parentElement?.classList.contains('dp2-row')).toBe(true)
+      expect(aliasInput?.getAttribute('style')).toBeNull()
+      await setInputValue(aliasInput, 'QuickAlias')
+      await pressKey(aliasInput, 'Enter')
+      await accountsMount.flush(20)
+      expect(startedLogins).toEqual([{ mode: 'add', alias: 'QuickAlias' }])
     } finally {
       await accountsMount.unmount()
     }
 
-    // 2. AgYModelMenuPane 空态 + 跳转设置按钮
+    // 2. AgYModelMenuPane 使用 v1.4.0 MenuGroup / MenuDivider / EmptyState 并提供设置跳转按钮
     let openedFromMenu = 0
     const paneMount = await mountInDom(
       React.createElement(AgYModelMenuPane, {
@@ -1349,6 +1369,9 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
     )
     try {
       await paneMount.flush(40)
+      expect(paneMount.container.querySelector('.dp2-menu-group')).not.toBeNull()
+      expect(paneMount.container.querySelector('.dp2-menu-divider')).not.toBeNull()
+      expect(paneMount.container.querySelector('.dp2-empty-state')).not.toBeNull()
       expect(paneMount.container.textContent).toContain('暂无可用账号')
       const openBtn = [...paneMount.container.querySelectorAll<HTMLButtonElement>('button')].find(
         (btn) => btn.textContent?.trim() === '设置',
@@ -1370,6 +1393,28 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
       expect(pillMount.container.textContent).not.toContain('读取失败')
     } finally {
       await pillMount.unmount()
+    }
+
+    // 4. AdvancedTab：CLI 会话磁盘存储标题不重复，0 账号时不显示红色错误条且禁用维护按钮
+    const advSettings = createFakeSettingsRemote({})
+    const advMount = await mountInDom(React.createElement(AntigravitySettingsCard, { remote: advSettings.remote, api }))
+    try {
+      await advMount.flush(40)
+      const advTab = [...advMount.container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find((b) =>
+        b.textContent?.includes('连接与高级'),
+      )
+      expect(advTab).toBeDefined()
+      await clickElement(advTab!)
+      await advMount.flush(40)
+      expect(advMount.container.textContent?.match(/CLI 会话磁盘存储/g)).toHaveLength(1)
+      expect(advMount.container.textContent).toContain('尚未登录 Antigravity 账号')
+      expect(advMount.container.querySelector('.dp2-notice[data-kind="error"]')).toBeNull()
+      const compactBtn = [...advMount.container.querySelectorAll<HTMLButtonElement>('button')].find(
+        (b) => b.textContent?.trim() === '压缩冗余历史',
+      )
+      expect(compactBtn?.disabled).toBe(true)
+    } finally {
+      await advMount.unmount()
     }
   })
 })

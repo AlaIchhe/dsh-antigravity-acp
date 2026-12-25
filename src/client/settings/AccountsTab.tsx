@@ -1,5 +1,5 @@
 /**
- * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.3.0` 原语 + `watchEvents` 实时同步）。
+ * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.4.0` 原语 + `watchEvents` 实时同步）。
  */
 
 import {
@@ -7,6 +7,7 @@ import {
   Card,
   CodeBlock,
   ConfirmButton,
+  EmptyState,
   Notice,
   QuotaProgressBar,
   Row,
@@ -14,6 +15,7 @@ import {
   SettingsGroup,
   Stack,
   Tag,
+  Text,
   TextInput,
 } from 'dsh-provider-ui'
 import React from 'react'
@@ -95,15 +97,25 @@ function formatInstallProgress(
   }
 }
 
-function AccountQuotaBlock({
+function AccountCard({
   api,
   account,
   active,
+  busy,
+  authInFlight,
+  onActivate,
+  onRelogin,
+  onRemove,
   t,
 }: {
   api: AntigravityClientApi
   account: AccountView
   active: boolean
+  busy: boolean
+  authInFlight: boolean
+  onActivate: () => void
+  onRelogin: () => void
+  onRemove: () => void
   t: TranslateFn
 }) {
   const { data, refreshing, refresh } = useQuotaSnapshot({
@@ -113,21 +125,51 @@ function AccountQuotaBlock({
   })
 
   return (
-    <Stack gap="6px">
-      <Row between>
-        <span />
-        <Button
-          size="sm"
-          disabled={refreshing}
-          onClick={() => {
-            void refresh(true)
-          }}
-        >
-          {refreshing ? t('accounts.refreshing') : t('accounts.refreshQuota')}
-        </Button>
-      </Row>
-      {!account.ready && !data ? null : <QuotaDetails data={data} t={t} />}
-    </Stack>
+    <Card as="article" active={account.active}>
+      <Stack gap="8px">
+        <Row between wrap>
+          <Row gap="8px" wrap>
+            <strong>{account.alias}</strong>
+            {account.email && account.email !== account.alias ? (
+              <Text size="xs" tone="muted">
+                {account.email}
+              </Text>
+            ) : null}
+            {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
+            <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
+            {data?.plan ? <Tag tone="brand">{data.plan}</Tag> : null}
+          </Row>
+          <Row gap="8px" wrap>
+            {!account.active ? (
+              <Button variant="primary" size="sm" disabled={busy} onClick={onActivate}>
+                {t('accounts.useAccount')}
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              loading={refreshing}
+              disabled={refreshing}
+              onClick={() => {
+                void refresh(true)
+              }}
+            >
+              {refreshing ? t('accounts.refreshing') : t('accounts.refreshQuota')}
+            </Button>
+            <Button size="sm" disabled={busy || authInFlight} onClick={onRelogin}>
+              {t('accounts.relogin')}
+            </Button>
+            <ConfirmButton
+              size="sm"
+              label={t('accounts.delete')}
+              confirmLabel={t('accounts.confirmDelete')}
+              disabled={busy}
+              onConfirm={onRemove}
+            />
+          </Row>
+        </Row>
+        {!account.ready && !data ? null : <QuotaDetails data={data} t={t} />}
+      </Stack>
+    </Card>
   )
 }
 
@@ -315,6 +357,37 @@ export function AccountsTab({
   const cliInstallActive = installingCli || installProgress !== null
   const installProgressView = installProgress ? formatInstallProgress(installProgress, t) : null
 
+  const startAddLogin = () => {
+    if (busy || authInFlight) return
+    const alias = newAlias.trim()
+    setNewAlias('')
+    void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }))
+  }
+
+  const submitRtImport = () => {
+    if (busy || authInFlight || !refreshTokenInput.trim()) return
+    const alias = newAlias.trim()
+    const token = refreshTokenInput.trim()
+    void runAction(async () => {
+      const next = await api.importAccountRefreshToken({
+        mode: 'add',
+        ...(alias ? { alias } : {}),
+        refreshToken: token,
+      })
+      if (next.auth.phase === 'done') {
+        setNewAlias('')
+        setRefreshTokenInput('')
+        setShowRtImport(false)
+      }
+      return next
+    }, true)
+  }
+
+  const submitCallbackInput = () => {
+    if (!callbackUrl.trim() || busy) return
+    void runAction(() => api.submitAccountCallback(callbackUrl.trim()))
+  }
+
   return (
     <Stack gap="12px">
       {notice ? (
@@ -324,10 +397,8 @@ export function AccountsTab({
           onDismiss={() => {
             setNotice(null)
           }}
-        >
-          <Row between>
-            <span>{notice.text}</span>
-            {!state && notice.kind === 'error' ? (
+          action={
+            !state && notice.kind === 'error' ? (
               <Button
                 size="sm"
                 onClick={() => {
@@ -336,8 +407,10 @@ export function AccountsTab({
               >
                 {t('accounts.retry')}
               </Button>
-            ) : null}
-          </Row>
+            ) : undefined
+          }
+        >
+          {notice.text}
         </Notice>
       ) : null}
 
@@ -348,16 +421,14 @@ export function AccountsTab({
           placeholder={t('accounts.newAliasPlaceholder')}
           value={newAlias}
           onChange={(e) => setNewAlias(e.target.value)}
-        />
-        <Button
-          variant="primary"
-          disabled={busy || authInFlight}
-          onClick={() => {
-            const alias = newAlias.trim()
-            setNewAlias('')
-            void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }))
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              startAddLogin()
+            }
           }}
-        >
+        />
+        <Button variant="primary" disabled={busy || authInFlight} onClick={startAddLogin}>
           {t('accounts.addLogin')}
         </Button>
         <Button disabled={busy || authInFlight} onClick={() => setShowRtImport((prev) => !prev)}>
@@ -365,6 +436,7 @@ export function AccountsTab({
         </Button>
         {state && !state.cliInstalled ? (
           <Button
+            loading={cliInstallActive}
             disabled={cliInstallActive}
             onClick={() => {
               void handleInstallCli()
@@ -390,7 +462,9 @@ export function AccountsTab({
       {showRtImport ? (
         <Card aria-label={t('accounts.importRtTitle')}>
           <Stack gap="8px">
-            <strong className="dp2-field-label">{t('accounts.importRtTitle')}</strong>
+            <Text as="strong" size="sm" weight="semibold">
+              {t('accounts.importRtTitle')}
+            </Text>
             <Row gap="8px" wrap>
               <SecretInput
                 hideOnBlur
@@ -400,27 +474,17 @@ export function AccountsTab({
                 hideLabel={t('accounts.hideToken')}
                 value={refreshTokenInput}
                 onChange={(e) => setRefreshTokenInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    submitRtImport()
+                  }
+                }}
               />
               <Button
                 variant="primary"
                 disabled={busy || authInFlight || !refreshTokenInput.trim()}
-                onClick={() => {
-                  const alias = newAlias.trim()
-                  const token = refreshTokenInput.trim()
-                  void runAction(async () => {
-                    const next = await api.importAccountRefreshToken({
-                      mode: 'add',
-                      ...(alias ? { alias } : {}),
-                      refreshToken: token,
-                    })
-                    if (next.auth.phase === 'done') {
-                      setNewAlias('')
-                      setRefreshTokenInput('')
-                      setShowRtImport(false)
-                    }
-                    return next
-                  }, true)
-                }}
+                onClick={submitRtImport}
               >
                 {t('accounts.importRtSubmit')}
               </Button>
@@ -475,14 +539,14 @@ export function AccountsTab({
                     placeholder={t('accounts.callbackPlaceholder')}
                     value={callbackUrl}
                     onChange={(e) => setCallbackUrl(e.target.value)}
-                  />
-                  <Button
-                    variant="primary"
-                    disabled={!callbackUrl.trim() || busy}
-                    onClick={() => {
-                      void runAction(() => api.submitAccountCallback(callbackUrl.trim()))
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        e.preventDefault()
+                        submitCallbackInput()
+                      }
                     }}
-                  >
+                  />
+                  <Button variant="primary" disabled={!callbackUrl.trim() || busy} onClick={submitCallbackInput}>
                     {t('accounts.submitCallback')}
                   </Button>
                 </Row>
@@ -494,62 +558,38 @@ export function AccountsTab({
 
       <SettingsGroup title={t('accounts.groupTitle')}>
         <Stack gap="10px">
-          {state && state.accounts.length === 0 ? (
-            <Card>
-              <Stack gap="4px">
-                <strong>{t('accounts.emptyTitle')}</strong>
-                <span className="dp2-field-description">
-                  {state.cliInstalled ? t('accounts.emptyDesc') : t('accounts.emptyCliHint')}
-                </span>
-              </Stack>
-            </Card>
+          {state === null && !notice ? (
+            <Text size="xs" tone="muted">
+              {t('modelMenu.accountsLoading')}
+            </Text>
+          ) : state && state.accounts.length === 0 ? (
+            <EmptyState
+              surface="card"
+              align="start"
+              compact
+              title={t('accounts.emptyTitle')}
+              description={state.cliInstalled ? t('accounts.emptyDesc') : t('accounts.emptyCliHint')}
+            />
           ) : null}
           {(state?.accounts ?? []).map((account) => (
-            <Card key={account.id} as="article" active={account.active}>
-              <Stack gap="8px">
-                <Row between wrap>
-                  <Row gap="8px" wrap>
-                    <strong>{account.alias}</strong>
-                    {account.email && account.email !== account.alias ? <span>{account.email}</span> : null}
-                    {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
-                    <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
-                  </Row>
-                  <Row gap="8px" wrap>
-                    {!account.active ? (
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => {
-                          void runAction(() => api.activateAccount(account.id), true)
-                        }}
-                      >
-                        {t('accounts.useAccount')}
-                      </Button>
-                    ) : null}
-                    <Button
-                      size="sm"
-                      disabled={busy || authInFlight}
-                      onClick={() => {
-                        void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id }))
-                      }}
-                    >
-                      {t('accounts.relogin')}
-                    </Button>
-                    <ConfirmButton
-                      size="sm"
-                      label={t('accounts.delete')}
-                      confirmLabel={t('accounts.confirmDelete')}
-                      disabled={busy}
-                      onConfirm={() => {
-                        void runAction(() => api.removeAccount(account.id), { invalidate: true })
-                      }}
-                    />
-                  </Row>
-                </Row>
-                <AccountQuotaBlock api={api} account={account} active={active} t={t} />
-              </Stack>
-            </Card>
+            <AccountCard
+              key={account.id}
+              api={api}
+              account={account}
+              active={active}
+              busy={busy}
+              authInFlight={authInFlight}
+              onActivate={() => {
+                void runAction(() => api.activateAccount(account.id), true)
+              }}
+              onRelogin={() => {
+                void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id }))
+              }}
+              onRemove={() => {
+                void runAction(() => api.removeAccount(account.id), { invalidate: true })
+              }}
+              t={t}
+            />
           ))}
         </Stack>
       </SettingsGroup>

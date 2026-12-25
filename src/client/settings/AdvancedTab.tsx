@@ -1,10 +1,11 @@
 /**
- * 设置页「连接与高级」标签（全面适配 `dsh-provider-ui@1.3.0`：
+ * 设置页「连接与高级」标签（全面适配 `dsh-provider-ui@1.4.0`：
  * `useOptimisticSettings` 乐观即时更新 + `useCommittedInput` CJK 安全输入 + `SettingsRow` 行内 `busy` / `error` / `onRetry`）。
  */
 
 import {
   Button,
+  Card,
   ConfirmButton,
   Notice,
   type OptimisticSettingsState,
@@ -13,6 +14,7 @@ import {
   SettingsRow,
   Stack,
   Switch,
+  Text,
   TextInput,
   useCommittedInput,
 } from 'dsh-provider-ui'
@@ -353,15 +355,25 @@ export function AdvancedTab({
 
       {api ? (
         <SettingsGroup title={t('advanced.storage.title')}>
-          <SettingsRow title={t('advanced.storage.title')} layout="block">
+          <Card>
             <Stack gap="8px">
               {storageBusy === 'loading' && !storage ? (
-                <span className="dp2-field-description">{t('advanced.storage.loading')}</span>
+                <Text size="xs" tone="muted">
+                  {t('advanced.storage.loading')}
+                </Text>
               ) : storage?.status === 'error' ? (
-                <Notice kind="error">{resolveLocalizedMessage(t, storage) || t('advanced.storage.readFailed')}</Notice>
+                storage.messageKey === 'rpc.storage.accountMissing' ? (
+                  <Text size="xs" tone="muted">
+                    {resolveLocalizedMessage(t, storage)}
+                  </Text>
+                ) : (
+                  <Notice kind="error">
+                    {resolveLocalizedMessage(t, storage) || t('advanced.storage.readFailed')}
+                  </Notice>
+                )
               ) : storage ? (
                 <Stack gap="4px">
-                  <span>
+                  <Text size="sm">
                     {storage.backupsSize
                       ? t('advanced.storage.summaryWithBackups', {
                           count: storage.count,
@@ -369,7 +381,7 @@ export function AdvancedTab({
                           backups: storage.backupsSize,
                         })
                       : t('advanced.storage.summary', { count: storage.count, size: storage.totalSize })}
-                  </span>
+                  </Text>
                   {resolveLocalizedMessage(t, storage) ? (
                     <Notice kind="ok">{resolveLocalizedMessage(t, storage)}</Notice>
                   ) : null}
@@ -377,6 +389,7 @@ export function AdvancedTab({
               ) : null}
               <Row gap="8px" wrap>
                 <Button
+                  loading={storageBusy === 'loading'}
                   disabled={storageBusy !== 'idle'}
                   onClick={() => {
                     void loadStorage()
@@ -385,7 +398,8 @@ export function AdvancedTab({
                   {t('advanced.storage.refresh')}
                 </Button>
                 <Button
-                  disabled={storageBusy !== 'idle'}
+                  loading={storageBusy === 'compact'}
+                  disabled={storageBusy !== 'idle' || storage?.messageKey === 'rpc.storage.accountMissing'}
                   onClick={() => {
                     void runMaintenance('compact')
                   }}
@@ -395,14 +409,14 @@ export function AdvancedTab({
                 <ConfirmButton
                   label={storageBusy === 'clean-old' ? t('advanced.storage.cleaning') : t('advanced.storage.cleanOld')}
                   confirmLabel={t('advanced.storage.confirmCleanOld')}
-                  disabled={storageBusy !== 'idle'}
+                  disabled={storageBusy !== 'idle' || storage?.messageKey === 'rpc.storage.accountMissing'}
                   onConfirm={() => {
                     void runMaintenance('clean-old')
                   }}
                 />
               </Row>
             </Stack>
-          </SettingsRow>
+          </Card>
         </SettingsGroup>
       ) : null}
     </Stack>

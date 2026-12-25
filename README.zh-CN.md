@@ -73,10 +73,7 @@ dsh plugin --profile web add dsh-bundle-antigravity-acp@1.3.23
 
 ### 2. 连接账号
 
-如果页面提示缺少 `agy`，先点击 **安装官方 CLI**。然后选择一种登录方式：
-
-- **已经用 `agy` 登录过**：确认「主账号（系统登录）」显示「已登录」。这里使用的是运行 DSH 的系统用户的登录状态。
-- **首次登录或添加个人账号**：点击「新增账号登录」，按页面提示完成 Google 授权。需要切换时，点击目标账号的「使用此账号」。
+如果页面提示缺少 `agy`，先点击 **安装官方 CLI**。随后点击「新增账号登录」（或点击「导入 RT」迁移本人的 Refresh Token），按页面提示完成 Google 授权；未填写备注名时默认以账号邮箱作为标题。需要切换多个个人账号时，点击目标账号的「使用此账号」。
 
 确认要用的账号带有 **当前使用** 标记。
 
@@ -85,7 +82,7 @@ dsh plugin --profile web add dsh-bundle-antigravity-acp@1.3.23
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/settings-dark.png">
-  <img width="645" src="assets/screenshots/settings-light.png" alt="账号页显示当前使用的主账号、备用账号及各自的套餐额度。">
+  <img width="645" src="assets/screenshots/settings-light.png" alt="账号页显示已连接账号及各自的套餐额度。">
 </picture>
 
 </details>
@@ -133,7 +130,7 @@ dsh plugin --profile web add dsh-bundle-antigravity-acp@1.3.23
 
 这是第三方开源插件，并非 Google 官方产品。插件通过 [Agent Client Protocol](https://agentclientprotocol.com/) 与 DSH 宿主机上的 `agy acp` 通信。对话内容和返回给模型的工具结果会交给官方 CLI 处理；本地工具桥不代表模型在本地推理。
 
-系统账号沿用 CLI 登录状态。新增账号使用独立的本地目录，详见[账号与数据存储](docs/reference.md#账号与数据存储)。多账号及迁移功能仅供管理本人账号，请勿跨用户共享、池化或转售额度。安全边界与漏洞披露流程见 [SECURITY.md](SECURITY.md)。
+所有已连接账号均独立保存在本地隔离目录中（不复用宿主机终端 `~/.gemini` 登录状态），详见[账号与数据存储](docs/reference.md#账号与数据存储)。多账号及迁移功能仅供管理本人账号，请勿跨用户共享、池化或转售额度。安全边界与漏洞披露流程见 [SECURITY.md](SECURITY.md)。
 
 ## 文档与贡献
 
