@@ -4,6 +4,11 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.6.1 · 2026-12-25（清零 CodeQL `js/file-system-race` 安全告警）
+
+- **安全修复**：修复 [tests/acp-runtime.test.ts](../tests/acp-runtime.test.ts) 中 `managedAccount` 辅助函数先 `existsSync` 再 `writeFileSync` 触发的 CodeQL `js/file-system-race`（告警 #5），改为内核级原子独占创建（`writeFileSync(..., { flag: 'wx' })` 并忽略 `EEXIST`）。
+- **验证**：`npm run check`（28 套件，380 passed / 4 skipped）与远端 CodeQL 扫描全部通过，仓库 Code Scanning 未关闭告警数为 0。
+
 ## 2.6.0 · 2026-12-25（纯托管账号模型、适配 `dsh-provider-ui@1.4.0`、双语国际化与全平台 CI/安全加固）
 
 - **破坏性变更：彻底移除「主账号（系统登录）」，统一为纯插件托管账号模型**（[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/remote/quota-store.ts](../src/remote/quota-store.ts)、[src/remote/service.ts](../src/remote/service.ts)）：
