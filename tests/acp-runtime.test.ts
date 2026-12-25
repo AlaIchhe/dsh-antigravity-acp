@@ -188,7 +188,11 @@ function makeFakeBinary(): { readonly dir: string; readonly fakeBin: string } {
 function managedAccount(id: string, home: string, revision = 1): ResolvedAccount {
   const tokenPath = join(home, ...CLI_TOKEN_SUBPATH)
   mkdirSync(dirname(tokenPath), { recursive: true })
-  if (!existsSync(tokenPath)) writeFileSync(tokenPath, 'test-token\n')
+  try {
+    writeFileSync(tokenPath, 'test-token\n', { flag: 'wx' })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  }
   return { id, alias: id, revision, home, dir: home }
 }
 
