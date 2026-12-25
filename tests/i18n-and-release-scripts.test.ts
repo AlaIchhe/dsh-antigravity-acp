@@ -28,7 +28,7 @@ describe('i18n parity, localized RPC contracts & release notes script', () => {
   it('strict RPC parsers preserve valid messageKey/messageParams and reject malformed values', () => {
     const accounts = parseAccountsResult({
       accounts: [],
-      activeAccountId: 'primary',
+      activeAccountId: null,
       auth: {
         phase: 'waiting',
         message: '中文兜底',

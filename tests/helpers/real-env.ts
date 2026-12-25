@@ -25,8 +25,7 @@ export interface RealAccountProbe {
   id: string
   alias: string
   home: string
-  dir?: string
-  system: boolean
+  dir: string
   hasCliToken: boolean
   hasAcpToken: boolean
 }
@@ -41,17 +40,7 @@ export function findRealAgyBin(): string | undefined {
 }
 
 export function discoverRealAccounts(): RealAccountProbe[] {
-  const sysHome = homedir()
-  const accounts: RealAccountProbe[] = [
-    {
-      id: 'primary',
-      alias: '主账号（系统登录）',
-      home: sysHome,
-      system: true,
-      hasCliToken: existsSync(join(sysHome, ...CLI_TOKEN_SUBPATH)),
-      hasAcpToken: hasIsolatedStoreFile(sysHome),
-    },
-  ]
+  const accounts: RealAccountProbe[] = []
   try {
     const file = loadAccountsFile(resolveAccountsDir())
     for (const row of file.accounts) {
@@ -61,13 +50,12 @@ export function discoverRealAccounts(): RealAccountProbe[] {
         alias: row.alias,
         home: row.dir,
         dir: row.dir,
-        system: false,
         hasCliToken: existsSync(join(row.dir, ...CLI_TOKEN_SUBPATH)),
         hasAcpToken: hasIsolatedStoreFile(row.dir),
       })
     }
   } catch {
-    // 无多账号文件时仅返回系统账号。
+    // 无托管账号文件时返回空列表。
   }
   return accounts
 }

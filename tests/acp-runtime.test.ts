@@ -2,13 +2,14 @@
  * `AcpRuntimeManager` 离线并发、事务回滚、退位回收与低完整性诊断单元测试。
  * 全程使用受控 fake `SubprocessRuntime` 与真实临时运行目录，不触碰真实 `agy` 或凭据。
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { afterEach, describe, expect, it } from 'vitest'
+import { CLI_TOKEN_SUBPATH } from '../src/accounts/isolation.js'
 import type { ResolvedAccount } from '../src/accounts/types.js'
 import { AGY_ABORTED_CODE } from '../src/core/abort.js'
 import { AGY_LINK_ERROR } from '../src/protocol/agent-link.js'
@@ -184,8 +185,11 @@ function makeFakeBinary(): { readonly dir: string; readonly fakeBin: string } {
   return { dir, fakeBin }
 }
 
-function systemAccount(id: string, home: string, revision = 1): ResolvedAccount {
-  return { id, alias: id, revision, system: true, home }
+function managedAccount(id: string, home: string, revision = 1): ResolvedAccount {
+  const tokenPath = join(home, ...CLI_TOKEN_SUBPATH)
+  mkdirSync(dirname(tokenPath), { recursive: true })
+  if (!existsSync(tokenPath)) writeFileSync(tokenPath, 'test-token\n')
+  return { id, alias: id, revision, home, dir: home }
 }
 
 afterEach(() => {
@@ -202,7 +206,7 @@ describe('AcpRuntimeManager', () => {
     const manager = new AcpRuntimeManager({
       subprocess: harness.subprocess,
       readConfig: () => ({ agyCliPath: fakeBin, proxyUrl: 'http://127.0.0.1:7890' }),
-      resolveAccount: () => systemAccount('acc-shared', dir, 1),
+      resolveAccount: () => managedAccount('acc-shared', dir, 1),
       disableManagedAgent: true,
       disableIsolatedCliSettings: true,
       checkLowIntegrity: async () => false,
@@ -245,7 +249,7 @@ describe('AcpRuntimeManager', () => {
     const manager2 = new AcpRuntimeManager({
       subprocess: harness2.subprocess,
       readConfig: () => ({ agyCliPath: fakeBin }),
-      resolveAccount: () => systemAccount('acc-abort-all', dir, 1),
+      resolveAccount: () => managedAccount('acc-abort-all', dir, 1),
       disableManagedAgent: true,
       disableIsolatedCliSettings: true,
       checkLowIntegrity: async () => false,
@@ -287,7 +291,7 @@ describe('AcpRuntimeManager', () => {
     const managerNormal = new AcpRuntimeManager({
       subprocess: harnessNormal.subprocess,
       readConfig: () => ({ agyCliPath: fakeBin, proxyUrl }),
-      resolveAccount: () => systemAccount('acc-switch', dir, 1),
+      resolveAccount: () => managedAccount('acc-switch', dir, 1),
       disableManagedAgent: true,
       disableIsolatedCliSettings: true,
       checkLowIntegrity: async () => false,
@@ -324,10 +328,10 @@ describe('AcpRuntimeManager', () => {
       readConfig: () => ({ agyCliPath: fakeBin }),
       resolveAccount: () => {
         resolveCount += 1
-        if (resolveCount === 1) return systemAccount('acc-old', dir, 1)
+        if (resolveCount === 1) return managedAccount('acc-old', dir, 1)
         // 第 2 次调用位于 promise.then 发布阶段：返回已切换的新账号，同时在交接瞬间触发等待方取消
         ac.abort(new Error('waiter aborted mid-handoff'))
-        return systemAccount('acc-new', dir, 2)
+        return managedAccount('acc-new', dir, 2)
       },
       disableManagedAgent: true,
       disableIsolatedCliSettings: true,
@@ -354,7 +358,7 @@ describe('AcpRuntimeManager', () => {
     const { dir, fakeBin } = makeFakeBinary()
     // proc0 延迟退出（模拟正在回收中的旧进程），proc1 是该账号的新在途启动，proc2 是另一账号的健康进程
     const harness = createFakeSubprocessHarness((index) => (index === 0 ? { deferExit: true } : undefined))
-    let currentAccount = systemAccount('acc-target', dir, 1)
+    let currentAccount = managedAccount('acc-target', dir, 1)
 
     const manager = new AcpRuntimeManager({
       subprocess: harness.subprocess,
@@ -374,7 +378,7 @@ describe('AcpRuntimeManager', () => {
       const link0 = await p0
 
       // 升级到 rev 2 触发 acc-target(rev 1) 进入回收，同时为 acc-target(rev 2) 拉起在途冷启动
-      currentAccount = systemAccount('acc-target', dir, 2)
+      currentAccount = managedAccount('acc-target', dir, 2)
       const p1 = manager.getLink({})
       const proc1 = await harness.waitForSpawn(1)
       await proc1.initRequested
@@ -420,7 +424,7 @@ describe('AcpRuntimeManager', () => {
         if (resolveCount === 2) {
           reentrantDispose = manager1.dispose()
         }
-        return systemAccount('acc-dispose-race', dir, 1)
+        return managedAccount('acc-dispose-race', dir, 1)
       },
       disableManagedAgent: true,
       disableIsolatedCliSettings: true,
@@ -459,7 +463,7 @@ describe('AcpRuntimeManager', () => {
       await using manager2 = new AcpRuntimeManager({
         subprocess: harness2.subprocess,
         readConfig: () => ({ agyCliPath: fakeBin }),
-        resolveAccount: () => systemAccount('acc-async-dispose', dir, 1),
+        resolveAccount: () => managedAccount('acc-async-dispose', dir, 1),
         disableManagedAgent: true,
         disableIsolatedCliSettings: true,
         checkLowIntegrity: async () => false,
@@ -486,7 +490,7 @@ describe('AcpRuntimeManager', () => {
     const manager = new AcpRuntimeManager({
       subprocess: harness.subprocess,
       readConfig: () => ({ agyCliPath: fakeBin }),
-      resolveAccount: () => systemAccount('acc-stuck', dir, 1),
+      resolveAccount: () => managedAccount('acc-stuck', dir, 1),
       disableManagedAgent: true,
       disableIsolatedCliSettings: true,
       checkLowIntegrity: async () => false,
@@ -550,7 +554,7 @@ describe('AcpRuntimeManager', () => {
     const manager = new AcpRuntimeManager({
       subprocess: fakeSubprocess,
       readConfig: () => ({ agyCliPath: fakeBin }),
-      resolveAccount: () => systemAccount('acc-low-mic', dir, 1),
+      resolveAccount: () => managedAccount('acc-low-mic', dir, 1),
       disableManagedAgent: true,
       disableIsolatedCliSettings: true,
       checkLowIntegrity: (executable) =>
@@ -577,7 +581,7 @@ describe('AcpRuntimeManager', () => {
     const manager = new AcpRuntimeManager({
       subprocess: harness.subprocess,
       readConfig: () => ({ agyCliPath: fakeBin, enableNativeImageGeneration }),
-      resolveAccount: () => systemAccount('acc-genimg', dir, 1),
+      resolveAccount: () => managedAccount('acc-genimg', dir, 1),
       cacheDir,
       disableIsolatedCliSettings: true,
       checkLowIntegrity: async () => false,
@@ -603,6 +607,28 @@ describe('AcpRuntimeManager', () => {
       const link1 = await p1
       expect(link1).not.toBe(link0)
       expect(readFileSync(agentMdPath, 'utf8')).toContain('- generate_image')
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('rejects getLink with clear LAUNCH_FAILED error and spawns nothing when no active account exists', async () => {
+    const { fakeBin } = makeFakeBinary()
+    const harness = createFakeSubprocessHarness()
+    const manager = new AcpRuntimeManager({
+      subprocess: harness.subprocess,
+      readConfig: () => ({ agyCliPath: fakeBin }),
+      resolveAccount: () => undefined,
+      disableManagedAgent: true,
+      disableIsolatedCliSettings: true,
+      checkLowIntegrity: async () => false,
+    })
+    try {
+      await expect(manager.getLink({})).rejects.toMatchObject({
+        code: AGY_LINK_ERROR.LAUNCH_FAILED,
+        message: expect.stringContaining('尚未登录 Antigravity 账号'),
+      })
+      expect(harness.procs).toHaveLength(0)
     } finally {
       await manager.dispose()
     }

@@ -154,6 +154,38 @@ function ConnectedQuotaPill({
   )
 }
 
+function ConnectedModelMenuPane({
+  locked,
+  reportFailure,
+  api,
+  locale,
+  navigationStore,
+}: Pick<DshModelMenuPaneSlotProps, 'locked' | 'reportFailure'> & {
+  api: ReturnType<typeof createAntigravityClientApi>
+  locale?: ClientLocaleServiceLike
+  navigationStore: OptionalServiceStore<DshPluginNavigationService>
+}) {
+  const navigation = useOptionalService(navigationStore)
+  const onOpenSettings = React.useMemo(
+    () =>
+      navigation
+        ? () => {
+            navigation.openBundle(PACKAGE_NAME)
+          }
+        : undefined,
+    [navigation],
+  )
+  return (
+    <AgYModelMenuPane
+      locked={locked}
+      reportFailure={reportFailure}
+      api={api}
+      locale={locale}
+      onOpenSettings={onOpenSettings}
+    />
+  )
+}
+
 const clientPlugin = {
   name: PACKAGE_NAME,
   // 仅声明顶层稳定服务键；`remote:settings` / `remote.settings` 由 `createSettingsRemoteFacade`
@@ -272,7 +304,13 @@ const clientPlugin = {
       )
 
       const renderModelMenuPane = (props: DshModelMenuPaneSlotProps) => (
-        <AgYModelMenuPane locked={props.locked} reportFailure={props.reportFailure} api={api} locale={getLocale()} />
+        <ConnectedModelMenuPane
+          locked={props.locked}
+          reportFailure={props.reportFailure}
+          api={api}
+          locale={getLocale()}
+          navigationStore={navigationStore}
+        />
       )
       renderModelMenuPane.displayName = 'AntigravityBoundModelMenuPane'
 

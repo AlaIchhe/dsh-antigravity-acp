@@ -49,7 +49,7 @@ export interface AcpRuntimeLog {
 export interface AcpRuntimeManagerOptions {
   subprocess: SubprocessRuntime
   readConfig: () => AntigravityHostConfig
-  resolveAccount: () => ResolvedAccount
+  resolveAccount: () => ResolvedAccount | undefined
   /** 插件缓存根目录（用于存放托管最小 CustomAgent 配置，绝不写入用户工作区）。 */
   cacheDir?: string
   /** 仅测试或显式关闭托管 CustomAgent 时设为 true。 */
@@ -170,6 +170,12 @@ export class AcpRuntimeManager implements AsyncDisposable {
     signal?.throwIfAborted()
 
     const account = this.#options.resolveAccount()
+    if (!account) {
+      throw LlmError.fromFailure({
+        message: '尚未登录 Antigravity 账号，请前往设置 → Antigravity ACP → 账号页添加并登录账号',
+        code: AGY_LINK_ERROR.LAUNCH_FAILED,
+      })
+    }
     const proxyKey = this.#currentProxyKey()
     const nativeImageGen = this.#currentNativeImageGen()
 
@@ -234,6 +240,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
           throw LlmError.fromFailure({ message: 'Antigravity ACP 插件已卸载', code: AGY_LINK_ERROR.LINK_CLOSED })
         }
         if (
+          latest &&
           latest.id === managed.accountId &&
           latest.revision === managed.accountRevision &&
           latestProxyKey === managed.proxyKey &&
@@ -275,7 +282,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
   async retireIfAccountChanged(): Promise<void> {
     if (!this.#current) return
     const account = this.#options.resolveAccount()
-    if (this.#current.accountId !== account.id || this.#current.accountRevision !== account.revision) {
+    if (!account || this.#current.accountId !== account.id || this.#current.accountRevision !== account.revision) {
       this.#retireCurrent(false)
       await this.drainRetired()
     }
@@ -553,9 +560,9 @@ export class AcpRuntimeManager implements AsyncDisposable {
       }
       launchSignal.throwIfAborted()
 
-      if (account.dir && !hasVerifiedIsolatedSignIn(account.dir)) {
+      if (!hasVerifiedIsolatedSignIn(account.dir)) {
         throw LlmError.fromFailure({
-          message: `隔离账号「${account.alias}」尚未完成有效登录或隔离校验未通过，请先在设置页重新登录`,
+          message: `账号「${account.alias}」尚未完成有效登录或隔离校验未通过，请先在设置页重新登录`,
           code: AGY_LINK_ERROR.LAUNCH_FAILED,
         })
       }

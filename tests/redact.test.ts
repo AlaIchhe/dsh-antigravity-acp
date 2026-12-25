@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -220,10 +220,13 @@ describe('redactSensitiveText', () => {
           } as unknown as SubprocessHandle
         },
       } as unknown as SubprocessRuntime
+      const tokenDir = join(dir, '.gemini', 'antigravity-cli')
+      mkdirSync(tokenDir, { recursive: true })
+      writeFileSync(join(tokenDir, 'antigravity-oauth-token'), 'test-token\n')
       const manager = new AcpRuntimeManager({
         subprocess,
         readConfig: () => ({ agyCliPath: fakeBin }),
-        resolveAccount: () => ({ id: 'acc-redact', alias: 'Redact', revision: 1, system: true, home: dir }),
+        resolveAccount: () => ({ id: 'acc-redact', alias: 'Redact', revision: 1, home: dir, dir }),
         disableManagedAgent: true,
         checkLowIntegrity: async () => false,
       })

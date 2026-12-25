@@ -34,8 +34,8 @@
     "ui.stale": "Stale",
     "ui.unavailable": "Unavailable",
 
-    "accounts.newAliasPlaceholder": "New account label (optional)",
-    "accounts.newAliasLabel": "New account label",
+    "accounts.newAliasPlaceholder": "Account label (optional, defaults to email)",
+    "accounts.newAliasLabel": "Account label",
     "accounts.addLogin": "Add account",
     "accounts.importRt": "Import RT",
     "accounts.importRtTitle": "Import account via Refresh Token",
@@ -81,7 +81,9 @@
     "accounts.refreshing": "Refreshing…",
     "accounts.notReadyQuotaHint": "Not signed in; quota will load after signing in.",
     "accounts.groupTitle": "Connected accounts",
-    "accounts.systemAccountAlias": "Primary account (system login)",
+    "accounts.emptyTitle": "No accounts connected",
+    "accounts.emptyDesc": "Click \"Add account\" or \"Import RT\" above to sign in.",
+    "accounts.emptyCliHint": "Official agy CLI not found. Click \"Install official CLI\" above before signing in.",
 
     "models.hint": "Toggles apply immediately to the DSH model picker (no manual save needed).",
     "models.searchPlaceholder": "Search model name or ID…",
@@ -141,6 +143,7 @@
     "quota.disabledWindow": "Window unavailable",
     "quota.unknown": "Unknown",
     "quota.readFailed": "Failed",
+    "quota.notSignedIn": "Not signed in",
     "quota.reading": "Loading",
     "quota.otherGroup": "Other quota",
     "quota.popoverTitle": "Antigravity quota",
@@ -183,6 +186,8 @@
     "rpc.cli.alreadyInstalled": "Official CLI already installed: {path}",
     "rpc.cli.installed": "Installed official CLI {version} ({path})",
     "rpc.storage.cliMissing": "Official agy CLI not found.",
-    "rpc.quota.cliMissing": "Official agy CLI not found: install agy CLI or set agyCliPath under Connection & Advanced."
+    "rpc.storage.accountMissing": "No Antigravity account signed in.",
+    "rpc.quota.cliMissing": "Official agy CLI not found: install agy CLI or set agyCliPath under Connection & Advanced.",
+    "rpc.quota.accountMissing": "No Antigravity account signed in. Go to Settings → Accounts to sign in."
   }
 }

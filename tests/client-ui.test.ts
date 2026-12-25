@@ -16,6 +16,7 @@ import {
   INSTALL_CLI_TIMEOUT_MS,
   type SettingsMutationOp,
 } from '../src/client/remote.js'
+import { AccountsTab } from '../src/client/settings/AccountsTab.js'
 import { AntigravitySettingsCard } from '../src/client/settings/SettingsCard.js'
 import { AGY_CLI_DOWNLOAD_TIMEOUT_MS, AGY_CLI_INSTALL_TIMEOUT_MS } from '../src/runtime/agy-cli-install.js'
 import {
@@ -137,10 +138,10 @@ function makeQuota(overrides: Partial<QuotaSnapshot> = {}): QuotaSnapshot {
 function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   return {
     accounts: [
-      { id: 'system', alias: 'Main', email: 'a@example.com', system: true, active: true, ready: true, createdAt: 1 },
-      { id: 'acc-2', alias: 'Backup', email: 'b@example.com', system: false, active: false, ready: true, createdAt: 2 },
+      { id: 'acc-1', alias: 'a@example.com', email: 'a@example.com', active: true, ready: true, createdAt: 1 },
+      { id: 'acc-2', alias: 'Backup', email: 'b@example.com', active: false, ready: true, createdAt: 2 },
     ],
-    activeAccountId: 'system',
+    activeAccountId: 'acc-1',
     auth: { phase: 'idle' },
     cliInstalled: true,
     ...overrides,
@@ -327,9 +328,13 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
     )
     try {
       await mounted.flush(50)
-      expect(mounted.container.textContent).toContain('Main')
+      expect(mounted.container.textContent).toContain('a@example.com')
       expect(mounted.container.textContent).toContain('86%')
       expect(mounted.container.textContent).not.toContain('套餐额度')
+      // 默认邮箱标题不重复展示同一邮箱，自定义备注名则并列显示备注与邮箱
+      expect(mounted.container.textContent?.match(/a@example\.com/g)).toHaveLength(1)
+      expect(mounted.container.textContent).toContain('Backup')
+      expect(mounted.container.textContent).toContain('b@example.com')
       expect(mounted.container.textContent).not.toContain('Models within this group')
       expect(listAccountsCalls).toBeGreaterThanOrEqual(1)
 
@@ -835,9 +840,8 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
       accounts: [
         {
           id: 'acc-1',
-          alias: 'Primary',
+          alias: 'one@example.com',
           email: 'one@example.com',
-          system: true,
           active: activeId === 'acc-1',
           ready: true,
           createdAt: 1,
@@ -846,7 +850,6 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
           id: 'acc-2',
           alias: 'Backup',
           email: 'two@example.com',
-          system: false,
           active: activeId === 'acc-2',
           ready: true,
           createdAt: 2,
@@ -1293,6 +1296,80 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
       expect(document.querySelector('.dp2-popover')).toBeNull()
     } finally {
       await mobilePillMount.unmount()
+    }
+  })
+
+  it('renders clean empty states in AccountsTab and AgYModelMenuPane, and shows not-signed-in on AgYQuotaPill when no accounts exist', async () => {
+    const emptyAccounts: AccountsResult = {
+      accounts: [],
+      activeAccountId: null,
+      auth: { phase: 'idle' },
+      cliInstalled: true,
+    }
+    const missingQuota: QuotaSnapshot = {
+      status: 'error',
+      updatedAt: '2026-12-25T00:00:00Z',
+      groups: [],
+      error: {
+        code: 'account-missing',
+        message: '尚未登录 Antigravity 账号：请前往设置 → 账号页添加并登录账号',
+        messageKey: 'rpc.quota.accountMissing',
+      },
+    }
+    const face = {
+      readQuota: async () => missingQuota,
+      listAccounts: async () => emptyAccounts,
+      listModels: async () => ({ status: 'ok', models: [] }),
+    }
+    const api = createAntigravityClientApi({
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
+    })
+
+    // 1. AccountsTab 空态引导
+    const accountsMount = await mountInDom(React.createElement(AccountsTab, { api }))
+    try {
+      await accountsMount.flush(40)
+      expect(accountsMount.container.textContent).toContain('尚未添加账号')
+      expect(accountsMount.container.textContent).not.toContain('主账号')
+    } finally {
+      await accountsMount.unmount()
+    }
+
+    // 2. AgYModelMenuPane 空态 + 跳转设置按钮
+    let openedFromMenu = 0
+    const paneMount = await mountInDom(
+      React.createElement(AgYModelMenuPane, {
+        locked: false,
+        reportFailure: () => {},
+        api,
+        onOpenSettings: () => {
+          openedFromMenu += 1
+        },
+      }),
+    )
+    try {
+      await paneMount.flush(40)
+      expect(paneMount.container.textContent).toContain('暂无可用账号')
+      const openBtn = [...paneMount.container.querySelectorAll<HTMLButtonElement>('button')].find(
+        (btn) => btn.textContent?.trim() === '设置',
+      )
+      expect(openBtn).toBeDefined()
+      await clickElement(openBtn!)
+      expect(openedFromMenu).toBe(1)
+    } finally {
+      await paneMount.unmount()
+    }
+
+    // 3. AgYQuotaPill 在 account-missing 时温和展示「未登录」而非红色「读取失败」
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const pillSettings = createFakeSettingsRemote({ showComposerQuota: true })
+    const pillMount = await mountInDom(React.createElement(AgYQuotaPill, { store, api, remote: pillSettings.remote }))
+    try {
+      await pillMount.flush(40)
+      expect(pillMount.container.textContent).toContain('未登录')
+      expect(pillMount.container.textContent).not.toContain('读取失败')
+    } finally {
+      await pillMount.unmount()
     }
   })
 })

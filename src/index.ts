@@ -119,6 +119,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       const cliPath = findCli()
       if (!cliPath) return []
       const account = accounts.active()
+      if (!account) return []
       return fetchAgyModels(cliRun, cliPath, account.dir, signal)
     },
     onCatalogChanged: notifyCatalogChanged,
@@ -282,8 +283,9 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     },
     listModels: async (force) => {
       try {
-        if (findCli()) await catalog.refreshCliModels(force)
-        else if (force) await adapter.discoverModels()
+        const hasActiveAccount = accounts.active() !== undefined
+        if (findCli() && hasActiveAccount) await catalog.refreshCliModels(force)
+        else if (force && hasActiveAccount) await adapter.discoverModels()
         const models = await catalog.listAllModels(AGY_PROVIDER_ID)
         return {
           status: 'ok',

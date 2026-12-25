@@ -929,10 +929,13 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       },
     } as unknown as SubprocessRuntime
 
+    const tokenDir = join(dir, '.gemini', 'antigravity-cli')
+    mkdirSync(tokenDir, { recursive: true })
+    writeFileSync(join(tokenDir, 'antigravity-oauth-token'), 'test-token\n')
     const manager = new AcpRuntimeManager({
       subprocess,
       readConfig: () => ({ agyCliPath: fakeBin }),
-      resolveAccount: () => ({ id: 'acc-1', alias: 'System', revision: 1, system: true, home: dir }),
+      resolveAccount: () => ({ id: 'acc-1', alias: 'Main', revision: 1, home: dir, dir }),
       cacheDir: unwritableCache,
       checkLowIntegrity: async () => false,
     })
@@ -1055,6 +1058,9 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     //        -> 不得反向击杀已上线共享进程，后续 getLink 必须直接复用该健康链路
     const acLate = new AbortController()
     let resolveAccountCalls = 0
+    const raceTokenDir = join(dir, '.gemini', 'antigravity-cli')
+    mkdirSync(raceTokenDir, { recursive: true })
+    writeFileSync(join(raceTokenDir, 'antigravity-oauth-token'), 'test-token\n')
     const manager1 = new AcpRuntimeManager({
       subprocess,
       readConfig: () => ({ agyCliPath: fakeBin }),
@@ -1064,7 +1070,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
         if (resolveAccountCalls === 2) {
           acLate.abort(new Error('waiter aborted at exact publish microtask'))
         }
-        return { id: 'acc-race', alias: 'Race', revision: 1, system: true, home: dir }
+        return { id: 'acc-race', alias: 'Race', revision: 1, home: dir, dir }
       },
       disableManagedAgent: true,
       checkLowIntegrity: async () => false,
@@ -1096,7 +1102,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const manager2 = new AcpRuntimeManager({
       subprocess,
       readConfig: () => ({ agyCliPath: fakeBin }),
-      resolveAccount: () => ({ id: 'acc-early', alias: 'Early', revision: 1, system: true, home: dir }),
+      resolveAccount: () => ({ id: 'acc-early', alias: 'Early', revision: 1, home: dir, dir }),
       disableManagedAgent: true,
       checkLowIntegrity: async () => false,
     })
@@ -1136,6 +1142,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     // 用同名普通文件阻塞隔离设置目录创建：root 与普通用户都必然失败
     const appData = join(dir, '.gemini', 'antigravity-cli')
     mkdirSync(appData, { recursive: true })
+    writeFileSync(join(appData, 'antigravity-oauth-token'), 'test-token\n')
     writeFileSync(join(appData, MANAGED_CLI_DIR_NAME), 'blocker')
 
     let spawnCount = 0
@@ -1149,7 +1156,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const manager = new AcpRuntimeManager({
       subprocess,
       readConfig: () => ({ agyCliPath: fakeBin }),
-      resolveAccount: () => ({ id: 'acc-iso', alias: 'Iso', revision: 1, system: true, home: dir }),
+      resolveAccount: () => ({ id: 'acc-iso', alias: 'Iso', revision: 1, home: dir, dir }),
       disableManagedAgent: true,
       checkLowIntegrity: async () => false,
     })
@@ -1180,6 +1187,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       null,
       2,
     )}\n`
+    writeFileSync(join(appData, 'antigravity-oauth-token'), 'test-token\n')
     writeFileSync(join(appData, 'settings.json'), sourceText, 'utf8')
 
     let capturedArgv: readonly string[] | undefined
@@ -1193,7 +1201,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     const manager = new AcpRuntimeManager({
       subprocess,
       readConfig: () => ({ agyCliPath: fakeBin }),
-      resolveAccount: () => ({ id: 'acc-args', alias: 'Args', revision: 1, system: true, home: dir }),
+      resolveAccount: () => ({ id: 'acc-args', alias: 'Args', revision: 1, home: dir, dir }),
       disableManagedAgent: true,
       checkLowIntegrity: async () => false,
     })

@@ -76,10 +76,7 @@ Reload your DSH service as prompted, refresh the browser, and open **Settings �
 
 ### 2. Connect an account
 
-If `agy` is missing, click **Install official CLI** first. Then choose one of two options:
-
-- **Already signed in with `agy`**: Verify that **Primary account (system login)** shows **Signed in**. This reuses the login of the OS user running DSH.
-- **First-time login or additional personal account**: Click **Add account**, complete Google authorization, and click **Use account** whenever you want to switch.
+If `agy` is missing, click **Install official CLI** first. Then click **Add account** (or **Import RT** to migrate your own refresh token), complete Google authorization, and the account will appear with its email as the default title. Click **Use account** whenever you want to switch between multiple personal accounts.
 
 Ensure your target account has the **Active** badge.
 
@@ -88,7 +85,7 @@ Ensure your target account has the **Active** badge.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/settings-dark.png">
-  <img width="645" src="assets/screenshots/settings-light.png" alt="Accounts tab showing the active primary account, secondary accounts, and plan quotas.">
+  <img width="645" src="assets/screenshots/settings-light.png" alt="Accounts tab showing connected accounts and plan quotas.">
 </picture>
 
 </details>
@@ -134,7 +131,7 @@ Hit `incompatible-version` during installation? Check [Compatibility](#compatibi
 
 This is an independent open-source plugin, not an official Google product. It communicates with `agy acp` on the DSH host over [Agent Client Protocol](https://agentclientprotocol.com/). Prompts and tool outputs returned to the model are processed by the official CLI; the local MCP bridge executes tools on the host, not model inference.
 
-The primary system account reuses your existing `agy` login state. Additional accounts are isolated in separate local directories under `~/.antigravity-acp-accounts/<id>` (overridable via `AGY_ACP_ACCOUNTS_DIR`). Multi-account and token migration features are strictly for managing your own personal accounts—do not share, pool, or resell accounts. See [SECURITY.md](SECURITY.md) for our threat model and vulnerability disclosure policy.
+All connected accounts are isolated in separate local directories under `~/.antigravity-acp-accounts/<id>` (overridable via `AGY_ACP_ACCOUNTS_DIR`) and managed exclusively inside the plugin. Multi-account and token migration features are strictly for managing your own personal accounts—do not share, pool, or resell accounts. See [SECURITY.md](SECURITY.md) for our threat model and vulnerability disclosure policy.
 
 ## Documentation & Contributing
 

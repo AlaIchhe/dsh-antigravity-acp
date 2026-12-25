@@ -22,8 +22,7 @@ const LOGIN_STATUS_EMAIL_RE = /Signed in as\s+([^\s()]+@[^\s()]*[^\s().])/i
 /**
  * `agy login --status`（`auth.CheckCLILoginStatus`）明确表明未登录或本地凭据已确定失效/吊销的输出。
  * 与网络/代理瞬时故障（如 `could not verify saved credentials: ... EOF`）严格区分：
- * 命中此处返回 `{ signedIn: false }`（无 `error`），让 `refreshSystemReady` 立即置为 `signed-out`
- * 而不是按瞬时错误保留旧的 `signed-in` 状态。
+ * 命中此处返回 `{ signedIn: false }`（无 `error`）。
  */
 const LOGIN_STATUS_DEFINITIVE_UNAUTH_RE =
   /not signed in|authentication required|not logged (?:in|into)|unauthenticated|saved credentials are expired or revoked|invalid_grant|no refresh token|unrecognized saved credential format|incomplete (?:unified|enterprise) onboarding/i

@@ -46,18 +46,6 @@ export function resolveLocalizedMessage(
   return payload?.message ?? fallback
 }
 
-const DEFAULT_SYSTEM_ACCOUNT_ALIAS = '主账号（系统登录）'
-
-export function resolveAccountDisplayAlias(
-  account: { readonly system: boolean; readonly alias: string },
-  t: TranslateFn,
-): string {
-  if (account.system && account.alias === DEFAULT_SYSTEM_ACCOUNT_ALIAS) {
-    return t('accounts.systemAccountAlias')
-  }
-  return account.alias
-}
-
 export function registerClientLocales(locale: ClientLocaleServiceLike | undefined): () => void {
   if (!locale) return () => undefined
   const disposers: Array<() => void> = []

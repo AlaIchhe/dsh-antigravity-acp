@@ -21,7 +21,7 @@ import React from 'react'
 import { errorMessage } from '../shared/guards.js'
 import { type AccountsResult, PROVIDER_ID, type QuotaSnapshot } from '../shared/rpc-contract.js'
 import { mergeQuotaUpdate, useQuotaSnapshot } from './hooks.js'
-import { type ClientLocaleServiceLike, resolveAccountDisplayAlias, useClientTranslator } from './i18n.js'
+import { type ClientLocaleServiceLike, useClientTranslator } from './i18n.js'
 import { type ModelDirectoryStoreLike, QuotaDetails, summarizeModelQuota, useSelectedModel } from './quota-view.js'
 import type { AntigravityClientApi } from './remote.js'
 
@@ -225,9 +225,11 @@ export function AgYModelMenuPane({
   reportFailure,
   api,
   locale,
+  onOpenSettings,
 }: Pick<DshModelMenuPaneSlotProps, 'locked' | 'reportFailure'> & {
   api: AntigravityClientApi
   locale?: ClientLocaleServiceLike
+  onOpenSettings?: () => void
 }) {
   const t = useClientTranslator(locale)
   const [accountsState, setAccountsState] = React.useState<AccountsResult | null>(null)
@@ -322,7 +324,21 @@ export function AgYModelMenuPane({
           {loadingAccounts && accounts.length === 0 ? (
             <span className="dp2-field-description">{t('modelMenu.accountsLoading')}</span>
           ) : accounts.length === 0 ? (
-            <span className="dp2-field-description">{t('modelMenu.accountsEmpty')}</span>
+            <Stack gap="6px">
+              <span className="dp2-field-description">{t('modelMenu.accountsEmpty')}</span>
+              {onOpenSettings ? (
+                <Row>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      onOpenSettings()
+                    }}
+                  >
+                    {t('ui.settings')}
+                  </Button>
+                </Row>
+              ) : null}
+            </Stack>
           ) : (
             <Stack gap="2px">
               {accounts.map((account) => {
@@ -344,10 +360,10 @@ export function AgYModelMenuPane({
                   >
                     <span style={ACCOUNT_COPY_STYLE}>
                       <Row gap="6px" wrap={false}>
-                        <span style={TRUNCATE_STYLE}>{resolveAccountDisplayAlias(account, t)}</span>
+                        <span style={TRUNCATE_STYLE}>{account.alias}</span>
                         {!account.ready ? <Tag>{t('accounts.notReadyTag')}</Tag> : null}
                       </Row>
-                      {account.email ? (
+                      {account.email && account.email !== account.alias ? (
                         <span
                           style={{
                             ...TRUNCATE_STYLE,

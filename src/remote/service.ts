@@ -260,7 +260,6 @@ export class AntigravityRemoteService extends TypertRemoteService {
   }
 
   async listAccounts(): Promise<AccountsResult> {
-    await this._options.accounts.refreshSystemReady()
     return this.buildAccountsResult()
   }
 
@@ -355,18 +354,17 @@ export class AntigravityRemoteService extends TypertRemoteService {
     | {
         ok: true
         cli: { run: CliRun; cliPath: string }
-        account: { id: string; home: string; system: boolean; revision: number }
-        cliHome: string | undefined
+        account: { id: string; home: string; revision: number }
+        cliHome: string
       }
     | { ok: false; result: StorageStatsResult } {
     const cli = this._options.resolveCli?.()
     if (!cli) return { ok: false, result: storageError('未找到官方 agy CLI', 'rpc.storage.cliMissing') }
-    try {
-      const account = this.resolveAccount()
-      return { ok: true, cli, account, cliHome: account.system ? undefined : account.home }
-    } catch (error) {
-      return { ok: false, result: storageError(redactSensitiveText(errorMessage(error))) }
+    const account = this.resolveAccount()
+    if (!account) {
+      return { ok: false, result: storageError('尚未登录 Antigravity 账号', 'rpc.storage.accountMissing') }
     }
+    return { ok: true, cli, account, cliHome: account.home }
   }
 
   private async getStorageStatsInternal(depth: number): Promise<StorageStatsResult> {
@@ -376,14 +374,13 @@ export class AntigravityRemoteService extends TypertRemoteService {
     let lock = this._storageLock.lockFor(cliHome)
     while (lock.maintenanceCount > 0) {
       await lock.maintenanceTail
-      try {
-        const current = this.resolveAccount()
-        if (current.id !== account.id) {
-          if (depth < 1) return this.getStorageStatsInternal(depth + 1)
-          break
-        }
-      } catch (error) {
-        return storageError(redactSensitiveText(errorMessage(error)))
+      const current = this.resolveAccount()
+      if (!current) {
+        return storageError('尚未登录 Antigravity 账号', 'rpc.storage.accountMissing')
+      }
+      if (current.id !== account.id) {
+        if (depth < 1) return this.getStorageStatsInternal(depth + 1)
+        break
       }
       lock = this._storageLock.lockFor(cliHome)
     }
@@ -451,9 +448,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
     return this._options.resolveCli?.() !== undefined
   }
 
-  private resolveAccount(id?: string): { id: string; home: string; system: boolean; revision: number } {
+  private resolveAccount(id?: string): { id: string; home: string; revision: number } | undefined {
     const found = id ? this._options.accounts.resolve(id) : this._options.accounts.active()
-    if (!found) throw new Error('账号不存在或已删除')
-    return { id: found.id, home: found.home, system: found.system, revision: found.revision }
+    if (!found) return undefined
+    return { id: found.id, home: found.home, revision: found.revision }
   }
 }

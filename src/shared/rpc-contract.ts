@@ -48,6 +48,7 @@ export interface LocalizedMessageFields {
 
 export const QUOTA_ERROR_CODES = [
   'cli-missing',
+  'account-missing',
   'token-missing',
   'verification-required',
   'request-failed',
@@ -101,7 +102,6 @@ export interface AccountView {
   id: string
   alias: string
   email?: string
-  system: boolean
   active: boolean
   ready: boolean
   createdAt: number
@@ -129,7 +129,7 @@ export interface AccountAuthView extends LocalizedMessageFields {
 
 export interface AccountsResult extends LocalizedMessageFields {
   accounts: AccountView[]
-  activeAccountId: string
+  activeAccountId: string | null
   auth: AccountAuthView
   cliInstalled: boolean
   message?: string
@@ -475,7 +475,6 @@ function parseAccountView(value: unknown): AccountView {
   if (typeof value.id !== 'string') throw new TypeError('Invalid AccountView.id')
   if (typeof value.alias !== 'string') throw new TypeError('Invalid AccountView.alias')
   const email = assertOptionalString(value.email, 'AccountView.email')
-  if (typeof value.system !== 'boolean') throw new TypeError('Invalid AccountView.system')
   if (typeof value.active !== 'boolean') throw new TypeError('Invalid AccountView.active')
   if (typeof value.ready !== 'boolean') throw new TypeError('Invalid AccountView.ready')
   if (typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt)) {
@@ -485,7 +484,6 @@ function parseAccountView(value: unknown): AccountView {
     id: value.id,
     alias: value.alias,
     ...(email === undefined ? {} : { email }),
-    system: value.system,
     active: value.active,
     ready: value.ready,
     createdAt: value.createdAt,
@@ -515,7 +513,9 @@ function parseAccountAuthView(value: unknown): AccountAuthView {
 export function parseAccountsResult(value: unknown): AccountsResult {
   if (!isRecord(value)) throw new TypeError('Invalid AccountsResult')
   if (!Array.isArray(value.accounts)) throw new TypeError('Invalid AccountsResult.accounts')
-  if (typeof value.activeAccountId !== 'string') throw new TypeError('Invalid AccountsResult.activeAccountId')
+  if (value.activeAccountId !== null && typeof value.activeAccountId !== 'string') {
+    throw new TypeError('Invalid AccountsResult.activeAccountId')
+  }
   if (typeof value.cliInstalled !== 'boolean') throw new TypeError('Invalid AccountsResult.cliInstalled')
   const message = assertOptionalString(value.message, 'AccountsResult.message')
   const localized = parseLocalizedFields(value, 'AccountsResult')

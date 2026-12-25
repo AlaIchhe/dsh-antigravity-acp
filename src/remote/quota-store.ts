@@ -32,7 +32,6 @@ const ERROR_RETRY_COOLDOWN_MS = 15_000
 interface ResolvedAccountRef {
   readonly id: string
   readonly home: string
-  readonly system: boolean
   readonly revision: number
 }
 
@@ -77,6 +76,22 @@ function cliMissingSnapshot(updatedAt: string): QuotaSnapshot {
       code: 'cli-missing',
       message: '未找到官方 agy CLI：请先安装 agy CLI 或在「连接与高级」中配置 agyCliPath',
       messageKey: 'rpc.quota.cliMissing',
+    },
+  }
+}
+
+function accountMissingSnapshot(updatedAt: string, requestedModel?: string): QuotaSnapshot {
+  return {
+    status: 'error',
+    updatedAt,
+    groups: [],
+    ...(requestedModel ? { requestedModel } : {}),
+    stale: false,
+    refreshing: false,
+    error: {
+      code: 'account-missing',
+      message: '尚未登录 Antigravity 账号：请前往设置 → 账号页添加并登录账号',
+      messageKey: 'rpc.quota.accountMissing',
     },
   }
 }
@@ -134,8 +149,11 @@ export class QuotaStore {
   /* ── 非阻塞 SWR 读数（Web UI 现代化主路径） ─────────────────────── */
 
   #readSwr(parsed: ReadQuotaRequest): QuotaSnapshot {
-    const account = this.#resolveAccount(parsed.accountId)
     const now = this.#now()
+    const account = this.#resolveAccount(parsed.accountId)
+    if (!account) {
+      return accountMissingSnapshot(new Date(now).toISOString(), parsed.model)
+    }
     const cli = this.#options.resolveCli?.()
     if (!cli) {
       return this.#decorate(cliMissingSnapshot(new Date(now).toISOString()), account.id, parsed.model, {
@@ -207,6 +225,9 @@ export class QuotaStore {
   async #readSync(parsed: ReadQuotaRequest | undefined, depth: number): Promise<QuotaSnapshot> {
     const requestedId = parsed?.accountId
     const account = this.#resolveAccount(requestedId)
+    if (!account) {
+      return accountMissingSnapshot(new Date(this.#now()).toISOString(), parsed?.model)
+    }
     const force = parsed?.force === true
     const entry = this.#entryFor(account.id)
 
@@ -233,6 +254,9 @@ export class QuotaStore {
   ): Promise<QuotaSnapshot> {
     if (requestedId === undefined) {
       const active = this.#options.accounts.active()
+      if (!active) {
+        return accountMissingSnapshot(new Date(this.#now()).toISOString(), request?.model)
+      }
       if ((active.id !== accountId || active.revision !== accountRevision) && depth < 2) {
         return this.#readSync(request, depth + 1)
       }
@@ -271,7 +295,6 @@ export class QuotaStore {
     const target: ResolvedAccountRef = {
       id: latest.id,
       home: latest.home,
-      system: latest.system,
       revision: latest.revision,
     }
     const targetEntry = this.#entryFor(target.id)
@@ -309,7 +332,7 @@ export class QuotaStore {
       const depth = opts.backgroundDepth ?? 0
       if (opts.backgroundDepth !== undefined && depth < 2) {
         void this.#startBackgroundRefresh(
-          { id: current.id, home: current.home, system: current.system, revision: current.revision },
+          { id: current.id, home: current.home, revision: current.revision },
           this.#entryFor(current.id),
           true,
           depth + 1,
@@ -353,8 +376,7 @@ export class QuotaStore {
       if (quotaCached) return entry.quota!
 
       const signal = AbortSignal.any([this.#disposeController.signal, abortSignal])
-      const cliHome = account.system ? undefined : account.home
-      const freshQuota = await fetchAgyUsage(cli.run, cli.cliPath, cliHome, signal)
+      const freshQuota = await fetchAgyUsage(cli.run, cli.cliPath, account.home, signal)
 
       if (signal.aborted) return freshQuota
 
@@ -369,7 +391,6 @@ export class QuotaStore {
           entry.quotaAt = this.#now()
           entry.hydratedFromDisk = false
           delete entry.lastErrorAt
-          if (account.system) this.#options.accounts.markSystemSignedIn?.()
           this.#schedulePersist()
         } else {
           entry.lastErrorAt = this.#now()
@@ -399,10 +420,15 @@ export class QuotaStore {
 
   /* ── 辅助与磁盘快照持久化 ────────────────────────────────────────── */
 
-  #resolveAccount(id?: string): ResolvedAccountRef {
-    const found = id ? this.#options.accounts.resolve(id) : this.#options.accounts.active()
-    if (!found) throw new Error('账号不存在或已删除')
-    return { id: found.id, home: found.home, system: found.system, revision: found.revision }
+  #resolveAccount(id?: string): ResolvedAccountRef | undefined {
+    if (id !== undefined) {
+      const found = this.#options.accounts.resolve(id)
+      if (!found) throw new Error('账号不存在或已删除')
+      return { id: found.id, home: found.home, revision: found.revision }
+    }
+    const found = this.#options.accounts.active()
+    if (!found) return undefined
+    return { id: found.id, home: found.home, revision: found.revision }
   }
 
   #entryFor(key: string): QuotaCacheEntry {

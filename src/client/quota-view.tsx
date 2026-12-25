@@ -131,6 +131,10 @@ export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | nu
   }
   const groups = groupedQuotas(data, t)
   if (data.status === 'error' && groups.length === 0) {
+    if (data.error?.code === 'account-missing') {
+      const message = resolveLocalizedMessage(t, data.error) ?? data.error.message
+      return <span className="dp2-field-description">{message}</span>
+    }
     if (data.error) return <QuotaErrorNotice error={data.error} t={t} />
     return <Notice kind="error">{t('quota.readFailed')}</Notice>
   }
@@ -238,35 +242,40 @@ export function summarizeModelQuota(
   const worst = usable.length > 0 ? Math.min(...usable.map((b) => bucketPercentage(b)!)) : undefined
   const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
   const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
-  const failed = data?.status === 'error'
+  const accountMissing = data?.status === 'error' && data.error?.code === 'account-missing'
+  const failed = data?.status === 'error' && !accountMissing
   const stale = failed && groups.length > 0
-  const unavailable = failed && groups.length === 0
+  const unavailable = (failed || accountMissing) && groups.length === 0
   const loading = !data || (data.status === 'loading' && groups.length === 0)
   const familyName =
     group?.name ??
     (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
 
-  const value = failed
-    ? t('quota.readFailed')
-    : loading
-      ? t('quota.reading')
-      : !group
-        ? t('quota.unknown')
-        : worst !== undefined
-          ? `${Math.round(worst)}%`
-          : worstCount !== undefined
-            ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
-            : buckets.some((b) => b.disabled)
-              ? t('quota.disabled')
-              : t('quota.unknown')
+  const value = accountMissing
+    ? t('quota.notSignedIn')
+    : failed
+      ? t('quota.readFailed')
+      : loading
+        ? t('quota.reading')
+        : !group
+          ? t('quota.unknown')
+          : worst !== undefined
+            ? `${Math.round(worst)}%`
+            : worstCount !== undefined
+              ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
+              : buckets.some((b) => b.disabled)
+                ? t('quota.disabled')
+                : t('quota.unknown')
 
-  const tone = failed
-    ? 'error'
-    : worst !== undefined
-      ? resolveQuotaTone(worst)
-      : worstCount !== undefined
-        ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
-        : resolveQuotaTone(undefined)
+  const tone = accountMissing
+    ? resolveQuotaTone(undefined)
+    : failed
+      ? 'error'
+      : worst !== undefined
+        ? resolveQuotaTone(worst)
+        : worstCount !== undefined
+          ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
+          : resolveQuotaTone(undefined)
 
   return {
     groups,

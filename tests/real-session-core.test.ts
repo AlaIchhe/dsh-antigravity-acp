@@ -173,9 +173,8 @@ function toResolvedAccount(probe: (typeof REAL_READY_ACCOUNTS)[number], revision
   return {
     id: probe.id,
     alias: probe.alias,
-    system: probe.system,
     home: probe.home,
-    ...(probe.dir ? { dir: probe.dir } : {}),
+    dir: probe.dir,
     revision,
   }
 }
@@ -183,14 +182,14 @@ function toResolvedAccount(probe: (typeof REAL_READY_ACCOUNTS)[number], revision
 describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)(
   'v1.0 real-ACP state-machine end-to-end regressions',
   () => {
-    const systemAccount = REAL_READY_ACCOUNTS.find((account) => account.system)
+    const smokeAccount = REAL_READY_ACCOUNTS[0]
     // 与零 Token initialize 门禁分开：显式启用、真实发送一次 session/prompt，不能把错误通告当作成功。
-    it.runIf(process.env.AGY_REAL_ACP === '1' && systemAccount !== undefined)(
+    it.runIf(process.env.AGY_REAL_ACP === '1' && smokeAccount !== undefined)(
       'managed agent smoke: returns a real reply without tools',
       async () => {
         const cwd = mkdtempSync(join(tmpdir(), 'agy-managed-smoke-'))
         dirs.push(cwd)
-        const stack = await createRealStack(toResolvedAccount(systemAccount!), 5_000, cwd)
+        const stack = await createRealStack(toResolvedAccount(smokeAccount!), 5_000, cwd)
         const result = await runStream(stack.adapter, {
           provider: 'antigravity-acp',
           model: MODEL,

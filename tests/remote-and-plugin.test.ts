@@ -308,7 +308,19 @@ describe('AntigravityRemoteService & plugin composition root', () => {
   it('AntigravityRemoteService coalesces installCli and getStorageStats, and serializes maintainStorage per account', async () => {
     const baseDir = mkdtempSync(join(tmpdir(), 'agy-rem-conc-'))
     dirs.push(baseDir)
-    const accounts = new AccountsManager({ baseDir, homeDir: baseDir })
+    const accounts = new AccountsManager({
+      baseDir,
+      authDriver: {
+        async startInteractiveLogin() {
+          throw new Error('not used')
+        },
+        async probeAccountStatus() {
+          return { signedIn: true, email: 'conc@example.com' }
+        },
+      },
+      randomId: () => 'acc_conc_1',
+    })
+    await accounts.importRefreshToken({ mode: 'add', refreshToken: '1//0g-conc-12345' })
 
     let installRuns = 0
     let releaseInstall!: () => void
@@ -433,13 +445,12 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     let seqId = 0
     const accounts = new AccountsManager({
       baseDir,
-      homeDir: baseDir,
       authDriver: driver,
       randomId: () => `acc_rev_${++seqId}`,
     })
     await accounts.importRefreshToken({ mode: 'add', alias: 'RevA', refreshToken: '1//0g-rev-init-12345' })
     accounts.activate('acc_rev_1')
-    const accId = accounts.active().id
+    const accId = accounts.active()!.id
     expect(accId).toBe('acc_rev_1')
 
     const usageJson = (plan: string, pct: number) =>
@@ -534,10 +545,22 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     let alwaysBumpRev = 0
     let boundedUsageCalls = 0
     const bumpingAccounts = {
-      active: () => ({ id: 'primary', alias: 'sys', system: true, home: baseDir, revision: alwaysBumpRev }),
-      resolve: () => ({ id: 'primary', alias: 'sys', system: true, home: baseDir, revision: alwaysBumpRev }),
+      active: () => ({
+        id: 'acc_bump',
+        alias: 'bump@example.com',
+        home: baseDir,
+        dir: baseDir,
+        revision: alwaysBumpRev,
+      }),
+      resolve: () => ({
+        id: 'acc_bump',
+        alias: 'bump@example.com',
+        home: baseDir,
+        dir: baseDir,
+        revision: alwaysBumpRev,
+      }),
       subscribe: () => () => {},
-      snapshot: () => ({ accounts: [], activeAccountId: 'primary', auth: { phase: 'idle' as const } }),
+      snapshot: () => ({ accounts: [], activeAccountId: 'acc_bump', auth: { phase: 'idle' as const } }),
     } as unknown as AccountsManager
     const boundedSvc = new AntigravityRemoteService(new Context(), {
       accounts: bumpingAccounts,
@@ -574,7 +597,6 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     let seqId = 0
     const accounts = new AccountsManager({
       baseDir,
-      homeDir: baseDir,
       authDriver: driver,
       randomId: () => `acc_stor_${++seqId}`,
     })
@@ -767,7 +789,24 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       dirs.push(baseDir, cacheDir)
 
       const realAccount = REAL_CLI_TOKEN_ACCOUNTS[0]!
-      const accounts = new AccountsManager({ baseDir, homeDir: realAccount.home })
+      const resolvedReal = {
+        id: realAccount.id,
+        alias: realAccount.alias,
+        home: realAccount.home,
+        dir: realAccount.dir,
+        revision: 0,
+      }
+      const accounts = {
+        active: () => resolvedReal,
+        resolve: (id: string) => (id === realAccount.id ? resolvedReal : undefined),
+        subscribe: () => () => {},
+        snapshot: () => ({
+          accounts: [{ id: realAccount.id, alias: realAccount.alias, active: true, ready: true, createdAt: 1 }],
+          activeAccountId: realAccount.id,
+          auth: { phase: 'idle' as const },
+        }),
+        dispose: async () => undefined,
+      } as unknown as AccountsManager
       const { runtime, killAll } = createRealSubprocessRuntime()
       const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
 
@@ -831,7 +870,8 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         // 5. listAccounts 无参返回真实账号与 cliInstalled=true
         const listed = await svc.listAccounts()
         expect(listed.cliInstalled).toBe(true)
-        expect(listed.accounts[0]?.system).toBe(true)
+        expect(listed.activeAccountId).toBe(realAccount.id)
+        expect(listed.accounts[0]?.id).toBe(realAccount.id)
       } finally {
         killAll()
         await accounts.dispose()
@@ -840,71 +880,50 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     120_000,
   )
 
-  it('readQuota success on system account marks system account ready after a transient initial probe failure', async () => {
-    const baseDir = mkdtempSync(join(tmpdir(), 'agy-svc-sys-ready-base-'))
-    const sysHome = mkdtempSync(join(tmpdir(), 'agy-svc-sys-ready-home-'))
-    dirs.push(baseDir, sysHome)
+  it('returns empty accounts and explicit account-missing errors without spawning CLI when no accounts exist', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-svc-empty-base-'))
+    dirs.push(baseDir)
 
-    let clock = 2_000_000
-    let probeMode: 'error' | 'ok' = 'error'
-    const accounts = new AccountsManager({
-      baseDir,
-      homeDir: sysHome,
-      now: () => clock,
-      authDriver: {
-        async startInteractiveLogin() {
-          throw new Error('unused')
-        },
-        async probeAccountStatus() {
-          if (probeMode === 'error') {
-            return { signedIn: false, error: 'Post "https://oauth2.googleapis.com/token": EOF' }
-          }
-          return { signedIn: true, email: 'recovered@example.com' }
-        },
-      },
-    })
-
-    const okUsageJson = JSON.stringify({
-      status: 'SUCCESS',
-      command: {
-        name: 'usage',
-        data: {
-          plan_name: 'Google AI Pro',
-          groups: [
-            {
-              name: 'Gemini Models',
-              buckets: [{ name: '5h', window: '5h', remaining_fraction: 0.8 }],
-            },
-          ],
-        },
-      },
-    })
+    let cliInvocations = 0
+    const accounts = new AccountsManager({ baseDir })
     const svc = new AntigravityRemoteService(new Context(), {
       accounts,
       resolveCli: () => ({
         cliPath: '/mock/agy',
-        run: async () => ({ exitCode: 0, stdout: okUsageJson, stderr: '' }),
+        run: async () => {
+          cliInvocations += 1
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
       }),
       listModels: async () => ({ status: 'ok', models: [] }),
       installCli: async () => ({ installed: false, message: 'unused' }),
     })
 
     try {
-      // 首次 listAccounts 遇到网络 EOF，无本地 token 文件 → ready=false
-      const initial = await svc.listAccounts()
-      expect(initial.accounts[0]?.ready).toBe(false)
+      const listed = await svc.listAccounts()
+      expect(listed.accounts).toEqual([])
+      expect(listed.activeAccountId).toBeNull()
 
-      // 实时 readQuota 成功 → 反向确认系统账号已登录，立刻恢复 ready=true
-      const quota = await svc.readQuota()
-      expect(quota.status).toBe('ok')
-      expect(accounts.snapshot().accounts[0]?.ready).toBe(true)
+      const quotaSync = await svc.readQuota({ model: 'gemini-4-neon' })
+      expect(quotaSync.status).toBe('error')
+      expect(quotaSync.error?.code).toBe('account-missing')
+      expect(quotaSync.error?.messageKey).toBe('rpc.quota.accountMissing')
+      expect(quotaSync.requestedModel).toBe('gemini-4-neon')
 
-      // 5s 短冷却到期后，下次 listAccounts 仍会正常重探并补齐邮箱
-      clock += 5_000
-      probeMode = 'ok'
-      const recovered = await svc.listAccounts()
-      expect(recovered.accounts[0]?.ready).toBe(true)
-      expect(recovered.accounts[0]?.email).toBe('recovered@example.com')
+      const quotaSwr = await svc.readQuota({ mode: 'swr', model: 'gemini-4-neon' })
+      expect(quotaSwr.status).toBe('error')
+      expect(quotaSwr.error?.code).toBe('account-missing')
+      expect(quotaSwr.refreshing).toBe(false)
+
+      const storage = await svc.getStorageStats()
+      expect(storage.status).toBe('error')
+      expect(storage.messageKey).toBe('rpc.storage.accountMissing')
+
+      const maintained = await svc.maintainStorage({ action: 'compact' })
+      expect(maintained.status).toBe('error')
+      expect(maintained.messageKey).toBe('rpc.storage.accountMissing')
+
+      expect(cliInvocations).toBe(0)
     } finally {
       await accounts.dispose()
     }
@@ -915,7 +934,19 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-swr-cache-'))
     dirs.push(baseDir, cacheDir)
 
-    const accounts = new AccountsManager({ baseDir, homeDir: baseDir })
+    const accounts = new AccountsManager({
+      baseDir,
+      authDriver: {
+        async startInteractiveLogin() {
+          throw new Error('unused')
+        },
+        async probeAccountStatus() {
+          return { signedIn: true, email: 'swr@example.com' }
+        },
+      },
+      randomId: () => 'acc_swr_1',
+    })
+    await accounts.importRefreshToken({ mode: 'add', refreshToken: '1//0g-swr-12345' })
     const usageJson = (pct: number) =>
       JSON.stringify({
         status: 'SUCCESS',

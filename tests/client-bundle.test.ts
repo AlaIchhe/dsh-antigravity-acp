@@ -171,8 +171,17 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.3.0 smoke', () => 
       readQuota: async () => quotaSnapshot,
       listModels: async () => ({ status: 'ok', models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }] }),
       listAccounts: async () => ({
-        accounts: [{ id: 'system', alias: 'System', system: true, active: true, ready: true, createdAt: 1 }],
-        activeAccountId: 'system',
+        accounts: [
+          {
+            id: 'acc_1',
+            alias: 'alice@example.com',
+            email: 'alice@example.com',
+            active: true,
+            ready: true,
+            createdAt: 1,
+          },
+        ],
+        activeAccountId: 'acc_1',
         auth: { phase: 'idle' },
         cliInstalled: true,
       }),
@@ -350,7 +359,7 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.3.0 smoke', () => 
       expect(themeSelectorCalled).toBeGreaterThan(0)
       expect(mobileHookCalled).toBeGreaterThan(0)
       expect(mounted.container.textContent).toContain('75%')
-      expect(mounted.container.textContent).toContain('System')
+      expect(mounted.container.textContent).toContain('alice@example.com')
       expect(mounted.container.querySelector('svg')).not.toBeNull()
       // ComposerQuotaPill 1.1.2+ renders inline mini quota bars inside the pill trigger
       const miniBars = mounted.container.querySelectorAll('.antigravity-usage-pill .dp2-quota-mini-bar')

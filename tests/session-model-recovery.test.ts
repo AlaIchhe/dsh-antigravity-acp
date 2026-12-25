@@ -1,7 +1,7 @@
 /**
  * 模型目录缓存、热切换、目录收缩自愈与污染链路退位回归测试。
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -2414,7 +2414,10 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
       dirs.push(cacheDir)
       const store = createFileSessionStore(cacheDir)
       const catalog = new CatalogStore({ cacheDir })
-      const account: ResolvedAccount = { id: 'primary', alias: 'primary', revision: 1, system: true, home: cacheDir }
+      const tokenDir = join(cacheDir, '.gemini', 'antigravity-cli')
+      mkdirSync(tokenDir, { recursive: true })
+      writeFileSync(join(tokenDir, 'antigravity-oauth-token'), 'test-token\n')
+      const account: ResolvedAccount = { id: 'acc-1', alias: 'acc-1', revision: 1, home: cacheDir, dir: cacheDir }
       const u1 = createUserMessage({ content: [{ type: 'text', text: '发版' }], source: { kind: 'user' } })
       const a1 = createAssistantMessage({
         content: [{ type: 'text', text: 'v2.4.7 已发版' }],
@@ -2550,7 +2553,10 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
       dirs.push(cacheDir)
       const store = createFileSessionStore(cacheDir)
       const catalog = new CatalogStore({ cacheDir })
-      const account: ResolvedAccount = { id: 'primary', alias: 'primary', revision: 1, system: true, home: cacheDir }
+      const tokenDir = join(cacheDir, '.gemini', 'antigravity-cli')
+      mkdirSync(tokenDir, { recursive: true })
+      writeFileSync(join(tokenDir, 'antigravity-oauth-token'), 'test-token\n')
+      const account: ResolvedAccount = { id: 'acc-1', alias: 'acc-1', revision: 1, home: cacheDir, dir: cacheDir }
       const u1 = createUserMessage({ content: [{ type: 'text', text: 't1' }], source: { kind: 'user' } })
       const a1 = createAssistantMessage({
         content: [{ type: 'text', text: 'r1' }],

@@ -34,8 +34,8 @@
     "ui.stale": "缓存",
     "ui.unavailable": "不可用",
 
-    "accounts.newAliasPlaceholder": "新账号备注名（可选）",
-    "accounts.newAliasLabel": "新账号备注名",
+    "accounts.newAliasPlaceholder": "账号备注名（可选，默认使用邮箱）",
+    "accounts.newAliasLabel": "账号备注名",
     "accounts.addLogin": "新增账号登录",
     "accounts.importRt": "导入 RT",
     "accounts.importRtTitle": "通过 Refresh Token 导入账号",
@@ -81,7 +81,9 @@
     "accounts.refreshing": "刷新中…",
     "accounts.notReadyQuotaHint": "未登录，完成登录后将自动读取额度",
     "accounts.groupTitle": "已连接账号",
-    "accounts.systemAccountAlias": "主账号（系统登录）",
+    "accounts.emptyTitle": "尚未添加账号",
+    "accounts.emptyDesc": "点击上方「新增账号登录」或「导入 RT」完成登录。",
+    "accounts.emptyCliHint": "尚未检测到官方 agy CLI，请先点击上方「安装官方 CLI」，再登录账号。",
 
     "models.hint": "点击开关即时生效，立即同步至 DSH 模型选择器（无需手动保存）",
     "models.searchPlaceholder": "搜索模型名称或 ID…",
@@ -141,6 +143,7 @@
     "quota.disabledWindow": "窗口不可用",
     "quota.unknown": "未知",
     "quota.readFailed": "读取失败",
+    "quota.notSignedIn": "未登录",
     "quota.reading": "读取中",
     "quota.otherGroup": "其他额度",
     "quota.popoverTitle": "Antigravity 额度",
@@ -183,6 +186,8 @@
     "rpc.cli.alreadyInstalled": "官方 CLI 已存在：{path}",
     "rpc.cli.installed": "已安装官方 CLI {version}（{path}）",
     "rpc.storage.cliMissing": "未找到官方 agy CLI",
-    "rpc.quota.cliMissing": "未找到官方 agy CLI：请先安装 agy CLI 或在「连接与高级」中配置 agyCliPath"
+    "rpc.storage.accountMissing": "尚未登录 Antigravity 账号",
+    "rpc.quota.cliMissing": "未找到官方 agy CLI：请先安装 agy CLI 或在「连接与高级」中配置 agyCliPath",
+    "rpc.quota.accountMissing": "尚未登录 Antigravity 账号：请前往设置 → 账号页添加并登录账号"
   }
 }

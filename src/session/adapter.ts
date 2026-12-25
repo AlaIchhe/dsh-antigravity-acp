@@ -62,7 +62,7 @@ export interface AntigravityAdapterOptions {
   upstreamUnavailableCooldownMs?: number
   /** 是否在 `session/new` / `resume` / `fork` 后校验 MCP 桥已收到 `tools/list`；默认对真实 `AgentLink` 开启。 */
   verifyMcpPreload?: boolean
-  resolveAccount?: () => AdapterAccountRef
+  resolveAccount?: () => AdapterAccountRef | undefined
   /**
    * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
    * 返回 `remaining` 时改按 DSH 标准 `RATE_LIMIT` 结束本轮（默认重试集合内）。

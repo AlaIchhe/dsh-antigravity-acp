@@ -54,6 +54,9 @@ export function mergeQuotaUpdate(prev: QuotaSnapshot | null, next: QuotaSnapshot
     }
     return next
   }
+  if (next.status === 'error' && next.error?.code === 'account-missing') {
+    return next
+  }
   if (prev && prev.groups.length > 0) {
     return {
       ...prev,

@@ -20,12 +20,7 @@ import React from 'react'
 import { errorMessage } from '../../shared/guards.js'
 import type { AccountsResult, AccountView, CliInstallProgress } from '../../shared/rpc-contract.js'
 import { useQuotaSnapshot } from '../hooks.js'
-import {
-  createStaticTranslator,
-  resolveAccountDisplayAlias,
-  resolveLocalizedMessage,
-  type TranslateFn,
-} from '../i18n.js'
+import { createStaticTranslator, resolveLocalizedMessage, type TranslateFn } from '../i18n.js'
 import { QuotaDetails } from '../quota-view.js'
 import type { AntigravityClientApi } from '../remote.js'
 
@@ -499,13 +494,23 @@ export function AccountsTab({
 
       <SettingsGroup title={t('accounts.groupTitle')}>
         <Stack gap="10px">
+          {state && state.accounts.length === 0 ? (
+            <Card>
+              <Stack gap="4px">
+                <strong>{t('accounts.emptyTitle')}</strong>
+                <span className="dp2-field-description">
+                  {state.cliInstalled ? t('accounts.emptyDesc') : t('accounts.emptyCliHint')}
+                </span>
+              </Stack>
+            </Card>
+          ) : null}
           {(state?.accounts ?? []).map((account) => (
             <Card key={account.id} as="article" active={account.active}>
               <Stack gap="8px">
                 <Row between wrap>
                   <Row gap="8px" wrap>
-                    <strong>{resolveAccountDisplayAlias(account, t)}</strong>
-                    {account.email ? <span>{account.email}</span> : null}
+                    <strong>{account.alias}</strong>
+                    {account.email && account.email !== account.alias ? <span>{account.email}</span> : null}
                     {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
                     <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
                   </Row>
@@ -522,28 +527,24 @@ export function AccountsTab({
                         {t('accounts.useAccount')}
                       </Button>
                     ) : null}
-                    {!account.system ? (
-                      <>
-                        <Button
-                          size="sm"
-                          disabled={busy || authInFlight}
-                          onClick={() => {
-                            void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id }))
-                          }}
-                        >
-                          {t('accounts.relogin')}
-                        </Button>
-                        <ConfirmButton
-                          size="sm"
-                          label={t('accounts.delete')}
-                          confirmLabel={t('accounts.confirmDelete')}
-                          disabled={busy}
-                          onConfirm={() => {
-                            void runAction(() => api.removeAccount(account.id), { invalidate: true })
-                          }}
-                        />
-                      </>
-                    ) : null}
+                    <Button
+                      size="sm"
+                      disabled={busy || authInFlight}
+                      onClick={() => {
+                        void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id }))
+                      }}
+                    >
+                      {t('accounts.relogin')}
+                    </Button>
+                    <ConfirmButton
+                      size="sm"
+                      label={t('accounts.delete')}
+                      confirmLabel={t('accounts.confirmDelete')}
+                      disabled={busy}
+                      onConfirm={() => {
+                        void runAction(() => api.removeAccount(account.id), { invalidate: true })
+                      }}
+                    />
                   </Row>
                 </Row>
                 <AccountQuotaBlock api={api} account={account} active={active} t={t} />

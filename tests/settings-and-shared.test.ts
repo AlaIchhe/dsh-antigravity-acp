@@ -175,16 +175,33 @@ describe('v1.0 settings schema & shared contracts', () => {
     ).toThrow(TypeError)
     expect(
       parseAccountsResult({
-        accounts: [{ id: 'system', alias: 'Main', system: true, active: true, ready: true, createdAt: 1 }],
-        activeAccountId: 'system',
+        accounts: [
+          {
+            id: 'acc_1',
+            alias: 'alice@example.com',
+            email: 'alice@example.com',
+            active: true,
+            ready: true,
+            createdAt: 1,
+          },
+        ],
+        activeAccountId: 'acc_1',
         auth: { phase: 'idle' },
         cliInstalled: true,
       }),
-    ).toMatchObject({ activeAccountId: 'system' })
+    ).toMatchObject({ activeAccountId: 'acc_1' })
+    expect(
+      parseAccountsResult({
+        accounts: [],
+        activeAccountId: null,
+        auth: { phase: 'idle' },
+        cliInstalled: true,
+      }),
+    ).toMatchObject({ activeAccountId: null, accounts: [] })
     expect(() =>
       parseAccountsResult({
         accounts: [],
-        activeAccountId: 'system',
+        activeAccountId: null,
         auth: { phase: 'bogus-phase' },
         cliInstalled: true,
       }),

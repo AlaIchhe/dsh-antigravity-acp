@@ -10,7 +10,7 @@ import { mkdir, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgyInteractiveLoginSession } from './agy-auth-driver.js'
 import { accountDirFor, isValidAccountId } from './store.js'
-import { type AccountRecord, SYSTEM_ACCOUNT_ID } from './types.js'
+import type { AccountRecord } from './types.js'
 
 export interface AccountsLogger {
   info(message: string): void
@@ -54,7 +54,6 @@ export interface PrepareTargetOptions {
   readonly id?: string
   readonly alias?: string
   readonly stagingKind: 'login' | 'rt'
-  readonly systemReloginMessage: string
   readonly baseDir: string
   readonly accounts: readonly AccountRecord[]
   readonly now: () => number
@@ -64,7 +63,6 @@ export interface PrepareTargetOptions {
 export function prepareLoginTarget(opts: PrepareTargetOptions): LoginTarget {
   if (opts.mode === 'relogin') {
     const id = opts.id?.trim() ?? ''
-    if (id === SYSTEM_ACCOUNT_ID) throw new Error(opts.systemReloginMessage)
     const record = opts.accounts.find((row) => row.id === id)
     if (!record) throw new Error('账号不存在或已删除')
     const staging = join(opts.baseDir, `.staging-${opts.stagingKind}-${record.id}-${opts.now()}`)

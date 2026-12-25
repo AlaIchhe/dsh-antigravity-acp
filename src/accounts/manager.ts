@@ -1,12 +1,11 @@
 /**
  * 多账号管理器（门面层）：
- * - 系统账号（原生 `~/.gemini` 与系统钥匙串，完全不碰凭据）；
- * - 隔离账号（官方 `--gemini-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）；
- * - 登录/RT 导入共享单一 `ActiveAuthOp` 事务与 `.dsh-isolation-unverified` fail-closed 隔离自证。
+ * - 所有账号均为插件托管隔离账号（官方 `--gemini-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）；
+ * - 登录/RT 导入共享单一 `ActiveAuthOp` 事务与 `.dsh-isolation-unverified` fail-closed 隔离自证；
+ * - 默认账号标题以登录/探测到的邮箱为准（未手动填写备注且无邮箱时回退 `账号 N`）。
  */
 import { randomBytes } from 'node:crypto'
 import { statSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { redactSensitiveText } from '../runtime/redact.js'
 import type { AgyAuthDriver, AgyInteractiveLoginSession } from './agy-auth-driver.js'
 import {
@@ -34,20 +33,13 @@ import {
 import { accountsFilePath } from './paths.js'
 import { extractRefreshTokenInput } from './rt-parser.js'
 import { type AccountsFile, loadAccountsFile, saveAccountsFile } from './store.js'
-import {
-  type AccountAuthView,
-  type AccountRecord,
-  type AccountView,
-  type ResolvedAccount,
-  SYSTEM_ACCOUNT_ALIAS,
-  SYSTEM_ACCOUNT_ID,
-} from './types.js'
+import type { AccountAuthView, AccountRecord, AccountView, ResolvedAccount } from './types.js'
 
 export { extractRefreshTokenInput }
 
 export interface AccountsSnapshot {
   accounts: AccountView[]
-  activeAccountId: string
+  activeAccountId: string | null
   auth: AccountAuthView
 }
 
@@ -60,7 +52,6 @@ export interface AccountActionResult {
 
 export interface AccountsManagerOptions {
   baseDir: string
-  homeDir?: string
   now?: () => number
   randomId?: () => string
   /** 官方 `agy` 登录与登录态探测驱动；未注入时仅能管理已有目录与切换账号。 */
@@ -83,11 +74,7 @@ export interface AccountChangeEvent {
 }
 
 const AUTH_TERMINAL_RESET_MS = 15_000
-const SYSTEM_PROBE_CACHE_MS = 60_000
-const SYSTEM_PROBE_ERROR_CACHE_MS = 5_000
 const CANCEL_SETTLE_WAIT_MS = 150
-
-type SystemProbeState = 'unknown' | 'signed-in' | 'signed-out'
 
 export class AccountsManager {
   private file: AccountsFile
@@ -95,17 +82,11 @@ export class AccountsManager {
   private activeOp: ActiveAuthOp | undefined
   private authReset?: ReturnType<typeof setTimeout>
   private disposed = false
-  private systemProbeState: SystemProbeState = 'unknown'
-  private systemEmail: string | undefined
-  private systemCheckedAt = 0
-  private systemProbeCacheMs = SYSTEM_PROBE_CACHE_MS
-  private systemProbeInflight?: Promise<boolean>
   private lastDiskSig: string | undefined
   private readonly revisions = new Map<string, number>()
   private readonly knownIds = new Set<string>()
   private readonly changeListeners = new Set<(event: AccountChangeEvent) => void>()
   private readonly baseDir: string
-  private readonly homeDir: string
   private readonly now: () => number
   private readonly randomId: () => string
   private readonly authDriver: AgyAuthDriver | undefined
@@ -117,7 +98,6 @@ export class AccountsManager {
 
   constructor(options: AccountsManagerOptions) {
     this.baseDir = options.baseDir
-    this.homeDir = options.homeDir ?? homedir()
     this.now = options.now ?? Date.now
     this.randomId = options.randomId ?? (() => `acc_${this.now()}_${randomBytes(4).toString('hex')}`)
     this.authDriver = options.authDriver
@@ -140,107 +120,33 @@ export class AccountsManager {
     }
   }
 
-  /**
-   * 异步探测系统账号是否已通过本机官方 `agy` 登录（带 TTL 缓存与并发去重）。
-   * - 探测明确回报未登录时立即失效旧状态与邮箱（即使磁盘仍残留过期 token 文件）；
-   * - 探测遇到网络/代理抖动或超时等瞬时错误时保留既有状态，避免已登录的系统钥匙串账号
-   *   退化为文件探测并误报 `ready: false`，同时改用短冷却以便故障恢复后尽快重探。
-   */
-  async refreshSystemReady(force = false): Promise<boolean> {
-    if (!this.authDriver) {
-      const filePresent = hasIsolatedStoreFile(this.homeDir)
-      this.systemProbeState = 'unknown'
-      if (!filePresent) this.systemEmail = undefined
-      return filePresent
-    }
-    if (!force && this.systemCheckedAt > 0 && this.now() - this.systemCheckedAt < this.systemProbeCacheMs) {
-      return this.isSystemReady()
-    }
-    if (this.systemProbeInflight) return this.systemProbeInflight
-    const probe = (async () => {
-      let cacheMs = SYSTEM_PROBE_CACHE_MS
-      try {
-        const outcome = await this.authDriver!.probeAccountStatus({})
-        if (outcome.signedIn) {
-          this.systemProbeState = 'signed-in'
-          if (outcome.email) this.systemEmail = outcome.email
-        } else if (!outcome.error) {
-          this.systemProbeState = 'signed-out'
-          this.systemEmail = undefined
-        } else {
-          cacheMs = SYSTEM_PROBE_ERROR_CACHE_MS
-          this.log?.warn?.(`antigravity-acp: 系统账号登录态探测出错，保留既有状态：${outcome.error}`)
-        }
-      } catch (error) {
-        cacheMs = SYSTEM_PROBE_ERROR_CACHE_MS
-        this.log?.warn?.('antigravity-acp: 系统账号登录态探测失败', error)
-      } finally {
-        this.systemCheckedAt = this.now()
-        this.systemProbeCacheMs = cacheMs
-      }
-      return this.isSystemReady()
-    })()
-    this.systemProbeInflight = probe
-    try {
-      return await probe
-    } finally {
-      if (this.systemProbeInflight === probe) this.systemProbeInflight = undefined
-    }
-  }
-
-  /**
-   * 由其他官方在线通道（例如实时 `agy usage --json` 成功）反向确认系统账号已登录。
-   * 若尚未拿到邮箱则不拉长探测缓存，以便后续 `listAccounts()` 补齐邮箱。
-   */
-  markSystemSignedIn(): void {
-    if (this.systemProbeState !== 'signed-in') {
-      this.systemProbeState = 'signed-in'
-    }
-    if (this.systemEmail) {
-      this.systemCheckedAt = this.now()
-      this.systemProbeCacheMs = SYSTEM_PROBE_CACHE_MS
-    }
-  }
-
   snapshot(): AccountsSnapshot {
     this.syncFromDisk()
     const activeId = this.activeRecordId()
-    const system: AccountView = {
-      id: SYSTEM_ACCOUNT_ID,
-      alias: SYSTEM_ACCOUNT_ALIAS,
-      ...(this.systemEmail ? { email: this.systemEmail } : {}),
-      system: true,
-      active: activeId === SYSTEM_ACCOUNT_ID,
-      ready: this.isSystemReady(),
-      createdAt: 0,
-    }
-    const isolated: AccountView[] = this.file.accounts.map((row) => ({
+    const accounts: AccountView[] = this.file.accounts.map((row) => ({
       id: row.id,
       alias: row.alias,
       ...(row.email ? { email: row.email } : {}),
-      system: false,
       active: activeId === row.id,
       ready: hasVerifiedIsolatedSignIn(row.dir),
       createdAt: row.createdAt,
     }))
-    return { accounts: [system, ...isolated], activeAccountId: activeId, auth: { ...this.auth } }
+    return { accounts, activeAccountId: activeId, auth: { ...this.auth } }
   }
 
-  active(): ResolvedAccount {
+  active(): ResolvedAccount | undefined {
     this.syncFromDisk()
     const id = this.activeRecordId()
-    return this.resolve(id) ?? this.systemResolved()
+    return id ? this.resolve(id) : undefined
   }
 
   resolve(id: string): ResolvedAccount | undefined {
     this.syncFromDisk()
-    if (id === SYSTEM_ACCOUNT_ID) return this.systemResolved()
     const found = this.file.accounts.find((row) => row.id === id)
     if (!found) return undefined
     return {
       id: found.id,
       alias: found.alias,
-      system: false,
       home: found.dir,
       dir: found.dir,
       revision: this.revisions.get(found.id) ?? 0,
@@ -255,7 +161,6 @@ export class AccountsManager {
       id: input.id,
       alias: input.alias,
       stagingKind: 'login',
-      systemReloginMessage: '系统账号使用本机官方 CLI 登录态，请在终端执行 agy acp --login',
       baseDir: this.baseDir,
       accounts: this.file.accounts,
       now: this.now,
@@ -380,7 +285,6 @@ export class AccountsManager {
       id: input.id,
       alias: input.alias,
       stagingKind: 'rt',
-      systemReloginMessage: '系统账号使用本机官方 CLI 登录态，不支持通过 RT 覆盖',
       baseDir: this.baseDir,
       accounts: this.file.accounts,
       now: this.now,
@@ -493,7 +397,7 @@ export class AccountsManager {
 
   activate(id: string): AccountActionResult {
     this.syncFromDisk()
-    if (id !== SYSTEM_ACCOUNT_ID && !this.file.accounts.some((row) => row.id === id)) {
+    if (!this.file.accounts.some((row) => row.id === id)) {
       throw new Error('账号不存在或已删除')
     }
     this.file.activeAccountId = id
@@ -507,7 +411,6 @@ export class AccountsManager {
   }
 
   async remove(id: string): Promise<AccountActionResult> {
-    if (id === SYSTEM_ACCOUNT_ID) throw new Error('系统账号不可删除')
     this.syncFromDisk()
     const index = this.file.accounts.findIndex((row) => row.id === id)
     if (index < 0) throw new Error('账号不存在或已删除')
@@ -524,7 +427,11 @@ export class AccountsManager {
       })
     }
     const [removed] = this.file.accounts.splice(index, 1)
-    if (this.file.activeAccountId === id) this.file.activeAccountId = SYSTEM_ACCOUNT_ID
+    if (this.file.activeAccountId === id) {
+      const nextActive = this.file.accounts.find((row) => hasVerifiedIsolatedSignIn(row.dir)) ?? this.file.accounts[0]
+      if (nextActive) this.file.activeAccountId = nextActive.id
+      else delete this.file.activeAccountId
+    }
     this.persist()
     this.revisions.delete(id)
     if (cancelledOp) {
@@ -671,12 +578,7 @@ export class AccountsManager {
       return undefined
     }
 
-    if (target.kind === 'add') {
-      if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !hasIsolatedStoreFile(this.homeDir) && this.authDriver) {
-        await this.refreshSystemReady(true)
-        if (isStale()) return abortOrReturn()
-      }
-    } else {
+    if (target.kind === 'relogin') {
       this.syncFromDisk()
       if (!this.file.accounts.some((row) => row.id === target.id)) {
         return abortOrReturn('目标账号已删除，登录已取消')
@@ -707,7 +609,12 @@ export class AccountsManager {
         await removePathQuietly(target.home, this.log)
         return abortOrReturn('目标账号已删除，登录已取消')
       }
-      if (email) record.email = email
+      if (email) {
+        if (!record.alias || record.alias === record.email) {
+          record.alias = email
+        }
+        record.email = email
+      }
       this.persist()
     }
     this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
@@ -727,20 +634,18 @@ export class AccountsManager {
 
   private commitNewAccount(target: LoginTarget, dir: string, email: string | undefined): boolean {
     this.syncFromDisk()
+    const prevActiveId = this.activeRecordId()
+    const prevActive = prevActiveId ? this.file.accounts.find((row) => row.id === prevActiveId) : undefined
+    const activeReady = prevActive ? hasVerifiedIsolatedSignIn(prevActive.dir) : false
     const record: AccountRecord = {
       id: target.id,
-      alias: target.alias ?? `账号 ${this.file.accounts.length + 2}`,
+      alias: target.alias ?? email ?? `账号 ${this.file.accounts.length + 1}`,
       ...(email ? { email } : {}),
       dir,
       createdAt: this.now(),
     }
     this.file.accounts.push(record)
     this.knownIds.add(record.id)
-    const activeId = this.activeRecordId()
-    const activeReady =
-      activeId === SYSTEM_ACCOUNT_ID
-        ? this.isSystemReady()
-        : hasVerifiedIsolatedSignIn(this.file.accounts.find((row) => row.id === activeId)?.dir ?? '')
     if (!activeReady) this.file.activeAccountId = record.id
     this.persist()
     return !activeReady
@@ -807,26 +712,11 @@ export class AccountsManager {
     this.lastDiskSig = this.readDiskSig()
   }
 
-  private activeRecordId(): string {
+  private activeRecordId(): string | null {
     const id = this.file.activeAccountId
-    if (id && id !== SYSTEM_ACCOUNT_ID && this.file.accounts.some((row) => row.id === id)) return id
-    return SYSTEM_ACCOUNT_ID
-  }
-
-  private systemResolved(): ResolvedAccount {
-    return {
-      id: SYSTEM_ACCOUNT_ID,
-      alias: SYSTEM_ACCOUNT_ALIAS,
-      system: true,
-      home: this.homeDir,
-      revision: this.revisions.get(SYSTEM_ACCOUNT_ID) ?? 0,
-    }
-  }
-
-  private isSystemReady(): boolean {
-    if (this.systemProbeState === 'signed-in') return true
-    if (this.systemProbeState === 'signed-out') return false
-    return hasIsolatedStoreFile(this.homeDir)
+    if (id && this.file.accounts.some((row) => row.id === id)) return id
+    const fallback = this.file.accounts.find((row) => hasVerifiedIsolatedSignIn(row.dir)) ?? this.file.accounts[0]
+    return fallback?.id ?? null
   }
 
   private replaceAccountDir(staging: string, targetHome: string): Promise<void> {

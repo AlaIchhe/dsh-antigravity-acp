@@ -41,8 +41,7 @@ dsh plugin --profile <profile> revoke-version dsh-bundle-antigravity-acp@<插件
 
 | 数据 | 默认位置与行为 |
 | --- | --- |
-| 主账号（系统登录） | 使用运行 DSH 的系统用户已有的 `agy` 登录状态。插件中不能删除主账号。 |
-| 新增账号 | 每个账号使用 `~/.antigravity-acp-accounts/<id>` 下的独立环境。`agy acp --login` 负责授权换码；插件要求 CLI 将凭据保存在隔离目录，并验证隔离是否生效。 |
+| 托管账号 | 所有账号均独立保存在 `~/.antigravity-acp-accounts/<id>` 下的隔离环境，不复用宿主机 `~/.gemini` 的终端登录态。`agy acp --login` 负责授权换码；插件要求 CLI 将凭据保存在隔离目录，并验证隔离是否生效。未填写备注名时默认以账号邮箱作为标题。 |
 | 账号索引 | 位于 `~/.antigravity-acp-accounts/accounts.json`。可用 `AGY_ACP_ACCOUNTS_DIR` 为不同 profile 分别指定账号根目录。仅切换 `DSH_HOME` 不会切换此目录。 |
 | 会话映射 | `$DSH_HOME/cache/antigravity-acp/sessions.json` 将 DSH 对话关联到 ACP 会话。默认 `DSH_HOME` 为 `~/.dsh`。映射按最近更新时间裁剪，最多 500 条，保留期 30 天。它不是完整的历史备份。 |
 
