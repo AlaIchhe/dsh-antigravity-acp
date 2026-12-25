@@ -7,6 +7,7 @@ All notable changes to **Antigravity ACP for DeepSeek Harness** (`dsh-bundle-ant
 
 ## Recent Highlights
 
+- **v2.6.0 (2026-12-25)**: **Breaking**: remove primary system account login (`primary`) in favor of pure plugin-managed isolated accounts with email-as-default title and zero-account empty states; adapt Web Client to `dsh-provider-ui@1.4.0` (`Menu`/`EmptyState`/`Text`/`Notice.action`, optimistic settings, DSH 0.4 services, bilingual RPC & UI i18n); resolve all CodeQL alerts and stabilize cross-platform CI (Ubuntu, macOS, Windows).
 - **v2.5.2 (2026-12-24)**: Recognize `dsh-live-compact` checkpoints (`compact-checkpoint` / `spine-checkpoint` / `spine-fold`), harden long tool-continuation cold-replay byte budget elision, and sync `agy 1.6.4` contract baseline.
 - **v2.5.1 (2026-12-24)**: Fix permanent `AGY_SESSION_UNRECOVERABLE` after foreign-provider tool switchback and extend progressive PTC SDK `system` compaction to DSH `0.4.x`.
 - **v2.5.0 (2026-12-23)**: Non-breaking compatibility for DSH `0.4.0-alpha.1` while maintaining full DSH `0.3.x` support.

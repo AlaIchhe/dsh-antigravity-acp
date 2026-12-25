@@ -4,6 +4,24 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.6.0 · 2026-12-25（纯托管账号模型、适配 `dsh-provider-ui@1.4.0`、双语国际化与全平台 CI/安全加固）
+
+- **破坏性变更：彻底移除「主账号（系统登录）」，统一为纯插件托管账号模型**（[src/accounts/manager.ts](../src/accounts/manager.ts)、[src/shared/rpc-contract.ts](../src/shared/rpc-contract.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/remote/quota-store.ts](../src/remote/quota-store.ts)、[src/remote/service.ts](../src/remote/service.ts)）：
+  - **不再复用宿主机 `~/.gemini` 与系统钥匙串中的终端 `agy` 登录态**（不做旧版兼容）。此前仅靠终端 `agy acp --login` 登录、未在插件内添加账号的用户，升级后需前往 **设置 → Antigravity ACP → 账号** 重新登录或导入 Refresh Token。
+  - 移除 `SYSTEM_ACCOUNT_ID`、`AccountView.system` 及系统账号探测子进程（`listAccounts()` 改为零子进程即时返回）；`AccountsResult.activeAccountId` 支持 `string | null`，新增 `account-missing` 额度错误码与全链路 0 账号显式兜底（发起对话、读取额度、拉取模型、统计/维护存储均不启动多余 `agy` 进程）。
+  - **默认账号标题以邮箱为准**：未填写备注名时默认以登录/探测到的账号邮箱作为标题（仅在自定义备注与邮箱不同时并列显示副标题，重登换绑邮箱时自动同步默认标题）；删除当前活跃账号时自动切换至剩余可用账号，删空后干净回落至 0 账号空态。
+- **前端体验全面升级：适配 `dsh-provider-ui@1.4.0` 与 DSH 0.4 服务**（[src/client/index.tsx](../src/client/index.tsx)、[src/client/model-menu.tsx](../src/client/model-menu.tsx)、[src/client/settings/AccountsTab.tsx](../src/client/settings/AccountsTab.tsx)、[src/client/settings/ModelsTab.tsx](../src/client/settings/ModelsTab.tsx)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[src/client/quota-view.tsx](../src/client/quota-view.tsx)）：
+  - 引入 `useOptimisticSettings` 乐观即时设置保存、行内失败回滚重试、`ModelList` 骨架屏与仅看已启用筛选、移动端自适应紧凑额度药丸，以及 DSH 0.4 `pluginNavigation`（快捷跳转设置）与 `pluginChanges`（热重载期间暂停轮询）。
+  - 升级至 `dsh-provider-ui@^1.4.0`：模型选择器菜单全面改用 `MenuGroup`/`MenuItem`/`MenuRadioItem`/`MenuDivider` 原语（零手写内联样式与 SVG）；全客户端清除 `.dp2-*` 内部类名硬编码，改用公开 `Text`、`EmptyState`、`Notice.action` 与 `Button.loading`。
+  - 利用 v1.4.0 `.dp2-row` 原生弹性布局使新增账号备注名、导入 RT、提交回调均自动单行排布；补齐 CJK 安全的 `Enter` 快捷键提交；账号卡片合并「刷新额度」与套餐标签至顶栏更紧凑；修复「连接与高级」页「CLI 会话磁盘存储」标题重复及 0 账号存储态红色报错问题。
+- **双语国际化与工程化治理**（[locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json)、[src/client/i18n.ts](../src/client/i18n.ts)、[README.md](../README.md)、[README.zh-CN.md](../README.zh-CN.md)、[.github/workflows/ci.yml](../.github/workflows/ci.yml)）：
+  - 新增结构化 RPC `messageKey` / `messageParams` 契约与完整中英双语渲染（含 `en`/`zh` 词典键对齐单测）。
+  - 建立四端跨平台 CI 矩阵（Ubuntu Node 24/26、macOS Node 24、Windows Node 24）、CodeQL、Dependabot 与标签自动发布（npm `--provenance` + GitHub Release），并修复 Windows 路径/权限/CRLF 与 macOS OTel/清理测试竞态。
+- **安全与依赖升级**：
+  - 彻底清零全部 4 条 CodeQL Code Scanning 告警（[isolated-cli-settings.ts](../src/runtime/isolated-cli-settings.ts) 改为单 `FileHandle` 有界读取消除 TOCTOU、[account-refusal.ts](../src/runtime/account-refusal.ts) 单遍正则反转义等）。
+  - 升级运行时与工具链依赖（`undici@8.14.1`、`@deepseek-ai/schemastery@3.20.1`、`typescript@7.1.2`、`@types/node@26.6.12`、`@modelcontextprotocol/sdk@1.32.3`、`rolldown`、GitHub Actions `checkout@v7` / `setup-node@v7` / `codeql-action@v4`）。
+- **验证**：`npm run check`（`agy 1.6.4` 基线、`biome check`、`tsc 7.1.2` 双 tsconfig、`dist/client.js` 打包、28 套件 380 passed / 4 skipped）与 `CI=true npm run check` 全部通过；`node scripts/extract-release-notes.mjs v2.6.0` 提取正常。
+
 ## 2.5.2 · 2026-12-24（识别 `dsh-live-compact` 检查点、完善长工具续轮冷重放预算裁剪与同步 `agy 1.6.4` 基线）
 
 - **修复：识别 `dsh-live-compact` 检查点并防止复用误判 `AGY_SESSION_UNRECOVERABLE`（PR #41）**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：
