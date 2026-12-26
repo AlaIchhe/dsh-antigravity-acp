@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.7.0 · 2026-12-26（支持 cc-switch 网关账号与同步，修复无账号时模型列表静默为空的问题）
+
+- **导入网关账号**（[Issue #50](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/50)）：在 **设置 → Antigravity ACP → 账号 → 导入本机网关配置**，可将 cc-switch 写入 DSH 宿主机 `~/.gemini/config/config.json` 的 `gateway` 和 `models` 配置导入独立账号，无需 Google 登录或 Refresh Token。也可手动填写或粘贴 JSON。导入时核对官方 `agy` 识别的网关地址，不测试连通性或 API Key 有效性。额度由网关管理。
+- **同步与隔离**：从本机导入默认开启自动同步，可关闭或手动同步；手填或粘贴 JSON 默认关闭自动同步。新回合在复用会话前检查配置变更，不打断工具续轮。更新网关保留对话，防止过期同步覆盖新设置、宿主环境变量改写请求地址，以及不同账号或网关共用模型缓存。
+- **空账号提示**：未配置账号时明确提示 `AGY_NO_ACCOUNT`，模型页提供账号设置入口。中英文 README 已更正，不再将终端登录态描述为插件可直接复用的账号。
+- **验证**：本地 `npm run check`（30 个测试文件，401 项通过、4 项跳过）。在 Linux 使用真实 `agy 1.6.4` 验证网关导入、切换和模型刷新；双回环测试中，仅隔离账号指定的网关收到测试请求。
+
 ## 2.6.1 · 2026-12-25（清零 CodeQL `js/file-system-race` 安全告警）
 
 - **安全修复**：修复 [tests/acp-runtime.test.ts](../tests/acp-runtime.test.ts) 中 `managedAccount` 辅助函数先 `existsSync` 再 `writeFileSync` 触发的 CodeQL `js/file-system-race`（告警 #5），改为内核级原子独占创建（`writeFileSync(..., { flag: 'wx' })` 并忽略 `EEXIST`）。

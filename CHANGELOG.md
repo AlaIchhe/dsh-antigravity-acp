@@ -7,6 +7,7 @@ All notable changes to **Antigravity ACP for DeepSeek Harness** (`dsh-bundle-ant
 
 ## Recent Highlights
 
+- **v2.7.0 (2026-12-26)**: Import and sync isolated Enterprise LLM Gateway accounts from cc-switch, or enter settings manually. Isolate routing and model caches across accounts, guide users when no account is configured, and correct the login documentation ([#50](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/50)).
 - **v2.6.1 (2026-12-25)**: Resolve CodeQL `js/file-system-race` alert #5 in `tests/acp-runtime.test.ts` using atomic exclusive file creation (`flag: 'wx'`).
 - **v2.6.0 (2026-12-25)**: **Breaking**: remove primary system account login (`primary`) in favor of pure plugin-managed isolated accounts with email-as-default title and zero-account empty states; adapt Web Client to `dsh-provider-ui@1.4.0` (`Menu`/`EmptyState`/`Text`/`Notice.action`, optimistic settings, DSH 0.4 services, bilingual RPC & UI i18n); resolve all CodeQL alerts and stabilize cross-platform CI (Ubuntu, macOS, Windows).
 - **v2.5.2 (2026-12-24)**: Recognize `dsh-live-compact` checkpoints (`compact-checkpoint` / `spine-checkpoint` / `spine-fold`), harden long tool-continuation cold-replay byte budget elision, and sync `agy 1.6.4` contract baseline.
