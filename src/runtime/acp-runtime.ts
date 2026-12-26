@@ -50,8 +50,6 @@ export interface AcpRuntimeManagerOptions {
   subprocess: SubprocessRuntime
   readConfig: () => AntigravityHostConfig
   resolveAccount: () => ResolvedAccount | undefined
-  /** 解析活跃账号前的同步钩子（如自动同步本机网关 config.json，在安全边界触发不中断在途回合）。 */
-  beforeResolveAccount?: () => Promise<void>
   /** 插件缓存根目录（用于存放托管最小 CustomAgent 配置，绝不写入用户工作区）。 */
   cacheDir?: string
   /** 仅测试或显式关闭托管 CustomAgent 时设为 true。 */
@@ -171,13 +169,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
       throw LlmError.fromFailure({ message: 'Antigravity ACP 插件已卸载', code: AGY_LINK_ERROR.LINK_CLOSED })
     signal?.throwIfAborted()
 
-    if (this.#options.beforeResolveAccount) {
-      await this.#options.beforeResolveAccount().catch(() => undefined)
-      signal?.throwIfAborted()
-      if (this.#disposed)
-        throw LlmError.fromFailure({ message: 'Antigravity ACP 插件已卸载', code: AGY_LINK_ERROR.LINK_CLOSED })
-    }
-
+    // 账号同步由 adapter 在会话决策前完成。此处再次同步会让已捕获的 revision 与新链路错位。
     const account = this.#options.resolveAccount()
     if (!account) {
       throw LlmError.fromFailure({

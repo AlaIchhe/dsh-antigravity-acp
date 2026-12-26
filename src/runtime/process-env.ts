@@ -3,7 +3,7 @@
  *
  * - DSH subprocess 会合并 caller 传入的 env 到 scrubbed parent base 上，
  *   因此这里只白名单转发系统必需键，不透传 DSH_* 内部键；
- * - 隔离账号覆盖 HOME / ANTIGRAVITY_GEMINI_DIR / ANTIGRAVITY_APP_DATA_DIR / USERPROFILE 等变量（不碰 DBUS_SESSION_BUS_ADDRESS）；
+ * - 隔离账号覆盖 HOME / ANTIGRAVITY_GEMINI_DIR / ANTIGRAVITY_APP_DATA_DIR / USERPROFILE，并清除宿主网关与认证覆盖；
  * - 系统账号（未传 homeDir）显式下发 `undefined` 墓碑，防止宿主 shell 中残留的
  *   `ANTIGRAVITY_GEMINI_DIR` / `ANTIGRAVITY_APP_DATA_DIR` / `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` / `SSH_CONNECTION` 泄漏进子进程；
  * - 出网代理合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
@@ -34,6 +34,18 @@ const FORWARD_SYSTEM_KEYS = [
 ] as const
 
 const DEFAULT_OTEL_AUTH_HEADER = 'x-agy-otel-token'
+
+// agy 1.6.4：除 ParseEnvOverrides 的 AGY_LLM_GATEWAY_* 外，登录、后端选择和模型请求也会读取这些覆盖。
+const HOST_AUTH_OVERRIDES = new Set([
+  'AGY_ACP_ENABLE_GATEWAY_AUTH',
+  'AGY_ADC_AUTH',
+  'AGY_CDE_ENTERPRISE_AUTH',
+  'AGY_CDE_SEAMLESS_AUTH',
+  'CLOUD_CODE_URL',
+  'GOOGLE_GEMINI_BASE_URL',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+])
 
 /**
  * `agy 1.5.32+` 在 ACP `prepareTurnRequest` 中接入了 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（见 docs/claims.md #68）：
@@ -133,6 +145,12 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): NodeJS.P
 
   if (options.homeDir) {
     Object.assign(env, isolatedHomeEnv(options.homeDir, platform))
+    // DSH 会把 env 合并到宿主环境上；仅不转发仍会继承宿主地址，并可能把隔离密钥发往该地址。
+    // Windows 的 childEnv 按大写键名覆盖，POSIX 则精确匹配；undefined 必须是显式自有属性。
+    for (const key of Object.keys(parent)) {
+      const name = platform === 'win32' ? key.toUpperCase() : key
+      if (name.startsWith('AGY_LLM_GATEWAY_') || HOST_AUTH_OVERRIDES.has(name)) env[name] = undefined
+    }
   } else {
     // 系统账号显式下发 undefined 墓碑，防止父进程 shell 中的隔离/SSH 环境变量泄漏进受管子进程。
     env.ANTIGRAVITY_GEMINI_DIR = undefined

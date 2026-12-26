@@ -41,6 +41,7 @@ export interface CachedThoughtLevel {
 
 interface CatalogCacheFile {
   format: number
+  scope?: string
   models: CatalogModelEntry[]
   thoughtLevel?: CachedThoughtLevel
   modelThoughtLevels?: Record<string, CachedThoughtLevel>
@@ -187,6 +188,9 @@ function isStateEmpty(state: ModelCatalogState): boolean {
 export class CatalogStore {
   /** 单一按模型 ID 索引的状态仓库，消除多 Map 漂移。 */
   readonly #entries = new Map<string, ModelCatalogState>()
+  #scope: string | undefined
+  #scopeEpoch = 0
+  #account: { id: string; revision?: number } | undefined
   #thoughtLevel: ThoughtLevelSelector | undefined
   #imageSupported: boolean | undefined
   #cacheLoaded = false
@@ -204,6 +208,35 @@ export class CatalogStore {
 
   constructor(options: CatalogStoreOptions = {}) {
     this.#options = options
+  }
+
+  /** 账号切换、重登或网关配置变化时，不能将旧 ACP 目录、档位和上下文带入新账号。 */
+  selectAccount(
+    account: { id: string; revision?: number; authKind?: string; gatewayDigest?: string } | undefined,
+  ): void {
+    const scope = account ? JSON.stringify([account.id, account.authKind, account.gatewayDigest]) : 'none'
+    if (scope === this.#scope && account?.revision === this.#account?.revision) return
+    const relogin = scope === this.#scope
+    this.#scope = scope
+    this.#scopeEpoch++
+    this.#account = account ? { id: account.id, revision: account.revision } : undefined
+    this.clearCliModels()
+    this.#entries.clear()
+    this.#thoughtLevel = undefined
+    this.#imageSupported = undefined
+    this.#catalogShrinkDetected = false
+    this.#hasDiskCache = false
+    this.#cacheLoading = undefined
+    this.#cacheLoaded = !account || relogin
+    this.#cliRefreshRequested = relogin
+  }
+
+  /** 已退位的链路可以完成在途回合，但不能将旧目录重新写回。 */
+  acceptsAccount(account: { id: string; revision?: number } | undefined): boolean {
+    return (
+      this.#scope === undefined ||
+      (!!account && account.id === this.#account?.id && account.revision === this.#account.revision)
+    )
   }
 
   get imageSupported(): boolean | undefined {
@@ -778,11 +811,13 @@ export class CatalogStore {
 
   async #ensureCacheLoaded(): Promise<void> {
     if (this.#cacheLoaded || !this.#options.cacheDir) return
+    const epoch = this.#scopeEpoch
     this.#cacheLoading ??= (async () => {
       try {
         const raw = await readFile(join(this.#options.cacheDir!, CATALOG_FILE), 'utf8')
+        if (epoch !== this.#scopeEpoch) return
         const parsed = JSON.parse(raw) as Partial<CatalogCacheFile>
-        if (parsed.format !== CATALOG_CACHE_FORMAT) return
+        if (parsed.format !== CATALOG_CACHE_FORMAT || parsed.scope !== this.#scope) return
         if (Array.isArray(parsed.models)) {
           if (parsed.models.length > 0) this.#hasDiskCache = true
           for (const row of parsed.models) {
@@ -874,7 +909,7 @@ export class CatalogStore {
       } catch {
         // 缓存缺失或损坏静默忽略。
       } finally {
-        this.#cacheLoaded = true
+        if (epoch === this.#scopeEpoch) this.#cacheLoaded = true
       }
     })()
     await this.#cacheLoading
@@ -882,10 +917,12 @@ export class CatalogStore {
 
   #enqueueSave(): void {
     if (!this.#options.cacheDir) return
+    const epoch = this.#scopeEpoch
     this.#writes = this.#writes
       .then(async () => {
+        if (epoch !== this.#scopeEpoch) return
         await this.#ensureCacheLoaded()
-        await this.#saveCache()
+        if (epoch === this.#scopeEpoch) await this.#saveCache()
       })
       .catch(() => {
         // 缓存写失败不影响正常对话。
@@ -911,6 +948,7 @@ export class CatalogStore {
     }
     const payload: CatalogCacheFile = {
       format: CATALOG_CACHE_FORMAT,
+      ...(this.#scope === undefined ? {} : { scope: this.#scope }),
       models,
       ...(this.#thoughtLevel ? { thoughtLevel: serializeThoughtLevel(this.#thoughtLevel) } : {}),
       ...(Object.keys(modelThoughtLevels).length > 0 ? { modelThoughtLevels } : {}),

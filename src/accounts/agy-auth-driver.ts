@@ -19,7 +19,7 @@ import { emailFromAgyLog, ensureAccountSubdirs, isolationArgsForAccount } from '
 
 const OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s"'<>]+/
 const LOGIN_STATUS_EMAIL_RE = /Signed in as\s+([^\s()]+@[^\s()]*[^\s().])/i
-const LOGIN_STATUS_GATEWAY_RE = /Signed in via Enterprise LLM Gateway\s*\((https?:\/\/[^\s)]+)\)/i
+const LOGIN_STATUS_GATEWAY_RE = /^Signed in via Enterprise LLM Gateway\s*\((https?:\/\/[^\r\n]+)\)\.?\s*$/im
 /**
  * `agy login --status`（`auth.CheckCLILoginStatus`）明确表明未登录或本地凭据已确定失效/吊销的输出。
  * 与网络/代理瞬时故障（如 `could not verify saved credentials: ... EOF`）严格区分：

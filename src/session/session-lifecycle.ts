@@ -582,6 +582,7 @@ export class SessionLifecycleService {
         }
 
         const configOptions = await this.#syncOpenedSession({
+          account,
           link,
           sessionId,
           response: session,
@@ -690,6 +691,7 @@ export class SessionLifecycleService {
         }
 
         const configOptions = await this.#syncOpenedSession({
+          account,
           link,
           sessionId: entry.sessionId,
           response,
@@ -866,6 +868,7 @@ export class SessionLifecycleService {
         }
 
         const configOptions = await this.#syncOpenedSession({
+          account,
           link,
           sessionId: forkedSessionId,
           response,
@@ -999,6 +1002,7 @@ export class SessionLifecycleService {
         }
 
         const configOptions = await this.#syncOpenedSession({
+          account,
           link,
           sessionId: forkedSessionId,
           response,
@@ -1081,6 +1085,7 @@ export class SessionLifecycleService {
   }
 
   async #syncOpenedSession(input: {
+    account: LifecycleAccountRef | undefined
     link: AgentLink
     sessionId: string
     response: OpenedSessionPayload
@@ -1088,8 +1093,10 @@ export class SessionLifecycleService {
     authoritative: boolean
   }): Promise<readonly SessionConfigOption[] | undefined> {
     const { link, sessionId, response, options, authoritative } = input
-    this.#options.catalog.observeConfigOptions(response.configOptions, { authoritative })
-    this.#options.catalog.observeAvailableModels(response)
+    if (this.#options.catalog.acceptsAccount(input.account)) {
+      this.#options.catalog.observeConfigOptions(response.configOptions, { authoritative })
+      this.#options.catalog.observeAvailableModels(response)
+    }
     const drifted = this.#options.coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
     if (authoritative && drifted > 0) {
       this.#options.log?.warn(
@@ -1107,7 +1114,9 @@ export class SessionLifecycleService {
     })
     this.clearModelRecoveryCooldown(options.model, this.#options.resolveAccount?.())
     this.clearUpstreamUnavailableCooldown(this.#options.resolveAccount?.())
-    if (updated) this.#options.catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+    if (updated && this.#options.catalog.acceptsAccount(input.account)) {
+      this.#options.catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+    }
     await enforceDefaultAgentMode({
       link,
       sessionId,

@@ -217,6 +217,8 @@ describe('真实契约机械门禁（Contract Gate）', () => {
         otel: { endpoint: 'http://127.0.0.1:4318', token: 'tok' },
       })
       const isolatedEnv = buildSubprocessEnv({
+        // 只核验插件主动构造的键；宿主动态覆盖的删除墓碑由 gateway-env 单测覆盖。
+        parent: {},
         homeDir: '/tmp/isolated-home',
         forceFileTokenStorage: true,
         disableAutoUpdate: true,

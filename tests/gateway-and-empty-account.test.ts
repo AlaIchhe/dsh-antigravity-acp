@@ -180,6 +180,128 @@ describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-acco
     })
   })
 
+  it('rejects OAuth and mismatched effective gateway routes on both import and auto-sync', async () => {
+    const hostHomeDir = makeTempDir('dsh-gw-probe-host-')
+    const baseDir = makeTempDir('dsh-gw-probe-')
+    const probe = vi.fn(makeStubAuthDriver().probeAccountStatus)
+    const manager = new AccountsManager({
+      baseDir,
+      hostHomeDir,
+      authDriver: makeStubAuthDriver({ probeAccountStatus: probe }),
+    })
+    writeHostConfig(hostHomeDir, { gateway: { enabled: true, url: 'https://a.invalid/v1' } })
+    probe.mockResolvedValueOnce({ signedIn: true, authKind: 'oauth' })
+    await expect(manager.importGatewayConfig({ source: 'host' })).rejects.toThrow(/未识别/)
+    probe.mockResolvedValueOnce({ signedIn: true, authKind: 'gateway', gatewayUrl: 'https://a.invalid/v2' })
+    await expect(manager.importGatewayConfig({ source: 'host' })).rejects.toThrow(/未识别/)
+    expect(manager.snapshot().accounts).toHaveLength(0)
+    await manager.importGatewayConfig({ source: 'host' })
+    const initial = manager.active()!
+    writeHostConfig(hostHomeDir, { gateway: { enabled: true, url: 'https://b.invalid' } }, 5)
+    probe.mockResolvedValueOnce({ signedIn: true, authKind: 'gateway', gatewayUrl: 'https://unrelated.invalid' })
+    expect(await manager.syncHostGatewayIfNeeded()).toEqual({ synced: false })
+    expect(manager.active()).toEqual(initial)
+    expect((await manager.syncHostGatewayIfNeeded()).synced).toBe(true)
+    await manager.dispose()
+  })
+
+  it('never replaces an existing directory across gateway and OAuth authentication kinds', async () => {
+    const baseDir = makeTempDir('dsh-gw-guard-')
+    const hostHomeDir = makeTempDir('dsh-gw-guard-host-')
+    writeHostConfig(hostHomeDir, { gateway: { enabled: true, url: 'https://host.invalid' } })
+    const dir = join(baseDir, 'oauth')
+    const conversations = join(dir, '.gemini', 'antigravity-cli', 'conversations')
+    mkdirSync(conversations, { recursive: true })
+    const history = join(conversations, 'keep.db')
+    writeFileSync(history, 'history')
+    writeFileSync(join(baseDir, 'accounts.json'), JSON.stringify({ version: 1, accounts: [{ id: 'oauth', dir }] }))
+    const manager = new AccountsManager({ baseDir, hostHomeDir, authDriver: makeStubAuthDriver() })
+    await expect(manager.syncHostGateway('oauth')).rejects.toThrow(/认证类型/)
+    await expect(manager.importGatewayConfig({ source: 'host', mode: 'relogin', id: 'oauth' })).rejects.toThrow(
+      /认证类型/,
+    )
+    expect(readFileSync(history, 'utf8')).toBe('history')
+    expect(manager.resolve('oauth')?.authKind).toBe('oauth')
+    const { snapshot } = await manager.importGatewayConfig({ source: 'host' })
+    const id = snapshot.accounts.find((row) => row.authKind === 'gateway')!.id
+    await expect(manager.startLogin({ mode: 'relogin', id })).rejects.toThrow(/认证类型/)
+    await expect(manager.importRefreshToken({ mode: 'relogin', id, refreshToken: 'dummy-only' })).rejects.toThrow(
+      /认证类型/,
+    )
+    expect(manager.resolve(id)?.gatewayHost).toBe('host.invalid')
+    await manager.dispose()
+  })
+
+  it('binds the cached stat signature to the config actually probed, including changes during auto-sync', async () => {
+    const hostHomeDir = makeTempDir('dsh-gw-change-host-')
+    const baseDir = makeTempDir('dsh-gw-change-')
+    const change = (name: string, offset: number) =>
+      writeHostConfig(hostHomeDir, { gateway: { enabled: true, url: `https://${name}.invalid` } }, offset)
+    change('one', 0)
+    const driver = makeStubAuthDriver()
+    const probe = vi.fn(driver.probeAccountStatus)
+    const manager = new AccountsManager({
+      baseDir,
+      hostHomeDir,
+      authDriver: makeStubAuthDriver({ probeAccountStatus: probe }),
+    })
+    probe.mockImplementationOnce(async (opts) => {
+      change('two', 5)
+      return driver.probeAccountStatus(opts)
+    })
+    await manager.importGatewayConfig({ source: 'host' })
+    expect(manager.active()?.gatewayHost).toBe('one.invalid')
+    probe.mockImplementationOnce(async (opts) => {
+      change('three', 10)
+      return driver.probeAccountStatus(opts)
+    })
+    expect((await manager.syncHostGatewayIfNeeded()).synced).toBe(false)
+    expect(manager.active()?.gatewayHost).toBe('one.invalid')
+    expect((await manager.syncHostGatewayIfNeeded()).synced).toBe(true)
+    expect(manager.active()?.gatewayHost).toBe('three.invalid')
+    expect(probe).toHaveBeenCalledTimes(3)
+    await manager.dispose()
+  })
+
+  it.each(['disable', 'edit', 'remove'])('invalidates an uncooperative in-flight sync on %s', async (action) => {
+    const baseDir = makeTempDir('dsh-gw-race-')
+    const hostHomeDir = makeTempDir('dsh-gw-race-host-')
+    const driver = makeStubAuthDriver()
+    const probe = vi.fn(driver.probeAccountStatus)
+    const manager = new AccountsManager({
+      baseDir,
+      hostHomeDir,
+      authDriver: makeStubAuthDriver({ probeAccountStatus: probe }),
+    })
+    writeHostConfig(hostHomeDir, { gateway: { enabled: true, url: 'https://first.invalid' } })
+    await manager.importGatewayConfig({ source: 'host' })
+    const { id, dir } = manager.active()!
+    writeHostConfig(hostHomeDir, { gateway: { enabled: true, url: 'https://stale.invalid' } }, 5)
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    probe.mockImplementationOnce(async (opts) => {
+      started.resolve()
+      await release.promise
+      return driver.probeAccountStatus(opts)
+    })
+    const inflight = manager.syncHostGatewayIfNeeded()
+    await started.promise
+    if (action === 'disable') await manager.setAutoSyncHostConfig(id, false)
+    if (action === 'edit')
+      await manager.importGatewayConfig({ mode: 'relogin', id, source: 'manual', url: 'https://manual.invalid' })
+    if (action === 'remove') await manager.remove(id)
+    release.resolve()
+    expect(await inflight).toEqual({ synced: false })
+    if (action === 'disable')
+      expect(manager.active()).toMatchObject({ gatewayHost: 'first.invalid', autoSyncHostConfig: false })
+    if (action === 'edit') {
+      expect(await manager.syncHostGatewayIfNeeded()).toEqual({ synced: false })
+      expect(manager.active()).toMatchObject({ gatewayHost: 'manual.invalid', autoSyncHostConfig: false })
+    }
+    if (action === 'remove') expect(existsSync(dir)).toBe(false)
+    await manager.dispose()
+  })
+
   it('AccountsManager supports host import, manual/JSON import, manual sync, and fail-closed auto-sync while preserving conversations', async () => {
     const baseDir = makeTempDir('dsh-gw-mgr-')
     const hostHome = makeTempDir('dsh-gw-host-')
@@ -614,7 +736,7 @@ describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-acco
       writeHostConfig(hostHome, {
         gateway: {
           enabled: true,
-          url: 'https://gateway.example.invalid',
+          url: 'https://gateway.example.invalid/v1/org(test)/?region=local',
           apiKey: 'sk-zero-token-check',
           wireProtocol: 'genai',
         },
@@ -632,6 +754,22 @@ describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-acco
       const cliRun = createSubprocessCliRun(realSubprocess, () => undefined)
       const models = await fetchAgyModels(cliRun, cliPath, active.dir)
       expect(models.some((m) => m.id === 'gemini-4-helium')).toBe(true)
+
+      writeHostConfig(
+        hostHome,
+        {
+          gateway: { enabled: true, url: 'https://second.example.invalid', wireProtocol: 'genai' },
+          models: { defaultModelId: 'gateway-after-switch' },
+        },
+        5,
+      )
+      expect((await manager.syncHostGatewayIfNeeded()).synced).toBe(true)
+      const switched = manager.active()!
+      expect(switched.gatewayHost).toBe('second.example.invalid')
+      expect(switched.gatewayDigest).not.toBe(active.gatewayDigest)
+      const nextModels = await fetchAgyModels(cliRun, cliPath, switched.dir)
+      expect(nextModels.map((m) => m.id)).toContain('gateway-after-switch')
+      expect(nextModels.map((m) => m.id)).not.toContain('gemini-4-helium')
 
       const usage = await fetchAgyUsage(cliRun, cliPath, active.dir)
       expect(usage.status).toBe('error')

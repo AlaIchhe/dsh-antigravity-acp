@@ -53,6 +53,68 @@ function makeConfigOptions(
 }
 
 describe('CatalogStore unified single-Map architecture', () => {
+  it('keeps ACP, CLI and disk metadata scoped by account and gateway configuration across restarts', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-scope-'))
+    tempDirs.push(cacheDir)
+    const original = { id: 'a', authKind: 'gateway', revision: 1, gatewayDigest: 'one' }
+    const changed = { ...original, revision: 2, gatewayDigest: 'two' }
+    let calls = 0
+    const options = {
+      cacheDir,
+      loadCliModels: async () => {
+        calls++
+        return [{ id: 'new', name: 'New' }]
+      },
+    }
+    const store = new CatalogStore(options)
+    store.selectAccount(original)
+    store.observeConfigOptions(
+      makeConfigOptions('old', [{ value: 'old', name: 'Old' }], { currentValue: 'high', values: ['high'] }),
+    )
+    store.noteContextWindow('old', 123)
+    await store.flush()
+    const restored = new CatalogStore(options)
+    restored.selectAccount({ ...original, revision: 0 })
+    expect((await restored.listVisibleModels()).map((m) => m.id)).toEqual(['old'])
+    expect(calls).toBe(0)
+    store.selectAccount(changed)
+    expect(store.acceptsAccount(original)).toBe(false)
+    expect(store.acceptsAccount(changed)).toBe(true)
+    expect((await store.listVisibleModels()).map((m) => m.id)).toEqual(['new'])
+    const model = await store.resolveModel('antigravity-acp', 'old')
+    expect(model.reasoning).toBeUndefined()
+    expect(model.context?.contextWindow).not.toBe(123)
+    for (const account of [changed, { ...original, id: 'b' }]) {
+      const cold = new CatalogStore(options)
+      cold.selectAccount(account)
+      expect((await cold.listVisibleModels()).map((m) => m.id)).toEqual(['new'])
+    }
+    expect(calls).toBe(3)
+  })
+
+  it('discards an old in-flight CLI response and queued ACP save on gateway switch', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-race-'))
+    tempDirs.push(cacheDir)
+    const old = Promise.withResolvers<Array<{ id: string; name: string }>>()
+    let calls = 0
+    const store = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => (++calls === 1 ? old.promise : [{ id: 'new', name: 'New' }]),
+    })
+    store.selectAccount({ id: 'old' })
+    const pending = store.refreshCliModels()
+    store.observeAvailableModels({ availableModels: [{ modelId: 'old-acp' }] })
+    store.selectAccount({ id: 'new' })
+    await store.refreshCliModels()
+    old.resolve([{ id: 'old-cli', name: 'Old' }])
+    await pending
+    await store.flush()
+    expect((await store.listAllModels()).map((m) => m.id)).toEqual(['new'])
+    const reloaded = new CatalogStore({ cacheDir })
+    reloaded.selectAccount({ id: 'new' })
+    expect(await reloaded.listAllModels()).toEqual([])
+  })
+
   it('merges ACP + CLI models, isolates per-model thought levels, respects hiddenModels, and caps contextWindow', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
     tempDirs.push(cacheDir)

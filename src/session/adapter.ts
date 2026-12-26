@@ -63,7 +63,9 @@ export interface AntigravityAdapterOptions {
   /** 是否在 `session/new` / `resume` / `fork` 后校验 MCP 桥已收到 `tools/list`；默认对真实 `AgentLink` 开启。 */
   verifyMcpPreload?: boolean
   resolveAccount?: () => AdapterAccountRef | undefined
-  /** `listModels` 前的同步钩子（例如自动同步已开启跟随的本机网关配置）。 */
+  /** 在新回合、目录发现及冷探测读取账号前同步；不打断同一 prompt 的工具续轮。 */
+  beforeResolveAccount?: () => Promise<void>
+  /** 兼容仅在 `listModels` 前同步的旧调用方。 */
   beforeListModels?: () => Promise<void>
   /**
    * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
@@ -188,6 +190,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       lifecycle: this.#lifecycle,
       usageMemory: this.#usageMemory,
       readSettings: options.readSettings,
+      beforeResolveAccount: options.beforeResolveAccount ? (signal) => this.#syncAccount(signal) : undefined,
       resolveAccount: options.resolveAccount,
       isSeededSession: options.isSeededSession,
       probeQuotaAllowance: options.probeQuotaAllowance,
@@ -222,8 +225,25 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     return { id: provider, name: 'Antigravity (ACP)' }
   }
 
+  async #syncAccount(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal)
+    if (!this.#disposed && this.#options.beforeResolveAccount) {
+      // 单个等待方取消不应中止其他回合共用的同步任务；同步失败则继续使用已验证的隔离配置。
+      await withAbort(
+        this.#options.beforeResolveAccount().catch(() => undefined),
+        signal,
+      )
+      throwIfAborted(signal)
+    }
+    if (this.#disposed) {
+      throw LlmError.fromFailure({ message: 'Antigravity ACP adapter 已卸载', code: 'AGY_LINK_CLOSED' })
+    }
+  }
+
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    if (this.#options.beforeListModels) {
+    if (this.#options.beforeResolveAccount) {
+      await this.#syncAccount()
+    } else if (this.#options.beforeListModels) {
       await this.#options.beforeListModels().catch(() => undefined)
     }
     if (this.#options.resolveAccount && !this.#options.resolveAccount()) {
@@ -241,6 +261,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
     if ((this.#options.canReadImages?.() ?? false) && this.#catalog.imageSupported === undefined) {
+      if (this.#options.beforeResolveAccount) await this.#syncAccount(signal)
       const link = await this.#options.getLink(this.#handlers, signal)
       this.#observeLink(link)
       this.#registry.notifyIdleIfUnused(link)
@@ -260,9 +281,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
 
   /** 显式拉取 ACP 模型目录（不发任何聊天 prompt）。 */
   async discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
-    if (this.#disposed)
-      throw LlmError.fromFailure({ message: 'Antigravity ACP adapter 已卸载', code: 'AGY_LINK_CLOSED' })
-    throwIfAborted(signal)
+    await this.#syncAccount(signal)
     const account = this.#options.resolveAccount?.()
     const accountKey = `${account?.id ?? ''}:${account?.revision ?? 0}`
     let inflight = this.#discoverInflight?.accountKey === accountKey ? this.#discoverInflight : undefined
@@ -316,7 +335,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       )
       const latestAccount = this.#options.resolveAccount?.()
       const latestAccountKey = `${latestAccount?.id ?? ''}:${latestAccount?.revision ?? 0}`
-      const sameAccount = latestAccountKey === accountKey
+      const sameAccount = latestAccountKey === accountKey && this.#catalog.acceptsAccount(account)
       if (sameAccount) this.#lifecycle.observeSessionTier(session._meta, account)
       try {
         if (!sameAccount || signal.aborted || this.#disposed) {
@@ -434,7 +453,11 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       return
     }
     if (notification.update.sessionUpdate === 'config_option_update') {
-      this.#catalog.observeConfigOptions(notification.update.configOptions, { authoritative: false })
+      const live = this.#coordinator.findBySessionId(notification.sessionId)
+      const account = live?.accountId ? { id: live.accountId, revision: live.accountRevision } : undefined
+      if (this.#catalog.acceptsAccount(account)) {
+        this.#catalog.observeConfigOptions(notification.update.configOptions, { authoritative: false })
+      }
     }
   }
 

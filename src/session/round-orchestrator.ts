@@ -64,6 +64,7 @@ export interface RoundOrchestratorDeps {
     bridgeParkSettleMs?: number
     enableNativeImageGeneration?: boolean
   }
+  readonly beforeResolveAccount?: (signal?: AbortSignal) => Promise<void>
   readonly resolveAccount?: () => LifecycleAccountRef | undefined
   /**
    * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
@@ -168,7 +169,6 @@ export class RoundOrchestrator {
     releaseTurnLink: () => void,
   ): AsyncGenerator<StreamChunk> {
     const settings = this.#deps.readSettings()
-    const account = this.#deps.resolveAccount?.()
     const sessionCwd = this.#resolveSessionCwd(options.sessionId)
     const chatKey = reusableSessionKey(options)
     const bridgeOwner = chatKey ?? lockKey
@@ -197,6 +197,10 @@ export class RoundOrchestrator {
         await withAbort(pendingCancel.promise, options.signal, 'Antigravity ACP 请求在等待上轮取消确认时被取消')
       }
     }
+
+    // 热会话可直接复用 live.link，不一定会走 getLink。先同步，再为复用决策和新会话注册取同一份账号快照。
+    if (this.#deps.beforeResolveAccount) await this.#deps.beforeResolveAccount(options.signal)
+    const account = this.#deps.resolveAccount?.()
 
     let live: LiveSession | undefined
     let reused = false
@@ -267,7 +271,9 @@ export class RoundOrchestrator {
             if (updated) {
               configChanged = true
               liveRef.configOptions = updated
-              this.#deps.catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+              if (this.#deps.catalog.acceptsAccount(account)) {
+                this.#deps.catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+              }
             }
             this.#deps.lifecycle.clearModelRecoveryCooldown(options.model, account)
             this.#deps.coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
@@ -545,10 +551,14 @@ export class RoundOrchestrator {
       },
       onConfigOptions: (opts) => {
         if (live) live.configOptions = opts
-        this.#deps.catalog.observeConfigOptions(opts, { authoritative: false, modelId: options.model })
+        if (this.#deps.catalog.acceptsAccount(account)) {
+          this.#deps.catalog.observeConfigOptions(opts, { authoritative: false, modelId: options.model })
+        }
       },
       onUsageUpdate: (size) => {
-        if (typeof size === 'number' && size > 0) this.#deps.catalog.noteContextWindow(options.model, size)
+        if (typeof size === 'number' && size > 0 && this.#deps.catalog.acceptsAccount(account)) {
+          this.#deps.catalog.noteContextWindow(options.model, size)
+        }
       },
       onPromptSettled: (settledTurn, response) => {
         this.#deps.registry.resolvePendingCancel(settledTurn)

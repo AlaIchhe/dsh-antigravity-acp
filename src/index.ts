@@ -102,7 +102,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       await runtimeRef?.retireForAccount(accountId).catch(() => undefined)
     },
     onChange: () => {
-      catalogRef?.clearCliModels()
+      catalogRef?.selectAccount(accounts.active())
       notifyCatalogChanged()
       void runtimeRef?.retireIfAccountChanged().catch(() => undefined)
     },
@@ -118,7 +118,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     loadCliModels: async (_force, signal) => {
       const cliPath = findCli()
       if (!cliPath) return []
-      await accounts.syncHostGatewayIfNeeded().catch(() => undefined)
       const account = accounts.active()
       if (!account) return []
       return fetchAgyModels(cliRun, cliPath, account.dir, signal)
@@ -127,6 +126,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     log,
   })
   catalogRef = catalog
+  catalog.selectAccount(accounts.active())
+  const beforeResolveAccount = async (): Promise<void> => {
+    await accounts.syncHostGatewayIfNeeded()
+    catalog.selectAccount(accounts.active())
+  }
 
   const sessionStore = createFileSessionStore(cacheDir, () => {
     log.warn('antigravity-acp: 会话映射读写失败（恢复能力已降级）')
@@ -136,9 +140,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     subprocess: ctx.subprocess,
     readConfig: () => config,
     resolveAccount: () => accounts.active(),
-    beforeResolveAccount: async () => {
-      await accounts.syncHostGatewayIfNeeded()
-    },
     cacheDir,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
     resolveOtelConfig: () => adapterRef?.ensureOtelConfig() ?? Promise.resolve(undefined),
@@ -159,9 +160,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     recycleLink: (link) => runtime.recycle(link),
     retireLink: (link) => runtime.retireLink(link),
     resolveAccount: () => accounts.active(),
-    beforeListModels: async () => {
-      await accounts.syncHostGatewayIfNeeded()
-    },
+    beforeResolveAccount,
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)
     },
@@ -291,7 +290,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     },
     listModels: async (force) => {
       try {
-        await accounts.syncHostGatewayIfNeeded().catch(() => undefined)
+        await beforeResolveAccount()
         const activeAccount = accounts.active()
         if (!activeAccount) {
           return {

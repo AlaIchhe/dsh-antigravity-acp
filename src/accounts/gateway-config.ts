@@ -10,7 +10,7 @@
  * - 对外摘要（`GatewayConfigSummary`）绝不包含 `apiKey`、`headers` 值或 URL 凭据/查询串。
  */
 import { createHash } from 'node:crypto'
-import { lstatSync, readFileSync, statSync } from 'node:fs'
+import { lstatSync, readFileSync, type Stats, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isRecord } from '../core/guards.js'
 import { userConfigPathOf } from '../runtime/agy-paths.js'
@@ -43,6 +43,7 @@ export interface ParsedGatewayConfig {
 
 export interface HostGatewayConfigSnapshot extends ParsedGatewayConfig {
   readonly configPath: string
+  readonly statSig: string
 }
 
 export interface ManualGatewayConfigInput {
@@ -253,13 +254,17 @@ export function hostUserConfigPath(hostHomeDir?: string): string {
   return userConfigPathOf(hostHomeDir ?? homedir())
 }
 
+function statSignature(stat: Stats): string {
+  return `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`
+}
+
 /** 读取宿主机 `~/.gemini/config/config.json` 文件 stat 签名，用于自动同步零解析快路径。 */
 export function readHostGatewayConfigStatSig(hostHomeDir?: string): string {
   const filePath = hostUserConfigPath(hostHomeDir)
   try {
     const stat = statSync(filePath)
     if (!stat.isFile()) return 'NOT_FILE'
-    return `${stat.ino}:${stat.mtimeMs}:${stat.size}`
+    return statSignature(stat)
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ? 'ENOENT' : 'ERR'
   }
@@ -274,9 +279,11 @@ export function readHostGatewayConfig(hostHomeDir?: string): HostGatewayConfigSn
   try {
     const stat = statSync(configPath)
     if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CONFIG_FILE_BYTES) return undefined
+    const statSig = statSignature(stat)
     const raw = JSON.parse(readFileSync(configPath, 'utf8')) as unknown
+    if (readHostGatewayConfigStatSig(hostHomeDir) !== statSig) return undefined
     const parsed = parseAndValidateGatewayConfig(raw)
-    return { ...parsed, configPath }
+    return { ...parsed, configPath, statSig }
   } catch {
     return undefined
   }

@@ -49,7 +49,12 @@ import {
 } from '../src/session/transcript.js'
 import { AGY_TURN_ERROR, describeUpstreamErrorNotice, PromptTurn } from '../src/session/turn-runner.js'
 import { TurnUsageAccounting } from '../src/session/usage-accounting.js'
-import { configOptionsFor, type GenerateOptions } from './helpers/session-fixtures.js'
+import {
+  collectAdapterStream,
+  configOptionsFor,
+  createMockAgentLink,
+  type GenerateOptions,
+} from './helpers/session-fixtures.js'
 import { parsePromptTranscript } from './helpers/transcript-parser.js'
 
 const dirs: string[] = []
@@ -650,11 +655,154 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
     }
   })
 
-  it('keeps inFlight through a later continuation until that step advances', async () => {
+  it('Issue #50: syncs before hot reuse and registers the new gateway revision only once', async () => {
+    const catalog = new CatalogStore()
+    const source = { provider: 'antigravity-acp', model: 'gemini-4-neon' }
+    const messages: RequestMessage[] = []
+    const opened: number[] = []
+    let hostRevision = 1
+    let revision = 0
+    let checks = 0
+    const account = () => ({ id: 'gw', revision, authKind: 'gateway' as const })
+    const adapter = new AntigravityAcpAdapter({
+      catalog,
+      beforeResolveAccount: async () => {
+        await Promise.resolve()
+        checks++
+        revision = hostRevision
+        catalog.selectAccount(account())
+      },
+      resolveAccount: account,
+      getLink: async (handlers) => {
+        const linkRevision = revision
+        opened.push(linkRevision)
+        return createMockAgentLink({
+          newSession: async () => ({
+            sessionId: `gateway-${linkRevision}`,
+            configOptions: configOptionsFor(source.model, 'medium'),
+          }),
+          prompt: async ({ sessionId }: { sessionId: string }) => {
+            handlers.onSessionUpdate?.({
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `v${linkRevision}` } },
+            })
+            return { stopReason: 'end_turn' }
+          },
+        })
+      },
+      recycleLink: async () => undefined,
+      readSettings: () => ({}),
+    })
+    const ask = async (text: string) => {
+      messages.push(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      const reply = await collectAdapterStream(adapter, {
+        ...source,
+        sessionId: 'gateway-hot' as GenerateOptions['sessionId'],
+        messages: [...messages],
+      })
+      messages.push(createAssistantMessage({ source, content: reply.blocks }))
+      return reply.text
+    }
+    try {
+      expect(await ask('first')).toBe('v1')
+      expect(await ask('reuse')).toBe('v1')
+      hostRevision = 2
+      expect(await ask('switch')).toBe('v2')
+      expect(await ask('reuse after switch')).toBe('v2')
+      expect(opened).toEqual([1, 2])
+      expect(checks).toBe(4)
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('Issue #50: takes cold image and discovery probes after syncing the gateway', async () => {
+    const catalog = new CatalogStore()
+    const model = 'gemini-4-neon'
+    const calls: string[] = []
+    let revision = 0
+    const adapter = new AntigravityAcpAdapter({
+      catalog,
+      beforeResolveAccount: async () => {
+        revision++
+        catalog.selectAccount({ id: 'gw', revision })
+        calls.push(`sync-${revision}`)
+      },
+      resolveAccount: () => ({ id: 'gw', revision }),
+      canReadImages: () => true,
+      getLink: async () => {
+        calls.push(`link-${revision}`)
+        return createMockAgentLink()
+      },
+      recycleLink: async () => undefined,
+      readSettings: () => ({}),
+    })
+    try {
+      await adapter.prepareCall('antigravity-acp', model)
+      const models = await adapter.discoverModels()
+      expect(calls).toEqual(['sync-1', 'link-1', 'sync-2', 'link-2'])
+      expect(models.some((entry) => entry.id === model)).toBe(true)
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('Issue #50: rejects catalog updates from retired gateway sessions during and after the prompt', async () => {
+    const catalog = new CatalogStore()
+    const model = 'gemini-4-neon'
+    const account = { id: 'gw', revision: 1 }
+    catalog.selectAccount(account)
+    let handlers!: AgentLinkHandlers
+    const staleConfig = (sessionId: string) => {
+      handlers.onSessionUpdate?.({
+        sessionId,
+        update: { sessionUpdate: 'config_option_update', configOptions: configOptionsFor(model, 'medium') },
+      })
+    }
+    const adapter = new AntigravityAcpAdapter({
+      catalog,
+      resolveAccount: () => account,
+      getLink: async (h) => {
+        handlers = h
+        return createMockAgentLink({
+          prompt: async ({ sessionId }: { sessionId: string }) => {
+            catalog.selectAccount({ id: 'gw', revision: 2 })
+            staleConfig(sessionId)
+            handlers.onSessionUpdate?.({ sessionId, update: { sessionUpdate: 'usage_update', size: 1024, used: 1 } })
+            handlers.onSessionUpdate?.({
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'finished' } },
+            })
+            return { stopReason: 'end_turn' }
+          },
+        })
+      },
+      recycleLink: async () => undefined,
+      readSettings: () => ({}),
+    })
+    try {
+      const reply = await collectAdapterStream(adapter, {
+        provider: 'antigravity-acp',
+        model,
+        sessionId: 'gateway-stale' as GenerateOptions['sessionId'],
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'run' }], source: { kind: 'user' } })],
+      })
+      expect(reply.text).toBe('finished')
+      expect(await catalog.listAllModels()).toEqual([])
+      expect((await catalog.resolveModel('antigravity-acp', model)).context?.contextWindow).not.toBe(1024)
+      staleConfig('acp-mock-1')
+      expect(await catalog.listAllModels()).toEqual([])
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
+  it('keeps inFlight through a later continuation without resyncing the gateway until the next round', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-continuation-settle-race-'))
     dirs.push(dir)
     const store = createFileSessionStore(dir)
     const client = new Client({ name: 'continuation-settle-race', version: '1' })
+    let syncChecks = 0
     let handlers!: AgentLinkHandlers
     let settlePrompt!: (response: { stopReason: 'end_turn' }) => void
     const pendingPrompt = new Promise<{ stopReason: 'end_turn' }>((resolve) => {
@@ -697,6 +845,10 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
     } as unknown as AgentLink
     const adapter = new AntigravityAcpAdapter({
       cwd: '/work',
+      beforeResolveAccount: async () => {
+        syncChecks++
+      },
+      canReadImages: () => true,
       catalog: new CatalogStore({ cacheDir: dir }),
       sessionStore: store,
       getLink: async (h) => {
@@ -706,14 +858,14 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
       recycleLink: async () => undefined,
       readSettings: () => ({ resumeSessions: true, bridgeParkSettleMs: 1, idleRecycleMs: 0 }),
     })
-    const base: GenerateOptions = {
+    const base = {
       provider: 'antigravity-acp',
       model: 'gemini-4-neon',
       reasoningEffort: ReasoningEffortId('high'),
       sessionId: 'continuation-settle-race-dsh' as GenerateOptions['sessionId'],
       messages: [createUserMessage({ content: [{ type: 'text', text: 'run tool' }], source: { kind: 'user' } })],
       tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
-    }
+    } satisfies GenerateOptions
     try {
       const firstBlocks: ContentBlock[] = []
       for await (const chunk of adapter.stream(base)) if (chunk.type === 'block-end') firstBlocks.push(chunk.block)
@@ -732,7 +884,9 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
           result,
         ],
       }
-      const stream = adapter.stream(next)[Symbol.asyncIterator]()
+      expect(syncChecks).toBe(1)
+      const prepared = await adapter.prepareCall(base.provider, base.model)
+      const stream = prepared.stream(next)[Symbol.asyncIterator]()
       expect((await stream.next()).done).toBe(false)
       await new Promise<void>((resolve) => setImmediate(resolve))
       await store.flush()
@@ -753,6 +907,7 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
         outputHash: outputHash(secondBlocks),
       })
       expect((await readSessionMap(dir))['continuation-settle-race-dsh::chat']).not.toHaveProperty('inFlight')
+      expect(syncChecks).toBe(1)
     } finally {
       settlePrompt({ stopReason: 'end_turn' })
       await adapter.dispose()

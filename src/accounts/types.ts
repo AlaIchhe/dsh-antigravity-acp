@@ -28,6 +28,8 @@ export interface ResolvedAccount {
   alias: string
   authKind?: AccountAuthKind
   gatewayHost?: string
+  /** 仅用于宿主侧目录缓存隔离，不进入账号视图。 */
+  gatewayDigest?: string
   autoSyncHostConfig?: boolean
   home: string
   dir: string
