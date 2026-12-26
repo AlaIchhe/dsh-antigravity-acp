@@ -3,7 +3,7 @@
  * - `useQuotaSnapshot`：药丸与账号卡片共用的 SWR 额度拉取、订阅与轮询逻辑；
  * - `useBundleChanging`：监听 DSH 0.4.0 `pluginChanges` 服务，在 bundle 更新/重载期间暂停后台轮询；
  * - `useComposerQuotaVisibility`：`showComposerQuota` 热更新设置监听（严格丢弃乱序旧响应）；
- * - `useAntigravitySettings`：基于 `dsh-provider-ui@1.3.0` `useOptimisticSettings` 的乐观即时设置状态机，
+ * - `useAntigravitySettings`：基于 `dsh-provider-ui@1.5.0` `useOptimisticSettings` 的乐观即时设置状态机，
  *   统一管理模型可见性与连接/行为/超时配置，兼容 `DshConfigPageForm` 与 `remote.settings` 双通道。
  */
 import {
@@ -591,6 +591,7 @@ export function useAntigravitySettings(
     source,
     revision,
     onCommit: handleCommit,
+    rejectedMessage: t('settings.saveFailed'),
   })
 
   const latestHiddenRef = React.useRef<string[]>(settings.value.hiddenModels)

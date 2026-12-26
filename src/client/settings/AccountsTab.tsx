@@ -1,5 +1,5 @@
 /**
- * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.4.0` 原语 + `watchEvents` 实时同步）。
+ * 设置页「账号」标签（全面适配 `dsh-provider-ui@1.5.0` 原语 + `watchEvents` 实时同步）。
  */
 
 import {

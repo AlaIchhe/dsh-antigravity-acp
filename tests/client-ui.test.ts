@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.3.0`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.5.0`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -148,7 +148,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -253,7 +253,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.3.0 optimistic immediate updates, invalidates quota on proxy commit, and reacts to watchEvents stream', async () => {
+  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.5.0 optimistic immediate updates, invalidates quota on proxy commit, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',
@@ -1415,6 +1415,96 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.3.0)', () => {
       expect(compactBtn?.disabled).toBe(true)
     } finally {
       await advMount.unmount()
+    }
+  })
+
+  it('retires confirmed optimistic updates on external reset and reacts to DSH locale updates in AgYModelMenuPane (dsh-provider-ui v1.5.0)', async () => {
+    // 1. 外部重置回原始值时，已确认的乐观覆层不应复活旧编辑（dsh-provider-ui@1.5.0 行为）
+    const settings = createFakeSettingsRemote({
+      resumeSessions: true,
+      showComposerQuota: true,
+    })
+    const face = {
+      readQuota: async () => makeQuota(),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      listAccounts: async () => makeAccounts(),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+    }
+    const api = createAntigravityClientApi({
+      remote: settings.remote,
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
+    })
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote: settings.remote, api }),
+      ),
+    )
+    try {
+      await mounted.flush(40)
+      const advTab = [...mounted.container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find((b) =>
+        b.textContent?.includes('连接与高级'),
+      )
+      await clickElement(advTab ?? null)
+      await mounted.flush(30)
+
+      const resumeSwitch = mounted.container.querySelector<HTMLButtonElement>(
+        'button[role="switch"][aria-label*="恢复会话"]',
+      )
+      expect(resumeSwitch?.getAttribute('aria-checked')).toBe('true')
+
+      // 关闭 -> 确认落盘
+      await clickElement(resumeSwitch)
+      await mounted.flush(40)
+      expect(resumeSwitch?.getAttribute('aria-checked')).toBe('false')
+
+      // 模拟宿主外部重置回 true 并推送 settings/document-updated
+      settings.setValue({ resumeSessions: true, showComposerQuota: true })
+      await mounted.flush(40)
+      expect(resumeSwitch?.getAttribute('aria-checked')).toBe('true')
+    } finally {
+      await mounted.unmount()
+    }
+
+    // 2. AgYModelMenuPane 响应 DSH locale 服务动态切换语言（含内层 UiProvider 同步）
+    let activeLocale = 'zh'
+    let revision = 1
+    const localeListeners = new Set<() => void>()
+    const fakeLocale = {
+      getSnapshot: () => ({ active: activeLocale, revision }),
+      subscribe(fn: () => void) {
+        localeListeners.add(fn)
+        return () => {
+          localeListeners.delete(fn)
+        }
+      },
+      register: () => () => undefined,
+      bind: () => (key: string) => key,
+    }
+    const paneMount = await mountInDom(
+      React.createElement(AgYModelMenuPane, {
+        locked: false,
+        reportFailure: () => {},
+        api,
+        locale: fakeLocale,
+      }),
+    )
+    try {
+      await paneMount.flush(40)
+      expect(paneMount.container.textContent).toContain('切换账号')
+      expect(paneMount.container.textContent).toContain('当前额度')
+
+      activeLocale = 'en'
+      revision += 1
+      await React.act(async () => {
+        for (const listener of localeListeners) listener()
+      })
+      await paneMount.flush(30)
+      expect(paneMount.container.textContent).toContain('Switch account')
+      expect(paneMount.container.textContent).toContain('Current quota')
+    } finally {
+      await paneMount.unmount()
     }
   })
 })

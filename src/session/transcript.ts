@@ -14,6 +14,7 @@ export {
   encodeMessage,
   type ImageContentOptions,
   type ImageReader,
+  imageCoordinateResizeNotice,
   MID_TURN_EVENTS_CLOSE,
   MID_TURN_EVENTS_NOTICE_TEXT,
   MID_TURN_EVENTS_OPEN,

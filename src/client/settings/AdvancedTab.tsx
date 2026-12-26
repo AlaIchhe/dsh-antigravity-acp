@@ -1,5 +1,5 @@
 /**
- * 设置页「连接与高级」标签（全面适配 `dsh-provider-ui@1.4.0`：
+ * 设置页「连接与高级」标签（全面适配 `dsh-provider-ui@1.5.0`：
  * `useOptimisticSettings` 乐观即时更新 + `useCommittedInput` CJK 安全输入 + `SettingsRow` 行内 `busy` / `error` / `onRetry`）。
  */
 

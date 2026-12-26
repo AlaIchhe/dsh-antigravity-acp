@@ -1,5 +1,5 @@
 /**
- * 设置页「模型」标签（适配 `dsh-provider-ui@1.4.0` `ModelList` + `Notice.action` + `EmptyState`）。
+ * 设置页「模型」标签（适配 `dsh-provider-ui@1.5.0` `ModelList` + `Notice.action` + `EmptyState`）。
  */
 
 import type { ModelItem } from 'dsh-provider-ui'

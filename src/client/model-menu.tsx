@@ -1,7 +1,7 @@
 /**
  * DSH 模型选择器扩展：`conversation.input.model.options` + `conversation.input.model.pane`。
  *
- * 全面基于 `dsh-provider-ui@1.4.0` 菜单与排版原语（`MenuGroup`、`MenuItem`、`MenuRadioItem`、`MenuDivider`、`Text`、`EmptyState`）：
+ * 全面基于 `dsh-provider-ui@1.5.0` 菜单与排版原语（`MenuGroup`、`MenuItem`、`MenuRadioItem`、`MenuDivider`、`Text`、`EmptyState`）：
  * - 根菜单入口仅在当前会话选中 `antigravity-acp` 时渲染，直接返回 `MenuItem`（零包裹 DOM、自动挂载样式并设置 `data-model-menu-pane`）；
  * - 根菜单仅同步读取客户端已缓存的额度快照，绝不在每次打开模型菜单时触发额外 RPC；
  * - 钻入子面板后按需拉取账号列表并订阅 `watchEvents` 与 SWR 额度，支持一键切换账号、手动刷新额度、空态快捷跳转设置与宿主 toast 错误提示。
@@ -21,12 +21,18 @@ import {
   Tag,
   Text,
   type TextTone,
+  UiProvider,
 } from 'dsh-provider-ui'
 import React from 'react'
 import { errorMessage } from '../shared/guards.js'
 import { type AccountsResult, PROVIDER_ID, type QuotaSnapshot } from '../shared/rpc-contract.js'
 import { mergeQuotaUpdate, useQuotaSnapshot } from './hooks.js'
-import { type ClientLocaleServiceLike, useClientTranslator } from './i18n.js'
+import {
+  buildProviderUiMessages,
+  type ClientLocaleServiceLike,
+  useClientLocaleTag,
+  useClientTranslator,
+} from './i18n.js'
 import { type ModelDirectoryStoreLike, QuotaDetails, summarizeModelQuota, useSelectedModel } from './quota-view.js'
 import type { AntigravityClientApi } from './remote.js'
 
@@ -117,6 +123,8 @@ export function AgYModelMenuPane({
   onOpenSettings?: () => void
 }) {
   const t = useClientTranslator(locale)
+  const localeTag = useClientLocaleTag(locale)
+  const uiMessages = React.useMemo(() => buildProviderUiMessages(t), [t])
   const [accountsState, setAccountsState] = React.useState<AccountsResult | null>(null)
   const [loadingAccounts, setLoadingAccounts] = React.useState(true)
   const [accountsError, setAccountsError] = React.useState<string | null>(null)
@@ -198,99 +206,101 @@ export function AgYModelMenuPane({
   }, [locked, loadingAccounts, autoFocusId])
 
   return (
-    <div
-      className="antigravity-model-menu-pane"
-      style={{ padding: '4px 6px', minWidth: '240px', boxSizing: 'border-box' }}
-    >
-      <Stack gap="6px">
-        <MenuGroup label={t('modelMenu.accountsTitle')}>
-          {accountsError ? <Notice kind="error">{accountsError}</Notice> : null}
-          {loadingAccounts && accounts.length === 0 ? (
-            <div style={{ padding: '4px 8px' }}>
-              <Text size="xs" tone="muted">
-                {t('modelMenu.accountsLoading')}
-              </Text>
-            </div>
-          ) : accounts.length === 0 ? (
-            <EmptyState
-              surface="plain"
-              align="start"
-              compact
-              title={t('accounts.emptyTitle')}
-              description={t('modelMenu.accountsEmpty')}
-              action={
-                onOpenSettings ? (
-                  <Button size="sm" onClick={onOpenSettings}>
-                    {t('ui.settings')}
-                  </Button>
-                ) : undefined
-              }
-            />
-          ) : (
-            accounts.map((account) => {
-              const isSwitching = switchingId === account.id
-              const subtitle =
-                account.authKind === 'gateway'
-                  ? account.gatewayHost && account.alias !== `Gateway (${account.gatewayHost})`
-                    ? account.gatewayHost
-                    : undefined
-                  : account.email && account.email !== account.alias
-                    ? account.email
-                    : undefined
-              const trailing = !account.ready ? (
-                <Tag>{t('accounts.notReadyTag')}</Tag>
-              ) : account.authKind === 'gateway' ? (
-                <Tag tone="brand">{t('accounts.gatewayTag')}</Tag>
-              ) : undefined
-              return (
-                <MenuRadioItem
-                  key={account.id}
-                  ref={account.id === autoFocusId ? initialFocusBtnRef : undefined}
-                  checked={account.active}
-                  loading={isSwitching}
-                  disabled={locked || switchingId !== null}
-                  className="antigravity-model-menu-account"
-                  label={account.alias}
-                  description={subtitle}
-                  trailing={trailing}
-                  onClick={() => {
-                    void handleSwitch(account.id, account.active)
-                  }}
-                />
-              )
-            })
-          )}
-        </MenuGroup>
-
-        <MenuDivider />
-
-        <Stack gap="6px" style={{ padding: '2px 8px 4px' }}>
-          <Row between wrap={false}>
-            <Stack gap="0px">
-              <Text size="xs" weight="medium" tone="subtle">
-                {t('modelMenu.quotaTitle')}
-              </Text>
-              {quota?.plan ? (
-                <Text size="xs" tone="caption" truncate>
-                  {`${t('accounts.planPrefix')}${quota.plan}`}
+    <UiProvider locale={localeTag} messages={uiMessages}>
+      <div
+        className="antigravity-model-menu-pane"
+        style={{ padding: '4px 6px', minWidth: '240px', boxSizing: 'border-box' }}
+      >
+        <Stack gap="6px">
+          <MenuGroup label={t('modelMenu.accountsTitle')}>
+            {accountsError ? <Notice kind="error">{accountsError}</Notice> : null}
+            {loadingAccounts && accounts.length === 0 ? (
+              <div style={{ padding: '4px 8px' }}>
+                <Text size="xs" tone="muted">
+                  {t('modelMenu.accountsLoading')}
                 </Text>
-              ) : null}
-            </Stack>
-            <Button
-              size="sm"
-              variant="subtle"
-              loading={refreshing}
-              disabled={refreshing}
-              onClick={() => {
-                void refresh(true)
-              }}
-            >
-              {refreshing ? t('accounts.refreshing') : t('quota.refresh')}
-            </Button>
-          </Row>
-          <QuotaDetails data={quota} t={t} />
+              </div>
+            ) : accounts.length === 0 ? (
+              <EmptyState
+                surface="plain"
+                align="start"
+                compact
+                title={t('accounts.emptyTitle')}
+                description={t('modelMenu.accountsEmpty')}
+                action={
+                  onOpenSettings ? (
+                    <Button size="sm" onClick={onOpenSettings}>
+                      {t('ui.settings')}
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              accounts.map((account) => {
+                const isSwitching = switchingId === account.id
+                const subtitle =
+                  account.authKind === 'gateway'
+                    ? account.gatewayHost && account.alias !== `Gateway (${account.gatewayHost})`
+                      ? account.gatewayHost
+                      : undefined
+                    : account.email && account.email !== account.alias
+                      ? account.email
+                      : undefined
+                const trailing = !account.ready ? (
+                  <Tag>{t('accounts.notReadyTag')}</Tag>
+                ) : account.authKind === 'gateway' ? (
+                  <Tag tone="brand">{t('accounts.gatewayTag')}</Tag>
+                ) : undefined
+                return (
+                  <MenuRadioItem
+                    key={account.id}
+                    ref={account.id === autoFocusId ? initialFocusBtnRef : undefined}
+                    checked={account.active}
+                    loading={isSwitching}
+                    disabled={locked || switchingId !== null}
+                    className="antigravity-model-menu-account"
+                    label={account.alias}
+                    description={subtitle}
+                    trailing={trailing}
+                    onClick={() => {
+                      void handleSwitch(account.id, account.active)
+                    }}
+                  />
+                )
+              })
+            )}
+          </MenuGroup>
+
+          <MenuDivider />
+
+          <Stack gap="6px" style={{ padding: '2px 8px 4px' }}>
+            <Row between wrap={false}>
+              <Stack gap="0px">
+                <Text size="xs" weight="medium" tone="subtle">
+                  {t('modelMenu.quotaTitle')}
+                </Text>
+                {quota?.plan ? (
+                  <Text size="xs" tone="caption" truncate>
+                    {`${t('accounts.planPrefix')}${quota.plan}`}
+                  </Text>
+                ) : null}
+              </Stack>
+              <Button
+                size="sm"
+                variant="subtle"
+                loading={refreshing}
+                disabled={refreshing}
+                onClick={() => {
+                  void refresh(true)
+                }}
+              >
+                {refreshing ? t('accounts.refreshing') : t('quota.refresh')}
+              </Button>
+            </Row>
+            <QuotaDetails data={quota} t={t} />
+          </Stack>
         </Stack>
-      </Stack>
-    </div>
+      </div>
+    </UiProvider>
   )
 }

@@ -47,7 +47,7 @@
 
 | Plugin | DeepSeek Harness | Recommendation |
 | --- | --- | --- |
-| **2.x** | `>=0.3.0-rc.1 <0.5.0-0` | Supports both DSH `0.3.x` and `0.4.x` (including `0.4.0-alpha.1`) |
+| **2.x** | `>=0.3.0-rc.1 <0.5.0-0` | Supports both DSH `0.3.x` and `0.4.x` (including `0.4.0-alpha.2`) |
 | **1.3.23** | `0.2.x` | Stay on `1.3.23` until upgrading DSH to `0.3.x+` |
 
 Requirements for `2.x`:

@@ -128,6 +128,7 @@ describe('宿主兼容性声明', () => {
         '0.3.0',
         '0.3.9',
         '0.4.0-alpha.1',
+        '0.4.0-alpha.2',
         '0.4.0-rc.1',
         '0.4.0',
         '0.4.9',
@@ -140,7 +141,7 @@ describe('宿主兼容性声明', () => {
     }
     const cordisRange = manifest.peerDependencies?.['@deepseek-ai/cordis']
     expect(typeof cordisRange).toBe('string')
-    for (const version of ['4.2.0', '4.2.1', '4.2.2-alpha.3', '4.2.2', '4.3.0']) {
+    for (const version of ['4.2.0', '4.2.1', '4.2.2-alpha.3', '4.2.2-alpha.4', '4.2.2', '4.3.0']) {
       expect(satisfies(version, cordisRange!), `@deepseek-ai/cordis 应满足 ${version}`).toBe(true)
     }
     for (const version of ['4.1.9', '5.0.0-0', '5.0.0-alpha.1', '5.0.0']) {
@@ -180,7 +181,7 @@ describe('宿主兼容性声明', () => {
   })
 
   /**
-   * `engines.node` 需与 DSH `0.4.0-alpha.1` 自身的 `engines.node`（`^24.22.3 || >=26.13.1`）
+   * `engines.node` 需与 DSH `0.4.0-alpha.2` 自身的 `engines.node`（`^24.22.3 || >=26.13.1`）
    * 保持一致：宿主跑不起来的 Node 版本（25.x 等奇数版）不该被本包声明为支持，
    * 所以这里显式钉住 `^24.22.3 || >=26.13.1`，不允许回退成 `>=24.22.3` 那种超集写法。
    */
@@ -197,7 +198,16 @@ describe('宿主兼容性声明', () => {
 
   it('声明 engines.dsh、图标与多语言展示元数据', () => {
     expect(typeof manifest.engines?.dsh).toBe('string')
-    for (const version of ['0.3.0-rc.1', '0.3.0-rc.5', '0.3.0', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0', '0.4.2']) {
+    for (const version of [
+      '0.3.0-rc.1',
+      '0.3.0-rc.5',
+      '0.3.0',
+      '0.4.0-alpha.1',
+      '0.4.0-alpha.2',
+      '0.4.0-rc.1',
+      '0.4.0',
+      '0.4.2',
+    ]) {
       expect(satisfies(version, manifest.engines!.dsh!)).toBe(true)
     }
     for (const version of ['0.2.3-alpha.4', '0.3.0-alpha.1', '0.5.0-0', '0.5.0']) {

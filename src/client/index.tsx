@@ -1,9 +1,10 @@
 /**
  * Web Client 插件入口（经 rolldown 打包成单文件 `dist/client.js`）。
  *
- * 全面适配 `dsh-provider-ui@1.4.0`：
+ * 全面适配 `dsh-provider-ui@1.5.0` 与 DSH `0.4.0-alpha.2`：
  * - 通过 `registerProviderSettings` 完成双槽位注册（`settings.section` + `plugins.bundle.config`，
- *   遵循联合类型 `DshSettingsPageProps`、透传 `form` 与内部 `ctx.inject(['slots', 'theme', 'uiResponsive'])` 生命周期契约）；
+ *   遵循联合类型 `DshSettingsPageProps`、透传 `form` 与内部 `ctx.inject(['slots', 'theme', 'uiResponsive'])` 生命周期契约；
+ *   省略静态 `uiLocale` 以保持 `<html lang>` 自动跟随，由各视图内层 `UiProvider` 响应式同步宿主 `locale` 服务）；
  * - 通过 `registerComposerQuotaSlot` 自动桥接 `DocumentPortal` / `DocumentViewport` / `Theme` / `Mobile`，
  *   可选对接 DSH 0.4.0 `pluginNavigation`（浮层快捷跳转设置）与 `pluginChanges`（bundle 重载期间暂停轮询）；
  * - 通过 `registerModelMenuOptionSlot` + `registerModelMenuPaneSlot` 在模型选择器内提供 Antigravity 账号切换与额度子面板；

@@ -163,6 +163,49 @@ describe('transcript & prompt-blocks', () => {
     expect(toolContent.some((b) => b.type === 'image')).toBe(true)
     expect(toolContent.at(-1)).toEqual({ type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT })
 
+    // DSH 0.4.0-alpha.2 coordinateSpace：逻辑坐标与编码尺寸不同时注入 <image_resize_notice>，相等时省略
+    const scaledToolContent = await buildToolResultContent(
+      [
+        {
+          type: 'image',
+          attachment: {
+            attachmentId: 'img-cua',
+            mediaType: 'image/png',
+            bytes: 3,
+            width: 1000,
+            height: 625,
+            coordinateSpace: { width: 1440, height: 900 },
+          },
+        } as unknown as RequestMessage['content'][number],
+      ],
+      { supported: true, readImage: async (ref) => ({ ref, data: bytes }) },
+    )
+    expect(scaledToolContent[0]).toEqual({
+      type: 'text',
+      text: '<image_resize_notice>Coordinate space 1440x900. Convert preview pixels once using x = imageX * 1440 / 1000, y = imageY * 900 / 625.</image_resize_notice>',
+    })
+    expect(scaledToolContent[1]).toMatchObject({ type: 'image', mimeType: 'image/png' })
+    expect(scaledToolContent[2]).toEqual({ type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT })
+
+    const unscaledToolContent = await buildToolResultContent(
+      [
+        {
+          type: 'image',
+          attachment: {
+            attachmentId: 'img-same',
+            mediaType: 'image/png',
+            bytes: 3,
+            width: 1440,
+            height: 900,
+            coordinateSpace: { width: 1440, height: 900 },
+          },
+        } as unknown as RequestMessage['content'][number],
+      ],
+      { supported: true, readImage: async (ref) => ({ ref, data: bytes }) },
+    )
+    expect(unscaledToolContent).toHaveLength(2)
+    expect(unscaledToolContent[0]).toMatchObject({ type: 'image', mimeType: 'image/png' })
+
     const midTurn = await buildMidTurnHostContent(
       [{ role: 'user', content: [{ type: 'text', text: 'worker finished' }] }],
       { supported: false },
