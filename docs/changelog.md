@@ -4,6 +4,16 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.7.1 · 2026-12-26（适配 `dsh-provider-ui@1.5.0` 与 DSH `v0.4.0-alpha.2`）
+
+- **适配 DSH `v0.4.0-alpha.2`**（[package.json](../package.json)、[src/session/prompt-blocks.ts](../src/session/prompt-blocks.ts)、[tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts)、[tests/transcript-and-permission.test.ts](../tests/transcript-and-permission.test.ts)）：
+  - 开发期类型与测试基线升级至 `@deepseek-ai/dsh-{attachment,llm,session,subprocess,typert-protocol}@0.4.0-alpha.2` 与 `@deepseek-ai/cordis@4.2.2-alpha.4`；逐项核对 `v0.4.0-alpha.2` 升级指南确认零受影响破坏面，继续同时兼容 DSH `0.3.x` 与 `0.4.x`。
+  - 支持 `0.4.0-alpha.2` 新增的 `ImageAttachmentRef.coordinateSpace`：当图片附件逻辑坐标空间与编码像素尺寸不一致时，按 `@deepseek-ai/dsh-llm` 规范在请求与工具回包中注入 `<image_resize_notice>` 缩放换算提示；未声明或尺寸一致时保持原样。
+- **适配 `dsh-provider-ui@1.5.0`**（[src/client/hooks.ts](../src/client/hooks.ts)、[src/client/model-menu.tsx](../src/client/model-menu.tsx)、[src/client/index.tsx](../src/client/index.tsx)、[tests/client-ui.test.ts](../tests/client-ui.test.ts)）：
+  - 将客户端 UI 套件升级至 `dsh-provider-ui@^1.5.0`（锁定 `1.5.0`），重打 `dist/client.js`，纳入槽位桥接 `UiContext` 稳定化、React 19 渲染纯度与乐观队列回收修复。
+  - 为 `useOptimisticSettings` 接入本地化 `rejectedMessage`；为 `AgYModelMenuPane` 补齐内层响应式 `UiProvider` 以动态跟随 DSH `locale` 服务切换语言。
+- **验证**：本地 `npm run check`（30 个测试文件，402 项通过、4 项跳过，零 `act()` 警告）、本机 DSH `0.4.0-alpha.2` `evaluatePluginCompatibility` 实机放行校验与 `node scripts/extract-release-notes.mjs v2.7.1` 全部通过。
+
 ## 2.7.0 · 2026-12-26（支持 cc-switch 网关账号与同步，修复无账号时模型列表静默为空的问题）
 
 - **导入网关账号**（[Issue #50](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/50)）：在 **设置 → Antigravity ACP → 账号 → 导入本机网关配置**，可将 cc-switch 写入 DSH 宿主机 `~/.gemini/config/config.json` 的 `gateway` 和 `models` 配置导入独立账号，无需 Google 登录或 Refresh Token。也可手动填写或粘贴 JSON。导入时核对官方 `agy` 识别的网关地址，不测试连通性或 API Key 有效性。额度由网关管理。
