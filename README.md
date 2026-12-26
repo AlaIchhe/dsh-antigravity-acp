@@ -37,7 +37,7 @@
 
 - **Official ACP v1, DSH-owned tools**: Drives the official `agy acp` binary over stdio while routing every tool call back to DeepSeek Harness over a private loopback multi-scope MCP bridge—preserving DSH's permission approvals, sandbox, and audit trail.
 - **Shared per-account processes & session continuity**: Concurrent conversations share a single long-lived `agy` process per account with idle recycling, cross-restart `session/resume`, sub-session `session/fork`, and budget-aware cold replay for long tool histories.
-- **Multi-account isolation & live quota views**: Keep your system `agy` login or add isolated personal accounts from Settings (including headless OAuth callback paste and one-click CLI installation on Linux, macOS, and Windows). Quota views use SWR caching plus real-time event streaming so UI updates stay fast and proxy-safe.
+- **Isolated multi-account management & live quota views**: Every account runs in its own isolated directory managed from Settings—supporting Google OAuth sign-in (including headless callback paste), Refresh Token import, Enterprise LLM Gateway import (one-click import & optional auto/manual sync from host `~/.gemini/config/config.json` such as `cc-switch`, or manual form/JSON paste), and one-click CLI installation on Linux, macOS, and Windows. Quota views use SWR caching plus real-time event streaming so UI updates stay fast and proxy-safe.
 - **Native thought levels & multimodal support**: Exposes each model's declared `thought_level` options directly in DSH's reasoning menu, supports image attachments, and offers opt-in Nano Banana image generation behind strict path guards.
 - **Contract-tested against real `agy` releases**: Verified with SHA-256 contract snapshots, live zero-token binary checks, and 370+ automated unit/UI tests across DSH `0.3.x` and `0.4.x`.
 
@@ -52,7 +52,7 @@
 
 Requirements for `2.x`:
 - Node.js `^24.22.3` or `>=26.13.1`
-- A Google account with access to Antigravity
+- A Google account with access to Antigravity, or an Enterprise LLM Gateway configuration (`~/.gemini/config/config.json`)
 - Official `agy` CLI `1.5.32+` recommended (verified through `1.6.4`; minimum supported `1.5.28`; `1.5.32+` enables `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` for expanded context windows). Don't have `agy` installed yet? You can install it directly from the plugin settings page.
 
 ### 1. Install the bundle
@@ -76,9 +76,13 @@ Reload your DSH service as prompted, refresh the browser, and open **Settings �
 
 ### 2. Connect an account
 
-If `agy` is missing, click **Install official CLI** first. Then click **Add account** (or **Import RT** to migrate your own refresh token), complete Google authorization, and the account will appear with its email as the default title. Click **Use account** whenever you want to switch between multiple personal accounts.
+All accounts in `2.6.x` are stored in isolated directories managed by the plugin (host `~/.gemini` credentials are never reused implicitly). If `agy` is missing, click **Install official CLI** first. Then connect an account via any of the three options:
 
-Ensure your target account has the **Active** badge.
+- **Add account**: Complete Google OAuth sign-in (with headless callback paste supported); defaults to the account email as the title.
+- **Import RT**: Migrate your own Refresh Token verified directly by the official `agy` CLI.
+- **Import gateway**: Import an Enterprise LLM Gateway config—either one-click from host `~/.gemini/config/config.json` (e.g. `cc-switch`, with optional automatic and manual sync) or by filling in fields / pasting `config.json`.
+
+Click **Use account** whenever you want to switch between multiple accounts, and ensure your target account has the **Active** badge.
 
 <details>
 <summary>Preview account settings</summary>
@@ -105,7 +109,7 @@ Open the DSH model picker, choose a model under **Antigravity (ACP)**, and send 
 
 **Do I need a separate API key?**
 
-No. The plugin drives the official `agy` CLI using your Antigravity account; it does not grant extra model access or quota.
+No for standard Google OAuth accounts—the plugin drives the official `agy` CLI using your Antigravity account and does not grant extra model access or quota. If you route through an Enterprise LLM Gateway (e.g. via `cc-switch`), use **Import gateway** in **Settings → Antigravity ACP → Accounts** to import your host `~/.gemini/config/config.json` (with auto/manual sync) or enter your gateway URL and key directly.
 
 **How do I sign in on a headless server without a browser?**
 

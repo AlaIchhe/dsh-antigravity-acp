@@ -5,17 +5,21 @@
 import {
   Button,
   Card,
+  Chip,
   CodeBlock,
   ConfirmButton,
   EmptyState,
+  Field,
   Notice,
   QuotaProgressBar,
   Row,
   SecretInput,
   SettingsGroup,
   Stack,
+  Switch,
   Tag,
   Text,
+  Textarea,
   TextInput,
 } from 'dsh-provider-ui'
 import React from 'react'
@@ -103,8 +107,12 @@ function AccountCard({
   active,
   busy,
   authInFlight,
+  hasHostGateway,
   onActivate,
   onRelogin,
+  onEditGateway,
+  onSyncHostGateway,
+  onToggleAutoSync,
   onRemove,
   t,
 }: {
@@ -113,16 +121,28 @@ function AccountCard({
   active: boolean
   busy: boolean
   authInFlight: boolean
+  hasHostGateway: boolean
   onActivate: () => void
   onRelogin: () => void
+  onEditGateway: () => void
+  onSyncHostGateway: () => void
+  onToggleAutoSync: (enabled: boolean) => void
   onRemove: () => void
   t: TranslateFn
 }) {
+  const isGateway = account.authKind === 'gateway'
   const { data, refreshing, refresh } = useQuotaSnapshot({
     api,
     accountId: account.id,
-    enabled: active && account.ready,
+    enabled: active && account.ready && !isGateway,
   })
+  const subtitle = isGateway
+    ? account.gatewayHost && account.alias !== `Gateway (${account.gatewayHost})`
+      ? account.gatewayHost
+      : undefined
+    : account.email && account.email !== account.alias
+      ? account.email
+      : undefined
 
   return (
     <Card as="article" active={account.active}>
@@ -130,14 +150,18 @@ function AccountCard({
         <Row between wrap>
           <Row gap="8px" wrap>
             <strong>{account.alias}</strong>
-            {account.email && account.email !== account.alias ? (
+            {subtitle ? (
               <Text size="xs" tone="muted">
-                {account.email}
+                {subtitle}
               </Text>
             ) : null}
             {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
+            {isGateway ? <Tag tone="brand">{t('accounts.gatewayTag')}</Tag> : null}
             <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
-            {data?.plan ? <Tag tone="brand">{data.plan}</Tag> : null}
+            {isGateway && account.hostSyncOutOfDate ? (
+              <Tag tone="warn">{t('accounts.hostSyncOutOfDateTag')}</Tag>
+            ) : null}
+            {!isGateway && data?.plan ? <Tag tone="brand">{data.plan}</Tag> : null}
           </Row>
           <Row gap="8px" wrap>
             {!account.active ? (
@@ -145,19 +169,41 @@ function AccountCard({
                 {t('accounts.useAccount')}
               </Button>
             ) : null}
-            <Button
-              size="sm"
-              loading={refreshing}
-              disabled={refreshing}
-              onClick={() => {
-                void refresh(true)
-              }}
-            >
-              {refreshing ? t('accounts.refreshing') : t('accounts.refreshQuota')}
-            </Button>
-            <Button size="sm" disabled={busy || authInFlight} onClick={onRelogin}>
-              {t('accounts.relogin')}
-            </Button>
+            {isGateway ? (
+              <>
+                {hasHostGateway && api.syncAccountHostGateway ? (
+                  <Button
+                    size="sm"
+                    variant={account.hostSyncOutOfDate ? 'primary' : 'default'}
+                    disabled={busy || authInFlight}
+                    onClick={onSyncHostGateway}
+                  >
+                    {t('accounts.syncHostGateway')}
+                  </Button>
+                ) : null}
+                {api.importAccountGateway ? (
+                  <Button size="sm" disabled={busy || authInFlight} onClick={onEditGateway}>
+                    {t('accounts.updateGateway')}
+                  </Button>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <Button
+                  size="sm"
+                  loading={refreshing}
+                  disabled={refreshing}
+                  onClick={() => {
+                    void refresh(true)
+                  }}
+                >
+                  {refreshing ? t('accounts.refreshing') : t('accounts.refreshQuota')}
+                </Button>
+                <Button size="sm" disabled={busy || authInFlight} onClick={onRelogin}>
+                  {t('accounts.relogin')}
+                </Button>
+              </>
+            )}
             <ConfirmButton
               size="sm"
               label={t('accounts.delete')}
@@ -167,7 +213,28 @@ function AccountCard({
             />
           </Row>
         </Row>
-        {!account.ready && !data ? null : <QuotaDetails data={data} t={t} />}
+        {isGateway ? (
+          <Row between wrap>
+            <Text size="xs" tone="muted">
+              {t('accounts.gatewayQuotaHint')}
+            </Text>
+            {api.setAccountAutoSync ? (
+              <Row gap="8px" wrap={false}>
+                <Text size="xs" tone="muted">
+                  {t('accounts.autoSyncLabel')}
+                </Text>
+                <Switch
+                  checked={Boolean(account.autoSyncHostConfig)}
+                  disabled={busy || authInFlight}
+                  aria-label={t('accounts.autoSyncLabel')}
+                  onChange={onToggleAutoSync}
+                />
+              </Row>
+            ) : null}
+          </Row>
+        ) : !account.ready && !data ? null : (
+          <QuotaDetails data={data} t={t} />
+        )}
       </Stack>
     </Card>
   )
@@ -189,6 +256,14 @@ export function AccountsTab({
   const [callbackUrl, setCallbackUrl] = React.useState('')
   const [showRtImport, setShowRtImport] = React.useState(false)
   const [refreshTokenInput, setRefreshTokenInput] = React.useState('')
+  const [showGatewayImport, setShowGatewayImport] = React.useState(false)
+  const [gatewayEditId, setGatewayEditId] = React.useState<string | null>(null)
+  const [gatewayMode, setGatewayMode] = React.useState<'manual' | 'json'>('manual')
+  const [gatewayUrlInput, setGatewayUrlInput] = React.useState('')
+  const [gatewayApiKeyInput, setGatewayApiKeyInput] = React.useState('')
+  const [gatewayProtocolInput, setGatewayProtocolInput] = React.useState('genai')
+  const [gatewayDefaultModelInput, setGatewayDefaultModelInput] = React.useState('')
+  const [gatewayJsonInput, setGatewayJsonInput] = React.useState('')
   const [installingCli, setInstallingCli] = React.useState(false)
   const [installProgress, setInstallProgress] = React.useState<CliInstallProgress | null>(null)
   const aliveRef = React.useRef(true)
@@ -388,6 +463,107 @@ export function AccountsTab({
     void runAction(() => api.submitAccountCallback(callbackUrl.trim()))
   }
 
+  const resetGatewayForm = () => {
+    setGatewayEditId(null)
+    setGatewayUrlInput('')
+    setGatewayApiKeyInput('')
+    setGatewayProtocolInput('genai')
+    setGatewayDefaultModelInput('')
+    setGatewayJsonInput('')
+    setShowGatewayImport(false)
+  }
+
+  const openGatewayEditor = (account?: AccountView) => {
+    setShowRtImport(false)
+    if (account) {
+      setGatewayEditId(account.id)
+      setGatewayMode('manual')
+      setGatewayUrlInput(account.gatewayUrl ?? '')
+      setGatewayApiKeyInput('')
+      setGatewayProtocolInput('genai')
+      setGatewayDefaultModelInput('')
+      setGatewayJsonInput('')
+      setShowGatewayImport(true)
+      return
+    }
+    setGatewayEditId(null)
+    setShowGatewayImport((prev) => !prev)
+  }
+
+  const submitHostGatewayImport = (targetId?: string) => {
+    if (busy || authInFlight || !api.importAccountGateway) return
+    const alias = newAlias.trim()
+    void runAction(async () => {
+      const next = await api.importAccountGateway!({
+        mode: targetId ? 'relogin' : 'add',
+        ...(targetId ? { id: targetId } : {}),
+        ...(!targetId && alias ? { alias } : {}),
+        source: 'host',
+        autoSyncHostConfig: true,
+      })
+      if (next.auth.phase === 'done') {
+        if (!targetId) setNewAlias('')
+        resetGatewayForm()
+      }
+      return next
+    }, true)
+  }
+
+  const submitGatewayImport = () => {
+    if (busy || authInFlight || !api.importAccountGateway) return
+    const alias = newAlias.trim()
+    const isEdit = gatewayEditId !== null
+    if (gatewayMode === 'json') {
+      const configJson = gatewayJsonInput.trim()
+      if (!configJson) return
+      void runAction(async () => {
+        const next = await api.importAccountGateway!({
+          mode: isEdit ? 'relogin' : 'add',
+          ...(isEdit ? { id: gatewayEditId } : {}),
+          ...(!isEdit && alias ? { alias } : {}),
+          source: 'json',
+          configJson,
+        })
+        if (next.auth.phase === 'done') {
+          if (!isEdit) setNewAlias('')
+          resetGatewayForm()
+        }
+        return next
+      }, true)
+      return
+    }
+    const url = gatewayUrlInput.trim()
+    if (!url) return
+    const apiKey = gatewayApiKeyInput.trim()
+    const wireProtocol = gatewayProtocolInput.trim()
+    const defaultModelId = gatewayDefaultModelInput.trim()
+    void runAction(async () => {
+      const next = await api.importAccountGateway!({
+        mode: isEdit ? 'relogin' : 'add',
+        ...(isEdit ? { id: gatewayEditId } : {}),
+        ...(!isEdit && alias ? { alias } : {}),
+        source: 'manual',
+        url,
+        ...(apiKey ? { apiKey } : {}),
+        ...(wireProtocol ? { wireProtocol } : {}),
+        ...(defaultModelId ? { defaultModelId } : {}),
+      })
+      if (next.auth.phase === 'done') {
+        if (!isEdit) setNewAlias('')
+        resetGatewayForm()
+      }
+      return next
+    }, true)
+  }
+
+  const hostGateway = state?.hostGateway
+  const hasMatchingHostGatewayAccount = Boolean(
+    hostGateway &&
+      (state?.accounts ?? []).some((acc) => acc.authKind === 'gateway' && acc.gatewayHost === hostGateway.host),
+  )
+  const gatewaySubmitDisabled =
+    busy || authInFlight || (gatewayMode === 'json' ? !gatewayJsonInput.trim() : !gatewayUrlInput.trim())
+
   return (
     <Stack gap="12px">
       {notice ? (
@@ -431,9 +607,20 @@ export function AccountsTab({
         <Button variant="primary" disabled={busy || authInFlight} onClick={startAddLogin}>
           {t('accounts.addLogin')}
         </Button>
-        <Button disabled={busy || authInFlight} onClick={() => setShowRtImport((prev) => !prev)}>
+        <Button
+          disabled={busy || authInFlight}
+          onClick={() => {
+            setShowGatewayImport(false)
+            setShowRtImport((prev) => !prev)
+          }}
+        >
           {t('accounts.importRt')}
         </Button>
+        {api.importAccountGateway ? (
+          <Button disabled={busy || authInFlight} onClick={() => openGatewayEditor()}>
+            {t('accounts.importGateway')}
+          </Button>
+        ) : null}
         {state && !state.cliInstalled ? (
           <Button
             loading={cliInstallActive}
@@ -446,6 +633,24 @@ export function AccountsTab({
           </Button>
         ) : null}
       </Row>
+
+      {hostGateway && api.importAccountGateway && !hasMatchingHostGatewayAccount ? (
+        <Notice
+          kind="info"
+          action={
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={busy || authInFlight}
+              onClick={() => submitHostGatewayImport()}
+            >
+              {t('accounts.importHostGatewayAction')}
+            </Button>
+          }
+        >
+          {t('accounts.hostGatewayDetected', { host: hostGateway.host })}
+        </Notice>
+      ) : null}
 
       {installProgressView ? (
         <Card aria-label={t('accounts.installCliProgress')}>
@@ -495,6 +700,95 @@ export function AccountsTab({
                   setShowRtImport(false)
                 }}
               >
+                {t('accounts.importRtCancel')}
+              </Button>
+            </Row>
+          </Stack>
+        </Card>
+      ) : null}
+
+      {showGatewayImport && api.importAccountGateway ? (
+        <Card aria-label={gatewayEditId ? t('accounts.updateGatewayTitle') : t('accounts.importGatewayTitle')}>
+          <Stack gap="10px">
+            <Row between wrap>
+              <Text as="strong" size="sm" weight="semibold">
+                {gatewayEditId ? t('accounts.updateGatewayTitle') : t('accounts.importGatewayTitle')}
+              </Text>
+              <Row gap="6px" wrap>
+                <Chip type="button" active={gatewayMode === 'manual'} onClick={() => setGatewayMode('manual')}>
+                  {t('accounts.gatewayModeManual')}
+                </Chip>
+                <Chip type="button" active={gatewayMode === 'json'} onClick={() => setGatewayMode('json')}>
+                  {t('accounts.gatewayModeJson')}
+                </Chip>
+                {hostGateway ? (
+                  <Button
+                    size="sm"
+                    disabled={busy || authInFlight}
+                    onClick={() => submitHostGatewayImport(gatewayEditId ?? undefined)}
+                  >
+                    {t('accounts.importHostGatewayShort', { host: hostGateway.host })}
+                  </Button>
+                ) : null}
+              </Row>
+            </Row>
+            <Text size="xs" tone="muted">
+              {t('accounts.importGatewayHint')}
+            </Text>
+            {gatewayMode === 'manual' ? (
+              <Stack gap="8px">
+                <Field label={t('accounts.gatewayUrlLabel')} required>
+                  <TextInput
+                    type="url"
+                    placeholder={t('accounts.gatewayUrlPlaceholder')}
+                    value={gatewayUrlInput}
+                    onChange={(e) => setGatewayUrlInput(e.target.value)}
+                  />
+                </Field>
+                <Field label={t('accounts.gatewayApiKeyLabel')}>
+                  <SecretInput
+                    hideOnBlur
+                    placeholder={t('accounts.gatewayApiKeyPlaceholder')}
+                    showLabel={t('accounts.showToken')}
+                    hideLabel={t('accounts.hideToken')}
+                    value={gatewayApiKeyInput}
+                    onChange={(e) => setGatewayApiKeyInput(e.target.value)}
+                  />
+                </Field>
+                <Row gap="8px" wrap>
+                  <Field label={t('accounts.gatewayProtocolLabel')}>
+                    <TextInput
+                      type="text"
+                      placeholder="genai"
+                      value={gatewayProtocolInput}
+                      onChange={(e) => setGatewayProtocolInput(e.target.value)}
+                    />
+                  </Field>
+                  <Field label={t('accounts.gatewayDefaultModelLabel')}>
+                    <TextInput
+                      type="text"
+                      placeholder="gemini-4-helium"
+                      value={gatewayDefaultModelInput}
+                      onChange={(e) => setGatewayDefaultModelInput(e.target.value)}
+                    />
+                  </Field>
+                </Row>
+              </Stack>
+            ) : (
+              <Field label={t('accounts.gatewayJsonLabel')}>
+                <Textarea
+                  rows={5}
+                  placeholder={t('accounts.gatewayJsonPlaceholder')}
+                  value={gatewayJsonInput}
+                  onChange={(e) => setGatewayJsonInput(e.target.value)}
+                />
+              </Field>
+            )}
+            <Row gap="8px" wrap>
+              <Button variant="primary" disabled={gatewaySubmitDisabled} onClick={submitGatewayImport}>
+                {gatewayEditId ? t('accounts.updateGatewaySubmit') : t('accounts.importGatewaySubmit')}
+              </Button>
+              <Button disabled={busy} onClick={resetGatewayForm}>
                 {t('accounts.importRtCancel')}
               </Button>
             </Row>
@@ -579,11 +873,23 @@ export function AccountsTab({
               active={active}
               busy={busy}
               authInFlight={authInFlight}
+              hasHostGateway={Boolean(hostGateway)}
               onActivate={() => {
                 void runAction(() => api.activateAccount(account.id), true)
               }}
               onRelogin={() => {
                 void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id }))
+              }}
+              onEditGateway={() => {
+                openGatewayEditor(account)
+              }}
+              onSyncHostGateway={() => {
+                if (!api.syncAccountHostGateway) return
+                void runAction(() => api.syncAccountHostGateway!(account.id), { invalidate: true })
+              }}
+              onToggleAutoSync={(enabled) => {
+                if (!api.setAccountAutoSync) return
+                void runAction(() => api.setAccountAutoSync!(account.id, enabled), false)
               }}
               onRemove={() => {
                 void runAction(() => api.removeAccount(account.id), { invalidate: true })

@@ -37,7 +37,7 @@
 
 - **官方 ACP v1 直连，工具权归属 DSH**：通过 stdio 驱动宿主机官方 `agy acp`，所有文件、命令与 MCP 工具经私有回环多作用域 MCP 桥返回 DSH 执行与审批，完整保留 DSH 沙箱和权限审计。
 - **按账号共享常驻进程 & 跨进程会话恢复**：并发多对话共享常驻进程、自动空闲回收；支持 `session/resume`、`session/fork` 与长历史冷重放预算裁剪。
-- **多账号隔离与实时额度**：除系统默认 `agy` 登录外，支持在独立隔离目录中添加并一键切换个人账号；输入框旁与模型菜单提供 SWR 毫秒级非阻塞额度视图与实时事件推送。
+- **纯隔离多账号与实时额度**：所有账号均运行在独立隔离目录中，支持在设置页一键新增 Google OAuth 登录（含无头回调粘贴）、导入 Refresh Token，或导入 Enterprise LLM Gateway 网关配置（支持从本机 `~/.gemini/config/config.json` 如 `cc-switch` 一键导入并开启自动/手动同步，也支持手动填写或粘贴 JSON）；输入框旁与模型菜单提供 SWR 毫秒级非阻塞额度视图与实时事件推送。
 - **原生思考强度与多模态**：动态对齐各模型声明的 `thought_level` 档位；支持图像输入与按需启用带路径守卫的内置 Nano Banana 生图。
 - **契约门禁保障**：内置离线 SHA-256 契约快照与零 token 真机活体契约测试，紧跟官方 `agy` 与 DSH 版本演进。
 
@@ -50,7 +50,7 @@
 | **2.x** | `>=0.3.0-rc.1 <0.5.0-0` | 同时兼容 DSH `0.3.x` 与 `0.4.x`（含 `0.4.0-alpha.1`），按下方步骤安装 |
 | **1.3.23** | `0.2.x` | 保留此版本，升级 DSH 后再换 2.x |
 
-使用 2.x 需要 Node.js `^24.22.3` 或 `>=26.13.1`，以及有权使用 Antigravity 的 Google 账号。官方 CLI `agy` 推荐并实测基线为 `1.5.32+`（已验证至 `1.6.4`，最低兼容 `1.5.28`，`1.5.32+` 起可通过 `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 释放更高上下文窗口上限）。尚未安装 `agy`？可以稍后在插件设置页安装。
+使用 2.x 需要 Node.js `^24.22.3` 或 `>=26.13.1`，以及有权使用 Antigravity 的 Google 账号或 Enterprise LLM Gateway 网关配置（`~/.gemini/config/config.json`）。官方 CLI `agy` 推荐并实测基线为 `1.5.32+`（已验证至 `1.6.4`，最低兼容 `1.5.28`，`1.5.32+` 起可通过 `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 释放更高上下文窗口上限）。尚未安装 `agy`？可以稍后在插件设置页安装。
 
 ### 1. 安装插件
 
@@ -73,9 +73,13 @@ dsh plugin --profile web add dsh-bundle-antigravity-acp@1.3.23
 
 ### 2. 连接账号
 
-如果页面提示缺少 `agy`，先点击 **安装官方 CLI**。随后点击「新增账号登录」（或点击「导入 RT」迁移本人的 Refresh Token），按页面提示完成 Google 授权；未填写备注名时默认以账号邮箱作为标题。需要切换多个个人账号时，点击目标账号的「使用此账号」。
+2.6.x 起所有账号均采用插件托管的独立隔离目录（不会隐式复用宿主机 `~/.gemini` 登录态）。如果页面提示缺少 `agy`，先点击 **安装官方 CLI**，随后按以下任一方式连接账号：
 
-确认要用的账号带有 **当前使用** 标记。
+- **新增账号登录**：通过官方 Google OAuth 完成授权（支持服务器无浏览器回调粘贴），未填写备注名时默认以邮箱作为标题。
+- **导入 RT**：迁移本人的 Refresh Token，由官方 `agy` 现场刷新校验。
+- **导入网关配置**：支持从宿主机 `~/.gemini/config/config.json`（如 `cc-switch`）一键导入并开启自动同步/随时手动同步，也支持手动填写网关地址与 Key 或粘贴 `config.json`。
+
+需要切换多个账号时点击目标账号的「使用此账号」，并确认要用的账号带有 **当前使用** 标记。
 
 <details>
 <summary>查看账号设置示例</summary>
@@ -104,7 +108,7 @@ dsh plugin --profile web add dsh-bundle-antigravity-acp@1.3.23
 
 **需要单独申请 API Key 吗？**
 
-不需要。插件通过官方 `agy` CLI 使用你的 Antigravity 账号，不提供额外的模型权限或额度。
+普通 Google OAuth 账号不需要：插件通过官方 `agy` CLI 使用你的 Antigravity 账号，不提供额外的模型权限或额度。若你通过 Enterprise LLM Gateway（例如 `cc-switch`）接入，可在「设置 → Antigravity ACP → 账号」点击「导入网关配置」，一键导入并同步本机 `~/.gemini/config/config.json` 或手动填写网关地址与 API Key。
 
 **服务器没有浏览器，怎么登录？**
 

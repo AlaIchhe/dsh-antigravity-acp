@@ -38,6 +38,7 @@ export function AntigravitySettingsCard({
   const [tab, setTab] = React.useState<'account' | 'models' | 'advanced'>('account')
   const {
     models,
+    noAccount,
     loadingModels,
     refreshingModels,
     writable,
@@ -89,6 +90,7 @@ export function AntigravitySettingsCard({
                     models={models}
                     hiddenModels={settings.value.hiddenModels}
                     disabled={!writable}
+                    noAccount={noAccount}
                     loading={loadingModels}
                     refreshing={refreshingModels}
                     saveError={hiddenSaveError}
@@ -97,6 +99,9 @@ export function AntigravitySettingsCard({
                     }}
                     onDismissSaveError={() => {
                       settings.clearError('hiddenModels')
+                    }}
+                    onGoToAccounts={() => {
+                      setTab('account')
                     }}
                     onToggle={toggleModel}
                     onBatchToggle={batchToggleModels}

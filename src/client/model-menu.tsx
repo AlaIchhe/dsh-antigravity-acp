@@ -229,6 +229,19 @@ export function AgYModelMenuPane({
           ) : (
             accounts.map((account) => {
               const isSwitching = switchingId === account.id
+              const subtitle =
+                account.authKind === 'gateway'
+                  ? account.gatewayHost && account.alias !== `Gateway (${account.gatewayHost})`
+                    ? account.gatewayHost
+                    : undefined
+                  : account.email && account.email !== account.alias
+                    ? account.email
+                    : undefined
+              const trailing = !account.ready ? (
+                <Tag>{t('accounts.notReadyTag')}</Tag>
+              ) : account.authKind === 'gateway' ? (
+                <Tag tone="brand">{t('accounts.gatewayTag')}</Tag>
+              ) : undefined
               return (
                 <MenuRadioItem
                   key={account.id}
@@ -238,8 +251,8 @@ export function AgYModelMenuPane({
                   disabled={locked || switchingId !== null}
                   className="antigravity-model-menu-account"
                   label={account.alias}
-                  description={account.email && account.email !== account.alias ? account.email : undefined}
-                  trailing={!account.ready ? <Tag>{t('accounts.notReadyTag')}</Tag> : undefined}
+                  description={subtitle}
+                  trailing={trailing}
                   onClick={() => {
                     void handleSwitch(account.id, account.active)
                   }}

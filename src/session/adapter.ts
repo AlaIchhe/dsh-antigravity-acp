@@ -63,6 +63,8 @@ export interface AntigravityAdapterOptions {
   /** 是否在 `session/new` / `resume` / `fork` 后校验 MCP 桥已收到 `tools/list`；默认对真实 `AgentLink` 开启。 */
   verifyMcpPreload?: boolean
   resolveAccount?: () => AdapterAccountRef | undefined
+  /** `listModels` 前的同步钩子（例如自动同步已开启跟随的本机网关配置）。 */
+  beforeListModels?: () => Promise<void>
   /**
    * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
    * 返回 `remaining` 时改按 DSH 标准 `RATE_LIMIT` 结束本轮（默认重试集合内）。
@@ -221,6 +223,15 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    if (this.#options.beforeListModels) {
+      await this.#options.beforeListModels().catch(() => undefined)
+    }
+    if (this.#options.resolveAccount && !this.#options.resolveAccount()) {
+      throw LlmError.fromFailure({
+        message: '尚未配置 Antigravity 账号，请前往「设置 → Antigravity ACP → 账号」登录、导入 RT 或导入网关配置',
+        code: AGY_ADAPTER_ERROR.NO_ACCOUNT,
+      })
+    }
     return this.#catalog.listVisibleModels(provider)
   }
 

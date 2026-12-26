@@ -27,6 +27,6 @@
 | 变量 | 用途 |
 |---|---|
 | `AGY_CLI_BIN` | 官方 `agy` CLI 路径覆盖，优先级低于 `agyCliPath`。 |
-| `AGY_ACP_ACCOUNTS_DIR` | 多账号根目录覆盖（默认 `~/.antigravity-acp-accounts`）；每个账号目录经官方 `--gemini-dir` + `--app-data-dir antigravity-cli` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 隔离。 |
+| `AGY_ACP_ACCOUNTS_DIR` | 多账号根目录覆盖（默认 `~/.antigravity-acp-accounts`）；每个账号目录经官方 `--gemini-dir` + `--app-data-dir antigravity-cli` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 隔离。支持 OAuth、RT 导入与 Enterprise LLM Gateway（`<accountDir>/.gemini/config/config.json`，仅白名单复制 `gateway` 与 `models` 段，可选自动/手动同步宿主机 `~/.gemini/config/config.json`）。 |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`（含小写） | `proxyUrl` 留空时继承的宿主代理环境。 |
 | `DSH_HOME` | 数据缓存目录（`catalog.json`、`sessions.json`）所在宿主目录。 |

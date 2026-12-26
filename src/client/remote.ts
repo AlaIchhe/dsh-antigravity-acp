@@ -9,6 +9,7 @@ import {
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   type AntigravityEvent,
   type AntigravityRawRemoteFace,
+  type ImportGatewayConfigRequest,
   type ImportRefreshTokenRequest,
   type InstallCliResult,
   type ModelsResult,
@@ -92,6 +93,9 @@ export interface AntigravityClientApi {
   listAccounts(): Promise<AccountsResult>
   startAccountLogin(req: StartLoginRequest): Promise<AccountsResult>
   importAccountRefreshToken(req: ImportRefreshTokenRequest): Promise<AccountsResult>
+  importAccountGateway?(req: ImportGatewayConfigRequest): Promise<AccountsResult>
+  syncAccountHostGateway?(id: string): Promise<AccountsResult>
+  setAccountAutoSync?(id: string, enabled: boolean): Promise<AccountsResult>
   submitAccountCallback(callbackUrl: string): Promise<AccountsResult>
   cancelAccountLogin(): Promise<AccountsResult>
   activateAccount(id: string): Promise<AccountsResult>
@@ -583,6 +587,13 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const wasCold = activeAccountIdCache === undefined || activeAccountIdCache === null
       return mutateAccounts((face) => face.importAccountRefreshToken?.(req), { forceSwitch: wasCold })
     },
+    importAccountGateway: (req) => {
+      const wasCold = activeAccountIdCache === undefined || activeAccountIdCache === null
+      return mutateAccounts((face) => face.importAccountGateway?.(req), { forceSwitch: wasCold })
+    },
+    syncAccountHostGateway: (id) =>
+      mutateAccounts((face) => face.syncAccountHostGateway?.({ id }), { forceSwitch: activeAccountIdCache === id }),
+    setAccountAutoSync: (id, enabled) => mutateAccounts((face) => face.setAccountAutoSync?.({ id, enabled })),
     submitAccountCallback: (callbackUrl) => mutateAccounts((face) => face.submitAccountCallback?.({ callbackUrl })),
     cancelAccountLogin: () => mutateAccounts((face) => face.cancelAccountLogin?.()),
     activateAccount: (id) =>

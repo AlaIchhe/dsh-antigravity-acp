@@ -118,6 +118,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     loadCliModels: async (_force, signal) => {
       const cliPath = findCli()
       if (!cliPath) return []
+      await accounts.syncHostGatewayIfNeeded().catch(() => undefined)
       const account = accounts.active()
       if (!account) return []
       return fetchAgyModels(cliRun, cliPath, account.dir, signal)
@@ -135,6 +136,9 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     subprocess: ctx.subprocess,
     readConfig: () => config,
     resolveAccount: () => accounts.active(),
+    beforeResolveAccount: async () => {
+      await accounts.syncHostGatewayIfNeeded()
+    },
     cacheDir,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
     resolveOtelConfig: () => adapterRef?.ensureOtelConfig() ?? Promise.resolve(undefined),
@@ -155,11 +159,15 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     recycleLink: (link) => runtime.recycle(link),
     retireLink: (link) => runtime.retireLink(link),
     resolveAccount: () => accounts.active(),
+    beforeListModels: async () => {
+      await accounts.syncHostGatewayIfNeeded()
+    },
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)
     },
     // 429 / 额度耗尽通告的交叉校验：绕开 Host 侧 2 分钟额度缓存，现场强制读一次 `agy usage --json`。
     probeQuotaAllowance: (model, account, signal, probeOptions) => {
+      if (account?.authKind === 'gateway') return Promise.resolve('unknown')
       const cliPath = findCli()
       if (!cliPath) return Promise.resolve('unknown')
       return probeQuotaAllowance(cliRun, cliPath, model, account?.dir, signal, probeOptions)
@@ -283,9 +291,19 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     },
     listModels: async (force) => {
       try {
-        const hasActiveAccount = accounts.active() !== undefined
-        if (findCli() && hasActiveAccount) await catalog.refreshCliModels(force)
-        else if (force && hasActiveAccount) await adapter.discoverModels()
+        await accounts.syncHostGatewayIfNeeded().catch(() => undefined)
+        const activeAccount = accounts.active()
+        if (!activeAccount) {
+          return {
+            status: 'ok',
+            models: [],
+            reason: 'no-account',
+            message: '尚未配置 Antigravity 账号，请前往「账号」页登录、导入 RT 或导入网关配置',
+            messageKey: 'rpc.models.noAccount',
+          }
+        }
+        if (findCli()) await catalog.refreshCliModels(force)
+        else if (force) await adapter.discoverModels()
         const models = await catalog.listAllModels(AGY_PROVIDER_ID)
         return {
           status: 'ok',

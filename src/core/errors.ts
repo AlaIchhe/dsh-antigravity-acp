@@ -46,6 +46,8 @@ export type AgyBridgeErrorCode = (typeof AGY_BRIDGE_ERROR)[keyof typeof AGY_BRID
 export const AGY_ADAPTER_ERROR = {
   SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
   MCP_PRELOAD_FAILED: 'AGY_MCP_PRELOAD_FAILED',
+  /** 尚未配置或登录任何受管 Antigravity 账号（用于向 DSH 模型目录显式汇报原因而非静默空列表）。 */
+  NO_ACCOUNT: 'AGY_NO_ACCOUNT',
   /** 与 DSH `@deepseek-ai/dsh-llm` 标准 `TRANSPORT` 码对齐（在默认重试集合内，供 `dsh-llm-retry` 指数退避重试）。 */
   TRANSPORT: 'TRANSPORT',
   /** 与 DSH `@deepseek-ai/dsh-llm` 标准 `TIMEOUT` 码对齐（在默认重试集合内，供 `dsh-llm-retry` 指数退避重试）。 */

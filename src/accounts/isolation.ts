@@ -17,11 +17,26 @@ import {
   appDataDirOf,
   CLI_TOKEN_FILENAME,
   CLI_TOKEN_SUBPATH,
+  CLI_USER_CONFIG_FILENAME,
+  CLI_USER_CONFIG_SUBPATH,
   geminiDirOf,
+  userConfigDirOf,
+  userConfigPathOf,
 } from '../runtime/agy-paths.js'
 import { writeAtomicJson, writeAtomicJsonSync } from '../storage/atomic-fs.js'
+import { readVerifiedGatewayConfig } from './gateway-config.js'
 
-export { APP_DATA_DIR_NAME, appDataDirOf, CLI_TOKEN_FILENAME, CLI_TOKEN_SUBPATH, geminiDirOf }
+export {
+  APP_DATA_DIR_NAME,
+  appDataDirOf,
+  CLI_TOKEN_FILENAME,
+  CLI_TOKEN_SUBPATH,
+  CLI_USER_CONFIG_FILENAME,
+  CLI_USER_CONFIG_SUBPATH,
+  geminiDirOf,
+  userConfigDirOf,
+  userConfigPathOf,
+}
 
 export const ISOLATION_UNVERIFIED_FILENAME = '.dsh-isolation-unverified'
 
@@ -93,7 +108,7 @@ export function snapshotIsolatedStoreFiles(accountDir: string): Map<string, Stor
 }
 
 export function hasIsolatedStoreFile(accountDir: string): boolean {
-  return snapshotIsolatedStoreFiles(accountDir).size > 0
+  return snapshotIsolatedStoreFiles(accountDir).size > 0 || readVerifiedGatewayConfig(accountDir) !== undefined
 }
 
 export function hasVerifiedIsolatedSignIn(accountDir: string): boolean {

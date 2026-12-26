@@ -69,16 +69,26 @@ export function normalizeAccounts(baseDir: string, raw: unknown): AccountRecord[
     const dir = row.dir
     if (!isContainedDir(baseDir, dir)) continue
     const email = typeof row.email === 'string' && row.email.trim() ? row.email.trim().slice(0, 254) : undefined
+    const authKind = row.authKind === 'gateway' || row.authKind === 'oauth' ? row.authKind : undefined
+    const gatewayUrl =
+      typeof row.gatewayUrl === 'string' && row.gatewayUrl.trim() ? row.gatewayUrl.trim().slice(0, 2048) : undefined
+    const gatewayHost =
+      typeof row.gatewayHost === 'string' && row.gatewayHost.trim() ? row.gatewayHost.trim().slice(0, 255) : undefined
+    const autoSyncHostConfig = typeof row.autoSyncHostConfig === 'boolean' ? row.autoSyncHostConfig : undefined
     const alias =
       typeof row.alias === 'string' && row.alias.trim()
         ? row.alias.trim().slice(0, 80)
-        : (email ?? `账号 ${accounts.length + 1}`)
+        : (email ?? (gatewayHost ? `Gateway (${gatewayHost})` : `账号 ${accounts.length + 1}`))
     const createdAt = typeof row.createdAt === 'number' && Number.isFinite(row.createdAt) ? row.createdAt : Date.now()
     seen.add(id)
     accounts.push({
       id,
       alias,
       ...(email ? { email } : {}),
+      ...(authKind ? { authKind } : {}),
+      ...(gatewayUrl ? { gatewayUrl } : {}),
+      ...(gatewayHost ? { gatewayHost } : {}),
+      ...(autoSyncHostConfig !== undefined ? { autoSyncHostConfig } : {}),
       dir,
       createdAt,
     })

@@ -33,6 +33,7 @@ interface ResolvedAccountRef {
   readonly id: string
   readonly home: string
   readonly revision: number
+  readonly authKind?: 'oauth' | 'gateway'
 }
 
 interface QuotaCacheEntry {
@@ -96,6 +97,23 @@ function accountMissingSnapshot(updatedAt: string, requestedModel?: string): Quo
   }
 }
 
+function gatewayUnsupportedSnapshot(updatedAt: string, accountId: string, requestedModel?: string): QuotaSnapshot {
+  return {
+    status: 'error',
+    updatedAt,
+    accountId,
+    groups: [],
+    ...(requestedModel ? { requestedModel } : {}),
+    stale: false,
+    refreshing: false,
+    error: {
+      code: 'gateway-unsupported',
+      message: 'Enterprise LLM Gateway 账号不支持官方额度查询（额度由网关侧管理）',
+      messageKey: 'rpc.quota.gatewayUnsupported',
+    },
+  }
+}
+
 export class QuotaStore {
   readonly #options: QuotaStoreOptions
   readonly #entries = new Map<string, QuotaCacheEntry>()
@@ -153,6 +171,9 @@ export class QuotaStore {
     const account = this.#resolveAccount(parsed.accountId)
     if (!account) {
       return accountMissingSnapshot(new Date(now).toISOString(), parsed.model)
+    }
+    if (account.authKind === 'gateway') {
+      return gatewayUnsupportedSnapshot(new Date(now).toISOString(), account.id, parsed.model)
     }
     const cli = this.#options.resolveCli?.()
     if (!cli) {
@@ -227,6 +248,9 @@ export class QuotaStore {
     const account = this.#resolveAccount(requestedId)
     if (!account) {
       return accountMissingSnapshot(new Date(this.#now()).toISOString(), parsed?.model)
+    }
+    if (account.authKind === 'gateway') {
+      return gatewayUnsupportedSnapshot(new Date(this.#now()).toISOString(), account.id, parsed?.model)
     }
     const force = parsed?.force === true
     const entry = this.#entryFor(account.id)
@@ -424,11 +448,11 @@ export class QuotaStore {
     if (id !== undefined) {
       const found = this.#options.accounts.resolve(id)
       if (!found) throw new Error('账号不存在或已删除')
-      return { id: found.id, home: found.home, revision: found.revision }
+      return { id: found.id, home: found.home, revision: found.revision, authKind: found.authKind }
     }
     const found = this.#options.accounts.active()
     if (!found) return undefined
-    return { id: found.id, home: found.home, revision: found.revision }
+    return { id: found.id, home: found.home, revision: found.revision, authKind: found.authKind }
   }
 
   #entryFor(key: string): QuotaCacheEntry {

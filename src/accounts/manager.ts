@@ -6,7 +6,9 @@
  */
 import { randomBytes } from 'node:crypto'
 import { statSync } from 'node:fs'
+import { join } from 'node:path'
 import { redactSensitiveText } from '../runtime/redact.js'
+import type { ImportGatewayConfigRequest } from '../shared/rpc-contract.js'
 import type { AgyAuthDriver, AgyInteractiveLoginSession } from './agy-auth-driver.js'
 import {
   type AccountsLogger,
@@ -19,6 +21,15 @@ import {
   replaceAccountDir,
   settleAuthOpBounded,
 } from './auth-tx.js'
+import {
+  buildManualGatewayConfig,
+  type ParsedGatewayConfig,
+  parseGatewayConfigJsonText,
+  readHostGatewayConfig,
+  readHostGatewayConfigStatSig,
+  readVerifiedGatewayConfig,
+  writeIsolatedGatewayConfig,
+} from './gateway-config.js'
 import {
   clearIsolationUnverified,
   ensureAccountSubdirs,
@@ -33,7 +44,14 @@ import {
 import { accountsFilePath } from './paths.js'
 import { extractRefreshTokenInput } from './rt-parser.js'
 import { type AccountsFile, loadAccountsFile, saveAccountsFile } from './store.js'
-import type { AccountAuthView, AccountRecord, AccountView, ResolvedAccount } from './types.js'
+import type {
+  AccountAuthKind,
+  AccountAuthView,
+  AccountRecord,
+  AccountView,
+  HostGatewayView,
+  ResolvedAccount,
+} from './types.js'
 
 export { extractRefreshTokenInput }
 
@@ -41,6 +59,7 @@ export interface AccountsSnapshot {
   accounts: AccountView[]
   activeAccountId: string | null
   auth: AccountAuthView
+  hostGateway?: HostGatewayView
 }
 
 export interface AccountActionResult {
@@ -52,6 +71,8 @@ export interface AccountActionResult {
 
 export interface AccountsManagerOptions {
   baseDir: string
+  /** 宿主机 HOME 目录覆写（用于测试；默认 `os.homedir()`），仅用于只读探测/导入 `~/.gemini/config/config.json`。 */
+  hostHomeDir?: string
   now?: () => number
   randomId?: () => string
   /** 官方 `agy` 登录与登录态探测驱动；未注入时仅能管理已有目录与切换账号。 */
@@ -69,8 +90,15 @@ export interface AccountsManagerOptions {
 }
 
 export interface AccountChangeEvent {
-  readonly kind: 'activate' | 'remove' | 'login'
+  readonly kind: 'activate' | 'remove' | 'login' | 'update'
   readonly accountId: string
+}
+
+interface AccountCommitMetadata {
+  readonly authKind: AccountAuthKind
+  readonly gatewayUrl?: string
+  readonly gatewayHost?: string
+  readonly autoSyncHostConfig?: boolean
 }
 
 const AUTH_TERMINAL_RESET_MS = 15_000
@@ -85,8 +113,11 @@ export class AccountsManager {
   private lastDiskSig: string | undefined
   private readonly revisions = new Map<string, number>()
   private readonly knownIds = new Set<string>()
+  private readonly lastSyncedHostStat = new Map<string, string>()
+  private readonly autoSyncInflight = new Map<string, Promise<{ synced: boolean; accountId?: string }>>()
   private readonly changeListeners = new Set<(event: AccountChangeEvent) => void>()
   private readonly baseDir: string
+  private readonly hostHomeDir: string | undefined
   private readonly now: () => number
   private readonly randomId: () => string
   private readonly authDriver: AgyAuthDriver | undefined
@@ -98,6 +129,7 @@ export class AccountsManager {
 
   constructor(options: AccountsManagerOptions) {
     this.baseDir = options.baseDir
+    this.hostHomeDir = options.hostHomeDir
     this.now = options.now ?? Date.now
     this.randomId = options.randomId ?? (() => `acc_${this.now()}_${randomBytes(4).toString('hex')}`)
     this.authDriver = options.authDriver
@@ -123,15 +155,45 @@ export class AccountsManager {
   snapshot(): AccountsSnapshot {
     this.syncFromDisk()
     const activeId = this.activeRecordId()
-    const accounts: AccountView[] = this.file.accounts.map((row) => ({
-      id: row.id,
-      alias: row.alias,
-      ...(row.email ? { email: row.email } : {}),
-      active: activeId === row.id,
-      ready: hasVerifiedIsolatedSignIn(row.dir),
-      createdAt: row.createdAt,
-    }))
-    return { accounts, activeAccountId: activeId, auth: { ...this.auth } }
+    const hostGatewaySnap = readHostGatewayConfig(this.hostHomeDir)
+    const hostGateway: HostGatewayView | undefined = hostGatewaySnap
+      ? {
+          url: hostGatewaySnap.summary.url,
+          host: hostGatewaySnap.summary.host,
+          ...(hostGatewaySnap.summary.wireProtocol ? { wireProtocol: hostGatewaySnap.summary.wireProtocol } : {}),
+          ...(hostGatewaySnap.summary.defaultModelId ? { defaultModelId: hostGatewaySnap.summary.defaultModelId } : {}),
+        }
+      : undefined
+    const accounts: AccountView[] = this.file.accounts.map((row) => {
+      const gwSummary = readVerifiedGatewayConfig(row.dir)
+      const authKind: AccountAuthKind = row.authKind ?? (gwSummary ? 'gateway' : 'oauth')
+      const gatewayHost = gwSummary?.host ?? row.gatewayHost
+      const gatewayUrl = gwSummary?.url ?? row.gatewayUrl
+      const hostSyncOutOfDate =
+        authKind === 'gateway' &&
+        hostGatewaySnap !== undefined &&
+        gwSummary !== undefined &&
+        hostGatewaySnap.summary.digest !== gwSummary.digest
+      return {
+        id: row.id,
+        alias: row.alias,
+        ...(row.email ? { email: row.email } : {}),
+        authKind,
+        ...(gatewayHost ? { gatewayHost } : {}),
+        ...(gatewayUrl ? { gatewayUrl } : {}),
+        ...(row.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: row.autoSyncHostConfig } : {}),
+        ...(hostSyncOutOfDate ? { hostSyncOutOfDate: true } : {}),
+        active: activeId === row.id,
+        ready: hasVerifiedIsolatedSignIn(row.dir),
+        createdAt: row.createdAt,
+      }
+    })
+    return {
+      accounts,
+      activeAccountId: activeId,
+      auth: { ...this.auth },
+      ...(hostGateway ? { hostGateway } : {}),
+    }
   }
 
   active(): ResolvedAccount | undefined {
@@ -144,9 +206,15 @@ export class AccountsManager {
     this.syncFromDisk()
     const found = this.file.accounts.find((row) => row.id === id)
     if (!found) return undefined
+    const gwSummary = readVerifiedGatewayConfig(found.dir)
+    const authKind: AccountAuthKind = found.authKind ?? (gwSummary ? 'gateway' : 'oauth')
+    const gatewayHost = gwSummary?.host ?? found.gatewayHost
     return {
       id: found.id,
       alias: found.alias,
+      authKind,
+      ...(gatewayHost ? { gatewayHost } : {}),
+      ...(found.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: found.autoSyncHostConfig } : {}),
       home: found.dir,
       dir: found.dir,
       revision: this.revisions.get(found.id) ?? 0,
@@ -351,6 +419,7 @@ export class AccountsManager {
       const autoActivated = await this.commitStagedAccount(
         target,
         probe.email,
+        { authKind: 'oauth' },
         isStale,
         () => {
           movedToTarget = true
@@ -377,6 +446,301 @@ export class AccountsManager {
       if (this.activeOp === op) this.activeOp = undefined
       resolveDone()
     }
+  }
+
+  /**
+   * 导入 Enterprise LLM Gateway 隔离账号（支持宿主机 `~/.gemini/config/config.json` 一键导入、
+   * 粘贴完整 `config.json` 与手动填写 URL/Key/协议/默认模型）。
+   * 仅复制白名单 `gateway` + `models` 段到隔离目录，并交由官方 `agy login --status` 验真后原子提交。
+   */
+  async importGatewayConfig(input: ImportGatewayConfigRequest): Promise<AccountActionResult> {
+    this.assertReadyForAuth()
+    const driver = this.requireAuthDriver()
+    const parsed = this.parseGatewayImportInput(input)
+    const mode = input.mode ?? 'add'
+    const existingRecord = mode === 'relogin' ? this.file.accounts.find((row) => row.id === input.id) : undefined
+    const preserveExistingDir =
+      mode === 'relogin' && existingRecord !== undefined && this.resolveRecordAuthKind(existingRecord) === 'gateway'
+
+    const target = prepareLoginTarget({
+      mode,
+      id: input.id,
+      alias: input.alias,
+      stagingKind: 'gw',
+      baseDir: this.baseDir,
+      accounts: this.file.accounts,
+      now: this.now,
+      randomId: this.randomId,
+    })
+
+    const op: Extract<ActiveAuthOp, { kind: 'importing' }> = {
+      kind: 'importing',
+      target,
+      abort: new AbortController(),
+      cancelled: false,
+    }
+    this.activeOp = op
+    this.setAuth({
+      phase: 'exchanging',
+      message: '正在交由官方 agy 验证网关配置…',
+      messageKey: 'rpc.auth.importingGateway',
+      accountId: target.id,
+      startedAt: this.now(),
+    })
+
+    let resolveDone!: () => void
+    op.done = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+
+    const isStale = () => this.disposed || op.cancelled || this.activeOp !== op
+    const ensureActive = (): void => {
+      if (this.disposed) throw new Error('插件已停止，导入已取消')
+      if (op.cancelled || this.activeOp !== op) throw new Error('导入已取消')
+      if (target.kind === 'relogin') {
+        this.syncFromDisk()
+        if (!this.file.accounts.some((row) => row.id === target.id)) {
+          throw new Error('目标账号已删除，导入已取消')
+        }
+      }
+    }
+
+    const autoSyncHostConfig =
+      input.autoSyncHostConfig !== undefined
+        ? input.autoSyncHostConfig
+        : input.source === 'host'
+          ? true
+          : (existingRecord?.autoSyncHostConfig ?? false)
+    const metadata: AccountCommitMetadata = {
+      authKind: 'gateway',
+      gatewayUrl: parsed.summary.url,
+      gatewayHost: parsed.summary.host,
+      autoSyncHostConfig,
+    }
+
+    let movedToTarget = false
+    try {
+      ensureAccountSubdirs(target.staging)
+      markIsolationUnverified(target.staging)
+      await writeIsolatedGatewayConfig(target.staging, parsed.config)
+      ensureActive()
+
+      const probe = await driver.probeAccountStatus({
+        accountDir: target.staging,
+        timeoutMs: 25_000,
+        signal: op.abort.signal,
+      })
+      ensureActive()
+      if (!probe.signedIn) {
+        throw new Error(
+          probe.error
+            ? `官方 agy 无法验证该网关配置：${probe.error}`
+            : '官方 agy 未识别该网关配置，请检查 gateway.enabled 与 gateway.url',
+        )
+      }
+      if (!readVerifiedGatewayConfig(target.staging)) {
+        throw new Error('隔离目录网关配置校验未通过，已中止导入')
+      }
+      clearIsolationUnverified(target.staging)
+
+      let autoActivated = false
+      if (preserveExistingDir) {
+        await this.applyGatewayConfigInPlace(target.id, parsed, metadata)
+        await removePathQuietly(target.staging, this.log)
+      } else {
+        autoActivated =
+          (await this.commitStagedAccount(
+            target,
+            undefined,
+            metadata,
+            isStale,
+            () => {
+              movedToTarget = true
+            },
+            true,
+          )) ?? false
+      }
+
+      if (input.source === 'host') {
+        const sig = readHostGatewayConfigStatSig(this.hostHomeDir)
+        if (sig !== 'ENOENT' && sig !== 'NOT_FILE' && sig !== 'ERR') {
+          this.lastSyncedHostStat.set(target.id, sig)
+        }
+      }
+
+      const doneMessage =
+        mode === 'relogin'
+          ? '网关配置已更新并经官方 agy 验证'
+          : autoActivated
+            ? '网关账号导入成功（已由官方 agy 校验），已切换到该账号'
+            : '网关账号导入成功（已由官方 agy 校验）；点「使用此账号」切换'
+      const doneMessageKey =
+        mode === 'relogin'
+          ? 'rpc.auth.gatewayUpdated'
+          : autoActivated
+            ? 'rpc.auth.gatewayDoneActivated'
+            : 'rpc.auth.gatewayDone'
+      this.setAuth({ phase: 'done', message: doneMessage, messageKey: doneMessageKey, accountId: target.id })
+      this.emitChange({ kind: 'login', accountId: target.id })
+      return { snapshot: this.snapshot(), message: doneMessage, messageKey: doneMessageKey }
+    } catch (error) {
+      await removePathQuietly(target.staging, this.log)
+      if (movedToTarget) await this.rollbackMovedTarget(target)
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+      if (!isStale()) {
+        this.setAuth({ phase: 'failed', message, accountId: target.id })
+        this.log?.warn?.('antigravity-acp: 网关配置导入失败', message)
+      }
+      throw new Error(message)
+    } finally {
+      if (this.activeOp === op) this.activeOp = undefined
+      resolveDone()
+    }
+  }
+
+  /** 手动将宿主机 `~/.gemini/config/config.json` 同步到指定隔离网关账号（保留对话目录，零历史丢失）。 */
+  async syncHostGateway(id: string): Promise<AccountActionResult> {
+    this.syncFromDisk()
+    const record = this.file.accounts.find((row) => row.id === id)
+    if (!record) throw new Error('账号不存在或已删除')
+    const host = readHostGatewayConfig(this.hostHomeDir)
+    if (!host) {
+      throw new Error('未在宿主机 ~/.gemini/config/config.json 检测到已启用的网关配置')
+    }
+    const current = readVerifiedGatewayConfig(record.dir)
+    if (current && current.digest === host.summary.digest && hasVerifiedIsolatedSignIn(record.dir)) {
+      const sig = readHostGatewayConfigStatSig(this.hostHomeDir)
+      if (sig !== 'ENOENT' && sig !== 'NOT_FILE' && sig !== 'ERR') {
+        this.lastSyncedHostStat.set(id, sig)
+      }
+      return {
+        snapshot: this.snapshot(),
+        message: '已与本机网关配置一致，无需更新',
+        messageKey: 'rpc.auth.gatewaySyncUpToDate',
+      }
+    }
+    const res = await this.importGatewayConfig({
+      mode: 'relogin',
+      id: record.id,
+      source: 'host',
+      ...(record.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: record.autoSyncHostConfig } : {}),
+    })
+    return {
+      ...res,
+      message: `已从本机同步网关配置（${host.summary.host}）`,
+      messageKey: 'rpc.auth.gatewaySynced',
+      messageParams: { host: host.summary.host },
+    }
+  }
+
+  /** 切换指定网关账号的「自动跟随本机 `~/.gemini/config/config.json` 同步」开关。 */
+  async setAutoSyncHostConfig(id: string, enabled: boolean): Promise<AccountActionResult> {
+    this.syncFromDisk()
+    const record = this.file.accounts.find((row) => row.id === id)
+    if (!record) throw new Error('账号不存在或已删除')
+    if (this.resolveRecordAuthKind(record) !== 'gateway') {
+      throw new Error('仅网关账号支持跟随本机 config.json 自动同步')
+    }
+    record.autoSyncHostConfig = enabled
+    this.persist()
+    if (!enabled) {
+      this.lastSyncedHostStat.delete(id)
+    } else {
+      await this.syncHostGatewayIfNeeded(id).catch((error) => {
+        this.log?.warn?.('antigravity-acp: 开启自动同步后首次检查失败', error)
+      })
+    }
+    this.emitChange({ kind: 'update', accountId: id })
+    return {
+      snapshot: this.snapshot(),
+      message: enabled ? '已开启本机网关配置自动同步' : '已关闭本机网关配置自动同步',
+      messageKey: enabled ? 'rpc.accounts.autoSyncOn' : 'rpc.accounts.autoSyncOff',
+    }
+  }
+
+  /**
+   * 自动同步引擎（供 `listAccounts`、`listModels`、新回合 `getLink` 等安全边界调用）：
+   * - 未开启 `autoSyncHostConfig` 时零 I/O 立刻返回；
+   * - 宿主机 `config.json` stat 未变化时仅做单次 `statSync`，零 JSON 解析与零子进程；
+   * - 宿主机文件缺失、半写或网关被禁用时严格 fail-closed，保留隔离账号现有可用配置绝不破坏；
+   * - 发生真实变更时先在临时目录经 `agy login --status` 验真，再原子覆写隔离 `config.json` 并递增 revision，
+   *   自动触发旧 ACP 进程优雅排空与模型目录刷新（不中断在途对话、不丢失对话历史）。
+   */
+  async syncHostGatewayIfNeeded(accountId?: string): Promise<{ synced: boolean; accountId?: string }> {
+    if (this.disposed || this.activeOp) return { synced: false }
+    this.syncFromDisk()
+    const targetId = accountId ?? this.activeRecordId()
+    if (!targetId) return { synced: false }
+    const record = this.file.accounts.find((row) => row.id === targetId)
+    if (!record?.autoSyncHostConfig || this.resolveRecordAuthKind(record) !== 'gateway') {
+      return { synced: false }
+    }
+
+    const sig = readHostGatewayConfigStatSig(this.hostHomeDir)
+    if (sig === 'ENOENT' || sig === 'NOT_FILE' || sig === 'ERR') {
+      return { synced: false }
+    }
+    if (this.lastSyncedHostStat.get(record.id) === sig) {
+      return { synced: false }
+    }
+
+    const existingInflight = this.autoSyncInflight.get(record.id)
+    if (existingInflight) return existingInflight
+
+    const task = (async (): Promise<{ synced: boolean; accountId?: string }> => {
+      try {
+        const host = readHostGatewayConfig(this.hostHomeDir)
+        if (!host) return { synced: false }
+        const current = readVerifiedGatewayConfig(record.dir)
+        if (current && current.digest === host.summary.digest && hasVerifiedIsolatedSignIn(record.dir)) {
+          this.lastSyncedHostStat.set(record.id, sig)
+          return { synced: false }
+        }
+        if (this.authDriver) {
+          const staging = join(this.baseDir, `.staging-gw-sync-${record.id}-${this.now()}`)
+          try {
+            ensureAccountSubdirs(staging)
+            markIsolationUnverified(staging)
+            await writeIsolatedGatewayConfig(staging, host.config)
+            const probe = await this.authDriver.probeAccountStatus({
+              accountDir: staging,
+              timeoutMs: 20_000,
+            })
+            if (!probe.signedIn) {
+              this.log?.warn?.(
+                `antigravity-acp: 宿主机网关配置验真失败，已跳过自动同步以保护隔离账号（${record.id}）`,
+                probe.error,
+              )
+              return { synced: false }
+            }
+          } finally {
+            await removePathQuietly(staging, this.log)
+          }
+        }
+        if (this.disposed) return { synced: false }
+        await this.applyGatewayConfigInPlace(record.id, host, {
+          authKind: 'gateway',
+          gatewayUrl: host.summary.url,
+          gatewayHost: host.summary.host,
+          autoSyncHostConfig: true,
+        })
+        this.lastSyncedHostStat.set(record.id, sig)
+        this.emitChange({ kind: 'login', accountId: record.id })
+        this.log?.info?.(`antigravity-acp: 已自动同步本机网关配置到账号 ${record.id}（${host.summary.host}）`)
+        return { synced: true, accountId: record.id }
+      } catch (error) {
+        this.log?.warn?.(`antigravity-acp: 自动同步本机网关配置失败（${record.id}），继续沿用隔离配置`, error)
+        return { synced: false }
+      }
+    })()
+
+    const tracked = task.finally(() => {
+      if (this.autoSyncInflight.get(record.id) === tracked) {
+        this.autoSyncInflight.delete(record.id)
+      }
+    })
+    this.autoSyncInflight.set(record.id, tracked)
+    return tracked
   }
 
   async cancelLogin(): Promise<AccountActionResult> {
@@ -434,6 +798,7 @@ export class AccountsManager {
     }
     this.persist()
     this.revisions.delete(id)
+    this.lastSyncedHostStat.delete(id)
     if (cancelledOp) {
       await settleAuthOpBounded(cancelledOp.done, CANCEL_SETTLE_WAIT_MS)
       await removePathQuietly(cancelledOp.target.staging, this.log)
@@ -527,6 +892,7 @@ export class AccountsManager {
       const autoActivated = await this.commitStagedAccount(
         target,
         email,
+        { authKind: 'oauth' },
         isStale,
         () => {
           movedToTarget = true
@@ -552,13 +918,66 @@ export class AccountsManager {
     }
   }
 
+  private resolveRecordAuthKind(record: AccountRecord): AccountAuthKind {
+    if (record.authKind) return record.authKind
+    return readVerifiedGatewayConfig(record.dir) ? 'gateway' : 'oauth'
+  }
+
+  private parseGatewayImportInput(input: ImportGatewayConfigRequest): ParsedGatewayConfig {
+    if (input.source === 'host') {
+      const host = readHostGatewayConfig(this.hostHomeDir)
+      if (!host) {
+        throw new Error('未在宿主机 ~/.gemini/config/config.json 检测到已启用的网关配置')
+      }
+      return host
+    }
+    if (input.source === 'json') {
+      return parseGatewayConfigJsonText(input.configJson ?? '')
+    }
+    return buildManualGatewayConfig({
+      url: input.url ?? '',
+      apiKey: input.apiKey,
+      wireProtocol: input.wireProtocol,
+      defaultModelId: input.defaultModelId,
+    })
+  }
+
   /**
-   * 统一的暂存目录提交事务（`finishLogin` 与 `importRefreshToken` 共用）：
+   * 原子更新已有网关账号的 `<accountDir>/.gemini/config/config.json` 与元数据，
+   * 保留该账号目录下的对话历史（`conversations/*.db`）与设置，仅递增 revision 以优雅排空旧常驻 ACP 进程。
+   */
+  private async applyGatewayConfigInPlace(
+    accountId: string,
+    parsed: ParsedGatewayConfig,
+    metadata: AccountCommitMetadata,
+  ): Promise<void> {
+    this.syncFromDisk()
+    const record = this.file.accounts.find((row) => row.id === accountId)
+    if (!record) throw new Error('目标账号已删除，同步已取消')
+    ensureAccountSubdirs(record.dir)
+    await writeIsolatedGatewayConfig(record.dir, parsed.config)
+    clearIsolationUnverified(record.dir)
+    const oldDefaultAlias = record.gatewayHost ? `Gateway (${record.gatewayHost})` : undefined
+    record.authKind = 'gateway'
+    if (metadata.gatewayUrl) record.gatewayUrl = metadata.gatewayUrl
+    if (metadata.gatewayHost) record.gatewayHost = metadata.gatewayHost
+    if (metadata.autoSyncHostConfig !== undefined) record.autoSyncHostConfig = metadata.autoSyncHostConfig
+    if (metadata.gatewayHost && (!record.alias || (oldDefaultAlias && record.alias === oldDefaultAlias))) {
+      record.alias = `Gateway (${metadata.gatewayHost})`
+    }
+    delete record.email
+    this.persist()
+    this.revisions.set(accountId, (this.revisions.get(accountId) ?? 0) + 1)
+  }
+
+  /**
+   * 统一的暂存目录提交事务（`finishLogin`、`importRefreshToken` 与 `importGatewayConfig` 共用）：
    * 返回 `boolean` 表示是否自动切换为当前账号；仅在 `throwOnCancel=false` 且被取消/删除时返回 `undefined`。
    */
   private async commitStagedAccount(
     target: LoginTarget,
     email: string | undefined,
+    metadata: AccountCommitMetadata,
     isStale: () => boolean,
     onMoved: () => void,
     throwOnCancel: boolean,
@@ -601,7 +1020,7 @@ export class AccountsManager {
 
     let autoActivated = false
     if (target.kind === 'add') {
-      autoActivated = this.commitNewAccount(target, target.home, email)
+      autoActivated = this.commitNewAccount(target, target.home, email, metadata)
     } else {
       this.syncFromDisk()
       const record = this.file.accounts.find((row) => row.id === target.id)
@@ -609,11 +1028,26 @@ export class AccountsManager {
         await removePathQuietly(target.home, this.log)
         return abortOrReturn('目标账号已删除，登录已取消')
       }
-      if (email) {
-        if (!record.alias || record.alias === record.email) {
-          record.alias = email
+      record.authKind = metadata.authKind
+      if (metadata.authKind === 'gateway') {
+        const oldDefaultAlias = record.gatewayHost ? `Gateway (${record.gatewayHost})` : undefined
+        if (metadata.gatewayUrl) record.gatewayUrl = metadata.gatewayUrl
+        if (metadata.gatewayHost) record.gatewayHost = metadata.gatewayHost
+        if (metadata.autoSyncHostConfig !== undefined) record.autoSyncHostConfig = metadata.autoSyncHostConfig
+        if (metadata.gatewayHost && (!record.alias || (oldDefaultAlias && record.alias === oldDefaultAlias))) {
+          record.alias = `Gateway (${metadata.gatewayHost})`
         }
-        record.email = email
+        delete record.email
+      } else {
+        delete record.gatewayUrl
+        delete record.gatewayHost
+        delete record.autoSyncHostConfig
+        if (email) {
+          if (!record.alias || record.alias === record.email) {
+            record.alias = email
+          }
+          record.email = email
+        }
       }
       this.persist()
     }
@@ -632,15 +1066,28 @@ export class AccountsManager {
     }
   }
 
-  private commitNewAccount(target: LoginTarget, dir: string, email: string | undefined): boolean {
+  private commitNewAccount(
+    target: LoginTarget,
+    dir: string,
+    email: string | undefined,
+    metadata: AccountCommitMetadata,
+  ): boolean {
     this.syncFromDisk()
     const prevActiveId = this.activeRecordId()
     const prevActive = prevActiveId ? this.file.accounts.find((row) => row.id === prevActiveId) : undefined
     const activeReady = prevActive ? hasVerifiedIsolatedSignIn(prevActive.dir) : false
+    const defaultAlias =
+      metadata.authKind === 'gateway' && metadata.gatewayHost
+        ? `Gateway (${metadata.gatewayHost})`
+        : (email ?? `账号 ${this.file.accounts.length + 1}`)
     const record: AccountRecord = {
       id: target.id,
-      alias: target.alias ?? email ?? `账号 ${this.file.accounts.length + 1}`,
+      alias: target.alias ?? defaultAlias,
       ...(email ? { email } : {}),
+      authKind: metadata.authKind,
+      ...(metadata.gatewayUrl ? { gatewayUrl: metadata.gatewayUrl } : {}),
+      ...(metadata.gatewayHost ? { gatewayHost: metadata.gatewayHost } : {}),
+      ...(metadata.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: metadata.autoSyncHostConfig } : {}),
       dir,
       createdAt: this.now(),
     }

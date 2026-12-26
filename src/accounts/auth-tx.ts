@@ -53,7 +53,7 @@ export interface PrepareTargetOptions {
   readonly mode: 'add' | 'relogin'
   readonly id?: string
   readonly alias?: string
-  readonly stagingKind: 'login' | 'rt'
+  readonly stagingKind: 'login' | 'rt' | 'gw'
   readonly baseDir: string
   readonly accounts: readonly AccountRecord[]
   readonly now: () => number
@@ -72,7 +72,9 @@ export function prepareLoginTarget(opts: PrepareTargetOptions): LoginTarget {
   if (!isValidAccountId(id)) throw new Error('生成的账号标识不合法')
   const home = accountDirFor(opts.baseDir, id)
   const staging =
-    opts.stagingKind === 'rt' ? join(opts.baseDir, `.staging-rt-${id}`) : join(opts.baseDir, `.staging-${id}`)
+    opts.stagingKind === 'login'
+      ? join(opts.baseDir, `.staging-${id}`)
+      : join(opts.baseDir, `.staging-${opts.stagingKind}-${id}`)
   const alias = opts.alias?.trim().slice(0, 80) || undefined
   return { kind: 'add', id, ...(alias ? { alias } : {}), staging, home }
 }

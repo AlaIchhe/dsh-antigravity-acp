@@ -14,11 +14,13 @@ export function ModelsTab({
   models,
   hiddenModels,
   disabled,
+  noAccount = false,
   loading = false,
   refreshing,
   saveError,
   onRetrySave,
   onDismissSaveError,
+  onGoToAccounts,
   onToggle,
   onBatchToggle,
   onRefresh,
@@ -27,11 +29,13 @@ export function ModelsTab({
   models: readonly ModelRowView[]
   hiddenModels: readonly string[]
   disabled: boolean
+  noAccount?: boolean
   loading?: boolean
   refreshing: boolean
   saveError?: string | null
   onRetrySave?: () => void
   onDismissSaveError?: () => void
+  onGoToAccounts?: () => void
   onToggle: (id: string, enabled: boolean) => void
   onBatchToggle?: (ids: readonly string[], enabled: boolean) => void
   onRefresh: () => void
@@ -91,25 +95,42 @@ export function ModelsTab({
         </Notice>
       ) : null}
       {allHidden ? <Notice kind="warn">{t('models.allHiddenWarn')}</Notice> : null}
-      <ModelList
-        models={items}
-        enabledIds={enabledIds}
-        searchable={rows.length > 6}
-        searchPlaceholder={t('models.searchPlaceholder')}
-        showEnabledFilter={rows.length > 6 || hiddenModels.length > 0}
-        enabledOnlyLabel={t('ui.enabledOnly')}
-        collapsibleGroups
-        loading={loading}
-        onToggle={onToggle}
-        onBatchToggle={disabled ? undefined : onBatchToggle}
-        onRefresh={onRefresh}
-        refreshing={refreshing}
-        refreshLabel={t('models.refresh')}
-        refreshingLabel={t('models.refreshing')}
-        enableAllLabel={t('models.selectAll')}
-        disableAllLabel={t('models.selectNone')}
-        emptyState={<EmptyState surface="plain" compact title={t('models.empty')} />}
-      />
+      {noAccount && rows.length === 0 && !loading ? (
+        <EmptyState
+          surface="card"
+          align="start"
+          compact
+          title={t('models.noAccountTitle')}
+          description={t('models.noAccountDesc')}
+          action={
+            onGoToAccounts ? (
+              <Button variant="primary" size="sm" onClick={onGoToAccounts}>
+                {t('models.goToAccounts')}
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <ModelList
+          models={items}
+          enabledIds={enabledIds}
+          searchable={rows.length > 6}
+          searchPlaceholder={t('models.searchPlaceholder')}
+          showEnabledFilter={rows.length > 6 || hiddenModels.length > 0}
+          enabledOnlyLabel={t('ui.enabledOnly')}
+          collapsibleGroups
+          loading={loading}
+          onToggle={onToggle}
+          onBatchToggle={disabled ? undefined : onBatchToggle}
+          onRefresh={onRefresh}
+          refreshing={refreshing}
+          refreshLabel={t('models.refresh')}
+          refreshingLabel={t('models.refreshing')}
+          enableAllLabel={t('models.selectAll')}
+          disableAllLabel={t('models.selectNone')}
+          emptyState={<EmptyState surface="plain" compact title={t('models.empty')} />}
+        />
+      )}
     </Stack>
   )
 }

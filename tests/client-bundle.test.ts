@@ -145,7 +145,7 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.3.0 smoke', () => 
     }
   })
 
-  it('mounts all 13 strict Typert descriptors, registers dual-seat settings & composer slots, and renders in happy-dom', async () => {
+  it('mounts all 16 strict Typert descriptors, registers dual-seat settings & composer slots, and renders in happy-dom', async () => {
     const { plugin } = loadBuiltClientPlugin()
     const slots: RegisteredSlotEntry[] = []
     const effects: Array<() => void | Promise<void>> = []

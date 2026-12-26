@@ -50,6 +50,7 @@ export const QUOTA_ERROR_CODES = [
   'cli-missing',
   'account-missing',
   'token-missing',
+  'gateway-unsupported',
   'verification-required',
   'request-failed',
   'bad-response',
@@ -98,10 +99,25 @@ export interface QuotaSnapshot {
   }
 }
 
+export const ACCOUNT_AUTH_KINDS = ['oauth', 'gateway'] as const
+export type AccountAuthKind = (typeof ACCOUNT_AUTH_KINDS)[number]
+
+export interface HostGatewayView {
+  url: string
+  host: string
+  wireProtocol?: string
+  defaultModelId?: string
+}
+
 export interface AccountView {
   id: string
   alias: string
   email?: string
+  authKind?: AccountAuthKind
+  gatewayHost?: string
+  gatewayUrl?: string
+  autoSyncHostConfig?: boolean
+  hostSyncOutOfDate?: boolean
   active: boolean
   ready: boolean
   createdAt: number
@@ -132,6 +148,7 @@ export interface AccountsResult extends LocalizedMessageFields {
   activeAccountId: string | null
   auth: AccountAuthView
   cliInstalled: boolean
+  hostGateway?: HostGatewayView
   message?: string
 }
 
@@ -143,6 +160,7 @@ export interface ModelRowView {
 export interface ModelsResult extends LocalizedMessageFields {
   status: 'ok' | 'error'
   models: ModelRowView[]
+  reason?: 'no-account'
   message?: string
 }
 
@@ -227,6 +245,27 @@ export interface ImportRefreshTokenRequest {
   refreshToken: string
 }
 
+export const IMPORT_GATEWAY_SOURCES = ['host', 'json', 'manual'] as const
+export type ImportGatewaySource = (typeof IMPORT_GATEWAY_SOURCES)[number]
+
+export interface ImportGatewayConfigRequest {
+  mode?: 'add' | 'relogin'
+  id?: string
+  alias?: string
+  source: ImportGatewaySource
+  autoSyncHostConfig?: boolean
+  configJson?: string
+  url?: string
+  apiKey?: string
+  wireProtocol?: string
+  defaultModelId?: string
+}
+
+export interface SetAccountAutoSyncRequest {
+  id: string
+  enabled: boolean
+}
+
 export interface SubmitCallbackRequest {
   callbackUrl: string
 }
@@ -239,6 +278,8 @@ export interface AccountIdRequest {
 
 const QUOTA_ERROR_CODE_SET = new Set<string>(QUOTA_ERROR_CODES)
 const AUTH_PHASE_SET = new Set<string>(ACCOUNT_AUTH_PHASES)
+const AUTH_KIND_SET = new Set<string>(ACCOUNT_AUTH_KINDS)
+const IMPORT_GATEWAY_SOURCE_SET = new Set<string>(IMPORT_GATEWAY_SOURCES)
 const CLI_INSTALL_PHASE_SET = new Set<string>(CLI_INSTALL_PHASES)
 const EVENT_KIND_SET = new Set<string>(ANTIGRAVITY_EVENT_KINDS)
 
@@ -412,10 +453,15 @@ export function parseModelsResult(value: unknown): ModelsResult {
     return { id: item.id, name: item.name }
   })
   const message = assertOptionalString(value.message, 'ModelsResult.message')
+  const reason = value.reason === undefined ? undefined : value.reason
+  if (reason !== undefined && reason !== 'no-account') {
+    throw new TypeError('Invalid ModelsResult.reason')
+  }
   const localized = parseLocalizedFields(value, 'ModelsResult')
   return {
     status: value.status,
     models,
+    ...(reason === undefined ? {} : { reason }),
     ...(message === undefined ? {} : { message }),
     ...localized,
   }
@@ -456,6 +502,68 @@ export function parseImportRefreshTokenRequest(value: unknown): ImportRefreshTok
   }
 }
 
+export function parseImportGatewayConfigRequest(value: unknown): ImportGatewayConfigRequest {
+  if (!isRecord(value)) throw new TypeError('Invalid ImportGatewayConfigRequest')
+  const mode = value.mode === undefined ? 'add' : value.mode
+  if (mode !== 'add' && mode !== 'relogin') throw new TypeError('Invalid ImportGatewayConfigRequest.mode')
+  const { id, alias, source, autoSyncHostConfig, configJson, url, apiKey, wireProtocol, defaultModelId } = value
+  if (id !== undefined && (typeof id !== 'string' || !id.trim())) {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.id')
+  }
+  if (alias !== undefined && typeof alias !== 'string') {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.alias')
+  }
+  if (mode === 'relogin' && !id) {
+    throw new TypeError('ImportGatewayConfigRequest.id is required for relogin')
+  }
+  if (typeof source !== 'string' || !IMPORT_GATEWAY_SOURCE_SET.has(source)) {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.source')
+  }
+  if (autoSyncHostConfig !== undefined && typeof autoSyncHostConfig !== 'boolean') {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.autoSyncHostConfig')
+  }
+  if (configJson !== undefined && typeof configJson !== 'string') {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.configJson')
+  }
+  if (url !== undefined && typeof url !== 'string') {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.url')
+  }
+  if (apiKey !== undefined && typeof apiKey !== 'string') {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.apiKey')
+  }
+  if (wireProtocol !== undefined && typeof wireProtocol !== 'string') {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.wireProtocol')
+  }
+  if (defaultModelId !== undefined && typeof defaultModelId !== 'string') {
+    throw new TypeError('Invalid ImportGatewayConfigRequest.defaultModelId')
+  }
+  if (source === 'json' && !configJson?.trim()) {
+    throw new TypeError('ImportGatewayConfigRequest.configJson is required for json source')
+  }
+  if (source === 'manual' && !url?.trim()) {
+    throw new TypeError('ImportGatewayConfigRequest.url is required for manual source')
+  }
+  return {
+    mode,
+    ...(id === undefined ? {} : { id: id.trim() }),
+    ...(alias === undefined ? {} : { alias: alias.slice(0, 80) }),
+    source: source as ImportGatewaySource,
+    ...(autoSyncHostConfig === undefined ? {} : { autoSyncHostConfig }),
+    ...(configJson === undefined ? {} : { configJson: configJson.slice(0, 256 * 1024) }),
+    ...(url === undefined ? {} : { url: url.slice(0, 2048) }),
+    ...(apiKey === undefined ? {} : { apiKey: apiKey.slice(0, 8192) }),
+    ...(wireProtocol === undefined ? {} : { wireProtocol: wireProtocol.slice(0, 128) }),
+    ...(defaultModelId === undefined ? {} : { defaultModelId: defaultModelId.slice(0, 256) }),
+  }
+}
+
+export function parseSetAccountAutoSyncRequest(value: unknown): SetAccountAutoSyncRequest {
+  if (!isRecord(value) || typeof value.id !== 'string' || !value.id.trim() || typeof value.enabled !== 'boolean') {
+    throw new TypeError('Invalid SetAccountAutoSyncRequest')
+  }
+  return { id: value.id.trim(), enabled: value.enabled }
+}
+
 export function parseSubmitCallbackRequest(value: unknown): SubmitCallbackRequest {
   if (!isRecord(value) || typeof value.callbackUrl !== 'string') {
     throw new TypeError('Invalid SubmitCallbackRequest')
@@ -470,11 +578,37 @@ export function parseAccountIdRequest(value: unknown): AccountIdRequest {
   return { id: value.id.trim() }
 }
 
+function parseHostGatewayView(value: unknown): HostGatewayView {
+  if (!isRecord(value)) throw new TypeError('Invalid HostGatewayView')
+  if (typeof value.url !== 'string') throw new TypeError('Invalid HostGatewayView.url')
+  if (typeof value.host !== 'string') throw new TypeError('Invalid HostGatewayView.host')
+  const wireProtocol = assertOptionalString(value.wireProtocol, 'HostGatewayView.wireProtocol')
+  const defaultModelId = assertOptionalString(value.defaultModelId, 'HostGatewayView.defaultModelId')
+  return {
+    url: value.url,
+    host: value.host,
+    ...(wireProtocol === undefined ? {} : { wireProtocol }),
+    ...(defaultModelId === undefined ? {} : { defaultModelId }),
+  }
+}
+
 function parseAccountView(value: unknown): AccountView {
   if (!isRecord(value)) throw new TypeError('Invalid AccountView')
   if (typeof value.id !== 'string') throw new TypeError('Invalid AccountView.id')
   if (typeof value.alias !== 'string') throw new TypeError('Invalid AccountView.alias')
   const email = assertOptionalString(value.email, 'AccountView.email')
+  const authKind = assertOptionalString(value.authKind, 'AccountView.authKind')
+  if (authKind !== undefined && !AUTH_KIND_SET.has(authKind)) {
+    throw new TypeError('Invalid AccountView.authKind')
+  }
+  const gatewayHost = assertOptionalString(value.gatewayHost, 'AccountView.gatewayHost')
+  const gatewayUrl = assertOptionalString(value.gatewayUrl, 'AccountView.gatewayUrl')
+  if (value.autoSyncHostConfig !== undefined && typeof value.autoSyncHostConfig !== 'boolean') {
+    throw new TypeError('Invalid AccountView.autoSyncHostConfig')
+  }
+  if (value.hostSyncOutOfDate !== undefined && typeof value.hostSyncOutOfDate !== 'boolean') {
+    throw new TypeError('Invalid AccountView.hostSyncOutOfDate')
+  }
   if (typeof value.active !== 'boolean') throw new TypeError('Invalid AccountView.active')
   if (typeof value.ready !== 'boolean') throw new TypeError('Invalid AccountView.ready')
   if (typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt)) {
@@ -484,6 +618,11 @@ function parseAccountView(value: unknown): AccountView {
     id: value.id,
     alias: value.alias,
     ...(email === undefined ? {} : { email }),
+    ...(authKind === undefined ? {} : { authKind: authKind as AccountAuthKind }),
+    ...(gatewayHost === undefined ? {} : { gatewayHost }),
+    ...(gatewayUrl === undefined ? {} : { gatewayUrl }),
+    ...(value.autoSyncHostConfig === undefined ? {} : { autoSyncHostConfig: value.autoSyncHostConfig }),
+    ...(value.hostSyncOutOfDate === undefined ? {} : { hostSyncOutOfDate: value.hostSyncOutOfDate }),
     active: value.active,
     ready: value.ready,
     createdAt: value.createdAt,
@@ -517,6 +656,7 @@ export function parseAccountsResult(value: unknown): AccountsResult {
     throw new TypeError('Invalid AccountsResult.activeAccountId')
   }
   if (typeof value.cliInstalled !== 'boolean') throw new TypeError('Invalid AccountsResult.cliInstalled')
+  const hostGateway = value.hostGateway === undefined ? undefined : parseHostGatewayView(value.hostGateway)
   const message = assertOptionalString(value.message, 'AccountsResult.message')
   const localized = parseLocalizedFields(value, 'AccountsResult')
   return {
@@ -524,6 +664,7 @@ export function parseAccountsResult(value: unknown): AccountsResult {
     activeAccountId: value.activeAccountId,
     auth: parseAccountAuthView(value.auth),
     cliInstalled: value.cliInstalled,
+    ...(hostGateway === undefined ? {} : { hostGateway }),
     ...(message === undefined ? {} : { message }),
     ...localized,
   }
@@ -662,6 +803,21 @@ export const ANTIGRAVITY_RPC_SPEC = {
     req: { typeSymbol: `${PACKAGE_NAME}#ImportRefreshTokenRequest`, parse: parseImportRefreshTokenRequest },
     res: accountsResultCodec,
   },
+  importAccountGateway: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#ImportGatewayConfigRequest`, parse: parseImportGatewayConfigRequest },
+    res: accountsResultCodec,
+  },
+  syncAccountHostGateway: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#AccountIdRequest`, parse: parseAccountIdRequest },
+    res: accountsResultCodec,
+  },
+  setAccountAutoSync: {
+    kind: 'unary',
+    req: { typeSymbol: `${PACKAGE_NAME}#SetAccountAutoSyncRequest`, parse: parseSetAccountAutoSyncRequest },
+    res: accountsResultCodec,
+  },
   submitAccountCallback: {
     kind: 'unary',
     req: { typeSymbol: `${PACKAGE_NAME}#SubmitCallbackRequest`, parse: parseSubmitCallbackRequest },
@@ -703,6 +859,9 @@ export interface AntigravityRawRemoteFace {
   listAccounts?(): Promise<unknown>
   startAccountLogin?(req: StartLoginRequest): Promise<unknown>
   importAccountRefreshToken?(req: ImportRefreshTokenRequest): Promise<unknown>
+  importAccountGateway?(req: ImportGatewayConfigRequest): Promise<unknown>
+  syncAccountHostGateway?(req: AccountIdRequest): Promise<unknown>
+  setAccountAutoSync?(req: SetAccountAutoSyncRequest): Promise<unknown>
   submitAccountCallback?(req: SubmitCallbackRequest): Promise<unknown>
   cancelAccountLogin?(): Promise<unknown>
   activateAccount?(req: AccountIdRequest): Promise<unknown>

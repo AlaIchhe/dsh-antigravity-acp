@@ -19,6 +19,7 @@ import { emailFromAgyLog, ensureAccountSubdirs, isolationArgsForAccount } from '
 
 const OAUTH_URL_RE = /https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s"'<>]+/
 const LOGIN_STATUS_EMAIL_RE = /Signed in as\s+([^\s()]+@[^\s()]*[^\s().])/i
+const LOGIN_STATUS_GATEWAY_RE = /Signed in via Enterprise LLM Gateway\s*\((https?:\/\/[^\s)]+)\)/i
 /**
  * `agy login --status`（`auth.CheckCLILoginStatus`）明确表明未登录或本地凭据已确定失效/吊销的输出。
  * 与网络/代理瞬时故障（如 `could not verify saved credentials: ... EOF`）严格区分：
@@ -44,7 +45,9 @@ export interface AgyInteractiveLoginSession {
 
 export interface AgyAccountStatusProbe {
   readonly signedIn: boolean
+  readonly authKind?: 'oauth' | 'gateway'
   readonly email?: string
+  readonly gatewayUrl?: string
   readonly error?: string
 }
 
@@ -164,8 +167,12 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
       const statusErr = statusHandle.collected.stderr?.readFrom(0).text ?? ''
       const combined = `${statusOut}\n${statusErr}`
       if (statusOutcome.exitCode === 0) {
+        const gatewayUrl = LOGIN_STATUS_GATEWAY_RE.exec(combined)?.[1]
+        if (gatewayUrl) {
+          return { signedIn: true, authKind: 'gateway', gatewayUrl }
+        }
         const email = LOGIN_STATUS_EMAIL_RE.exec(combined)?.[1]
-        return { signedIn: true, ...(email ? { email } : {}) }
+        return { signedIn: true, authKind: 'oauth', ...(email ? { email } : {}) }
       }
       if (LOGIN_STATUS_DEFINITIVE_UNAUTH_RE.test(combined)) {
         return { signedIn: false }

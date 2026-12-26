@@ -78,6 +78,7 @@ export interface LifecycleLog {
 export interface LifecycleAccountRef {
   id: string
   revision?: number
+  authKind?: 'oauth' | 'gateway'
   home?: string
   dir?: string
 }

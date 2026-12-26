@@ -136,7 +136,7 @@ export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | nu
   }
   const groups = groupedQuotas(data, t)
   if (data.status === 'error' && groups.length === 0) {
-    if (data.error?.code === 'account-missing') {
+    if (data.error?.code === 'account-missing' || data.error?.code === 'gateway-unsupported') {
       const message = resolveLocalizedMessage(t, data.error) ?? data.error.message
       return (
         <Text size="xs" tone="muted">
@@ -260,9 +260,10 @@ export function summarizeModelQuota(
   const counted = buckets.filter((b) => !b.disabled && bucketRemainingAmount(b) !== undefined)
   const worstCount = counted.length > 0 ? Math.min(...counted.map((b) => bucketRemainingAmount(b)!)) : undefined
   const accountMissing = data?.status === 'error' && data.error?.code === 'account-missing'
-  const failed = data?.status === 'error' && !accountMissing
+  const gatewayUnsupported = data?.status === 'error' && data.error?.code === 'gateway-unsupported'
+  const failed = data?.status === 'error' && !accountMissing && !gatewayUnsupported
   const stale = failed && groups.length > 0
-  const unavailable = (failed || accountMissing) && groups.length === 0
+  const unavailable = (failed || accountMissing || gatewayUnsupported) && groups.length === 0
   const loading = !data || (data.status === 'loading' && groups.length === 0)
   const familyName =
     group?.name ??
@@ -270,29 +271,32 @@ export function summarizeModelQuota(
 
   const value = accountMissing
     ? t('quota.notSignedIn')
-    : failed
-      ? t('quota.readFailed')
-      : loading
-        ? t('quota.reading')
-        : !group
-          ? t('quota.unknown')
-          : worst !== undefined
-            ? `${Math.round(worst)}%`
-            : worstCount !== undefined
-              ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
-              : buckets.some((b) => b.disabled)
-                ? t('quota.disabled')
-                : t('quota.unknown')
+    : gatewayUnsupported
+      ? t('quota.gatewayMode')
+      : failed
+        ? t('quota.readFailed')
+        : loading
+          ? t('quota.reading')
+          : !group
+            ? t('quota.unknown')
+            : worst !== undefined
+              ? `${Math.round(worst)}%`
+              : worstCount !== undefined
+                ? t('quota.remainingCount', { n: formatRemainingAmount(worstCount) })
+                : buckets.some((b) => b.disabled)
+                  ? t('quota.disabled')
+                  : t('quota.unknown')
 
-  const tone = accountMissing
-    ? resolveQuotaTone(undefined)
-    : failed
-      ? 'error'
-      : worst !== undefined
-        ? resolveQuotaTone(worst)
-        : worstCount !== undefined
-          ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
-          : resolveQuotaTone(undefined)
+  const tone =
+    accountMissing || gatewayUnsupported
+      ? resolveQuotaTone(undefined)
+      : failed
+        ? 'error'
+        : worst !== undefined
+          ? resolveQuotaTone(worst)
+          : worstCount !== undefined
+            ? resolveQuotaTone(worstCount === 0 ? 0 : 100)
+            : resolveQuotaTone(undefined)
 
   return {
     groups,

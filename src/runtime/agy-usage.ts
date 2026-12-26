@@ -13,6 +13,9 @@ import type { CliRun } from './cli-runner.js'
 import { AGY_CLI_TIMEOUT_MS, AgyCliError, CLI_AUTH_FAILURE_RE } from './cli-runner.js'
 import { redactSensitiveText } from './redact.js'
 
+/** 官方 `agy usage --json` 在 Enterprise LLM Gateway 模式下明确返回的退出信息（exit 2）。 */
+const CLI_GATEWAY_USAGE_UNSUPPORTED_RE = /usage is not available with an Enterprise LLM Gateway/i
+
 /** Host 侧额度快照缓存有效期（CLI 单次冷启约 6–7s，2 分钟缓存 + SWR 兼顾实时性与流畅度）。 */
 export const QUOTA_CACHE_MS = 120_000
 
@@ -177,6 +180,18 @@ export async function fetchAgyUsage(
     if (result.exitCode !== 0) {
       const rawDetail = jsonErrorText || result.stderr.trim() || result.stdout.trim()
       const detail = redactSensitiveText(rawDetail).slice(-500)
+      if (CLI_GATEWAY_USAGE_UNSUPPORTED_RE.test(detail)) {
+        return {
+          status: 'error',
+          updatedAt,
+          groups: [],
+          error: {
+            code: 'gateway-unsupported',
+            message: 'Enterprise LLM Gateway 账号不支持官方额度查询（额度由网关侧管理）',
+            messageKey: 'rpc.quota.gatewayUnsupported',
+          },
+        }
+      }
       const unauth = CLI_AUTH_FAILURE_RE.test(detail)
       return {
         status: 'error',

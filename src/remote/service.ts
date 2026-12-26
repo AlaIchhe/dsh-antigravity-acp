@@ -19,6 +19,7 @@ import {
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   type AntigravityEvent,
   type CliInstallProgress,
+  type ImportGatewayConfigRequest,
   type ImportRefreshTokenRequest,
   type InstallCliResult,
   type ListModelsRequest,
@@ -26,14 +27,17 @@ import {
   type ModelsResult,
   PACKAGE_NAME,
   parseAccountIdRequest,
+  parseImportGatewayConfigRequest,
   parseImportRefreshTokenRequest,
   parseListModelsRequest,
   parseMaintainStorageRequest,
+  parseSetAccountAutoSyncRequest,
   parseStartLoginRequest,
   parseSubmitCallbackRequest,
   type QuotaSnapshot,
   REMOTE_SERVICE_NAME,
   type ReadQuotaRequest,
+  type SetAccountAutoSyncRequest,
   type StartLoginRequest,
   type StorageStatsResult,
   type SubmitCallbackRequest,
@@ -260,6 +264,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
   }
 
   async listAccounts(): Promise<AccountsResult> {
+    await this._options.accounts.syncHostGatewayIfNeeded().catch(() => undefined)
     return this.buildAccountsResult()
   }
 
@@ -274,6 +279,27 @@ export class AntigravityRemoteService extends TypertRemoteService {
     const parsed = parseImportRefreshTokenRequest(request)
     const outcome = await this._options.accounts.importRefreshToken(parsed)
     this.emitEvent({ kind: 'auth-changed', accountId: outcome.snapshot.auth.accountId, timestamp: Date.now() })
+    return this.buildAccountActionResult(outcome)
+  }
+
+  async importAccountGateway(request?: ImportGatewayConfigRequest): Promise<AccountsResult> {
+    const parsed = parseImportGatewayConfigRequest(request)
+    const outcome = await this._options.accounts.importGatewayConfig(parsed)
+    this.emitEvent({ kind: 'auth-changed', accountId: outcome.snapshot.auth.accountId, timestamp: Date.now() })
+    this.emitEvent({ kind: 'models-changed', timestamp: Date.now() })
+    return this.buildAccountActionResult(outcome)
+  }
+
+  async syncAccountHostGateway(request?: AccountIdRequest): Promise<AccountsResult> {
+    const parsed = parseAccountIdRequest(request)
+    const outcome = await this._options.accounts.syncHostGateway(parsed.id)
+    this.emitEvent({ kind: 'models-changed', timestamp: Date.now() })
+    return this.buildAccountActionResult(outcome)
+  }
+
+  async setAccountAutoSync(request?: SetAccountAutoSyncRequest): Promise<AccountsResult> {
+    const parsed = parseSetAccountAutoSyncRequest(request)
+    const outcome = await this._options.accounts.setAutoSyncHostConfig(parsed.id, parsed.enabled)
     return this.buildAccountActionResult(outcome)
   }
 

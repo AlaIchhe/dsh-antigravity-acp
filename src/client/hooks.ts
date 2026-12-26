@@ -54,7 +54,10 @@ export function mergeQuotaUpdate(prev: QuotaSnapshot | null, next: QuotaSnapshot
     }
     return next
   }
-  if (next.status === 'error' && next.error?.code === 'account-missing') {
+  if (
+    next.status === 'error' &&
+    (next.error?.code === 'account-missing' || next.error?.code === 'gateway-unsupported')
+  ) {
     return next
   }
   if (prev && prev.groups.length > 0) {
@@ -383,6 +386,7 @@ export function useAntigravitySettings(
   form?: DshConfigPageForm<Record<string, unknown>>,
 ): {
   models: ModelRowView[]
+  noAccount: boolean
   loadingModels: boolean
   refreshingModels: boolean
   writable: boolean
@@ -396,6 +400,7 @@ export function useAntigravitySettings(
   batchToggleModels: (ids: readonly string[], enabled: boolean) => void
 } {
   const [models, setModels] = React.useState<ModelRowView[]>([])
+  const [noAccount, setNoAccount] = React.useState(false)
   const [loadingModels, setLoadingModels] = React.useState(true)
   const [refreshingModels, setRefreshingModels] = React.useState(false)
   const [remoteWritable, setRemoteWritable] = React.useState(false)
@@ -458,8 +463,10 @@ export function useAntigravitySettings(
         if (!aliveRef.current || reqId !== modelsReqRef.current) return
         if (res.status === 'ok') {
           setModels(res.models)
+          setNoAccount(res.reason === 'no-account')
           setModelsError(null)
         } else {
+          setNoAccount(false)
           setModelsError(res.message ?? t('models.empty'))
         }
       } catch (error) {
@@ -627,6 +634,7 @@ export function useAntigravitySettings(
 
   return {
     models,
+    noAccount,
     loadingModels,
     refreshingModels,
     writable,

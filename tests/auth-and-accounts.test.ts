@@ -1164,6 +1164,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
     const driver = createAgyAuthDriver({ subprocess: fakeSubprocess, resolveCliPath: () => '/usr/bin/agy' })
     expect(await driver.probeAccountStatus({ accountDir: emptyDir })).toEqual({
       signedIn: true,
+      authKind: 'oauth',
       email: 'neon@example.com',
     })
 

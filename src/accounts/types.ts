@@ -1,12 +1,24 @@
 /**
  * 多账号领域内部类型（对外视图统一复用 `src/shared/rpc-contract.ts`）。
  */
-export type { AccountAuthPhase, AccountAuthView, AccountView } from '../shared/rpc-contract.js'
+export type {
+  AccountAuthKind,
+  AccountAuthPhase,
+  AccountAuthView,
+  AccountView,
+  HostGatewayView,
+} from '../shared/rpc-contract.js'
+
+import type { AccountAuthKind } from '../shared/rpc-contract.js'
 
 export interface AccountRecord {
   id: string
   alias: string
   email?: string
+  authKind?: AccountAuthKind
+  gatewayUrl?: string
+  gatewayHost?: string
+  autoSyncHostConfig?: boolean
   dir: string
   createdAt: number
 }
@@ -14,6 +26,9 @@ export interface AccountRecord {
 export interface ResolvedAccount {
   id: string
   alias: string
+  authKind?: AccountAuthKind
+  gatewayHost?: string
+  autoSyncHostConfig?: boolean
   home: string
   dir: string
   revision: number

@@ -195,7 +195,7 @@ describe('真实契约机械门禁（Contract Gate）', () => {
         resolveCliPath: () => '/usr/bin/agy',
       })
       const status = await authDriver.probeAccountStatus({ accountDir })
-      expect(status).toEqual({ signedIn: true, email: 'user@example.com' })
+      expect(status).toEqual({ signedIn: true, authKind: 'oauth', email: 'user@example.com' })
 
       const loginSession = await authDriver.startInteractiveLogin({ accountDir, timeoutMs: 5_000 })
       loginSession.cancel()
