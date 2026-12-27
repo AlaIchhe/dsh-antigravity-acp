@@ -39,6 +39,7 @@ import {
   routeSystemFingerprint,
   systemMessagesDigest,
   toolsDigest,
+  turnAnchorKey,
 } from './session-reuse.js'
 import type { SessionMapEntry, SessionStatus, SessionStore } from './session-store.js'
 import { sessionStatusOf } from './session-store.js'
@@ -75,7 +76,7 @@ export interface LiveSession {
   configDirty?: boolean
   /** 仅内存态：该 ACP 会话连续以 error 结束的次数，达到阈值后放弃复用。 */
   consecutiveErrors?: number
-  /** 历史各轮回复的 `outputHash -> ACP messageId`（`agy 1.5.28+` 精确逐轮分叉）。 */
+  /** 历史前缀和回复的联合指纹 → ACP messageId。 */
   turnMessageIds?: Record<string, string>
 }
 
@@ -244,7 +245,6 @@ export function evaluateRecordContinuity(
 
 export interface CompactionForkSource {
   readonly sessionId: string
-  readonly sentCount: number
   readonly needsConfigUpdate: boolean
   /** 当压缩范围保留近期尾巴且命中历史回合 `ACP messageId` 时，透传给 `_meta.jetbrains.air.fork` 精确截断分叉。 */
   readonly forkMessageId?: string
@@ -259,10 +259,12 @@ function lookupTrailingTurnMessageId(
   knownIds: Record<string, string> | undefined,
 ): { readonly hasTrailingAssistant: boolean; readonly forkMessageId?: string } {
   const trailingAssistants: RequestMessage[] = []
+  let start = shadowedPrefix.length
   for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
     const candidate = shadowedPrefix[i]
     if (!candidate || candidate.role === 'system') continue
     if (candidate.role === 'assistant') {
+      start = i
       trailingAssistants.unshift(candidate)
       continue
     }
@@ -270,9 +272,10 @@ function lookupTrailingTurnMessageId(
   }
   if (trailingAssistants.length === 0) return { hasTrailingAssistant: false }
   const trailingHash = outputHash(trailingAssistants.flatMap((m) => [...m.content]))
+  const key = turnAnchorKey(prefixHash(shadowedPrefix, start), trailingHash)
   return {
     hasTrailingAssistant: true,
-    ...(knownIds?.[trailingHash] ? { forkMessageId: knownIds[trailingHash] } : {}),
+    ...(knownIds?.[key] ? { forkMessageId: knownIds[key] } : {}),
   }
 }
 
@@ -345,7 +348,6 @@ export function evaluateCompactionForkSource(
     } else if (record.outputHash !== undefined && record.outputHash !== outputHash([])) {
       // 源会话已经产出过最新一轮/步的 assistant 输出，但本次压缩范围排除了它（将其保留在尾部）。
       truncatedPrefix = true
-      forkMessageId = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds).forkMessageId
     }
   } else if (record.sentMessages !== undefined) {
     // 内存会话持有完整已发送前缀：精确校验保留近期尾巴时的真前缀（含截断点落在多步工具回合中间 tool/result 的常见场景）
@@ -353,36 +355,27 @@ export function evaluateCompactionForkSource(
       return { ok: false, reason: '压缩前缀与源会话历史不连续' }
     }
     truncatedPrefix = true
-    forkMessageId = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds).forkMessageId
   } else {
     if (shadowedPrefix.length >= record.sentCount) {
       return { ok: false, reason: '压缩前缀与源会话历史不连续' }
     }
-    // 跨进程持久化记录无 sentMessages：沿用尾部连续 assistant 块校验 turnMessageIds 锚点。
+    truncatedPrefix = true
+  }
+  if (truncatedPrefix) {
     const lookup = lookupTrailingTurnMessageId(shadowedPrefix, record.turnMessageIds)
-    if (!lookup.hasTrailingAssistant) {
-      return { ok: false, reason: '压缩截断前缀缺少可锚定的助手回复，回退冷重放' }
-    }
     forkMessageId = lookup.forkMessageId
-    if (forkMessageId === undefined) {
-      // 含 compact-checkpoint 且未命中源会话锚点（如压缩后进程重启丢失内存 #compactionPendingReset）：
-      // 绝不能分叉压缩前的过期源会话。
+    // 只有内存中验证过的非助手边界（如工具结果）可用范围提示。旧键或被淘汰的键不能证明轮次。
+    if (!forkMessageId && (lookup.hasTrailingAssistant || !record.sentMessages)) {
       if (hasCompactionCheckpoint(shadowedPrefix)) {
         return { ok: false, reason: '压缩前缀包含既有压缩检查点且未命中源会话锚点，跳过分叉' }
       }
-      // 源会话已记录 turnMessageIds 且未满 LRU 窗口（64）却未命中，说明前缀不属于该源会话。
-      const knownCount = record.turnMessageIds ? Object.keys(record.turnMessageIds).length : 0
-      if (knownCount > 0 && knownCount < MAX_TURN_MESSAGE_IDS) {
-        return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
-      }
+      return { ok: false, reason: '压缩截断前缀未命中源会话历史回合锚点，跳过分叉' }
     }
-    truncatedPrefix = true
   }
   return {
     ok: true,
     source: {
       sessionId: record.sessionId,
-      sentCount: record.sentCount,
       needsConfigUpdate,
       ...(forkMessageId === undefined ? {} : { forkMessageId }),
       ...(truncatedPrefix ? { truncatedPrefix: true } : {}),
@@ -952,7 +945,11 @@ export class SessionCoordinator {
     const emittedHash = outputHash(emitted)
     live.outputHash = emittedHash
     if (promptSettled && outcome === 'delivered' && advanceOptions?.acpMessageId) {
-      live.turnMessageIds = recordTurnMessageId(live.turnMessageIds, emittedHash, advanceOptions.acpMessageId)
+      live.turnMessageIds = recordTurnMessageId(
+        live.turnMessageIds,
+        turnAnchorKey(live.sentHash, emittedHash),
+        advanceOptions.acpMessageId,
+      )
     }
     live.systemDigest = systemMessagesDigest(options.messages)
     if (outcome === 'cancelled') live.cancelled = true

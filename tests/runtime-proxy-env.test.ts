@@ -635,6 +635,8 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', tiers: [] },
     ])
 
+    expect(() => parseAgyUsage({ status: 'SUCCESS', command: { name: 'usage' } })).toThrow()
+    expect(parseAgyUsage({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [] } } }).groups).toEqual([])
     const usage = parseAgyUsage({
       status: 'SUCCESS',
       command: {

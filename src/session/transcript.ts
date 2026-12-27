@@ -4,7 +4,7 @@
  */
 import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
-import { renderToolSignatures } from '../bridge/tool-args.js'
+import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
 import { appendMessageContent, encodeMessage, type ImageContentOptions, textBlock, utf8Bytes } from './prompt-blocks.js'
 
@@ -186,14 +186,14 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
 function buildHeaderBlocks(
   system: string | undefined,
   tools: readonly ToolSchema[],
-  enableNativeImageGeneration = false,
+  options: FullPromptOptions,
 ): ContentBlock[] {
   const blocks: ContentBlock[] = []
   if (system !== undefined && system !== '') {
     blocks.push(textBlock(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`))
   }
-  blocks.push(textBlock(`${POLICY_OPEN}${buildToolPolicyText({ enableNativeImageGeneration })}${POLICY_CLOSE}`))
-  const signatures = renderToolSignatures(tools)
+  blocks.push(textBlock(`${POLICY_OPEN}${buildToolPolicyText(options)}${POLICY_CLOSE}`))
+  const signatures = renderToolSignatures(tools, options.toolPlan)
   if (signatures) blocks.push(textBlock(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`))
   return blocks
 }
@@ -434,6 +434,7 @@ export interface FullPromptBudgetReport {
 }
 
 export interface FullPromptOptions extends ImageContentOptions {
+  toolPlan?: ExposedToolsPlan
   /** 覆盖默认字节预算（测试用）；`Infinity` 关闭裁剪。 */
   byteBudget?: number
   /** 是否已开启 `agy` 原生 Nano Banana（`generate_image`）生图能力。 */
@@ -691,7 +692,7 @@ export async function buildFullPrompt(
   tools: readonly ToolSchema[],
   options: FullPromptOptions,
 ): Promise<ContentBlock[]> {
-  const content = buildHeaderBlocks(system, tools, options.enableNativeImageGeneration === true)
+  const content = buildHeaderBlocks(system, tools, options)
   if (hasPriorConversation(messages)) {
     content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
   }
@@ -749,10 +750,8 @@ function compactionAnchorPreview(message: RequestMessage): string {
 }
 
 export interface CompactionDeltaOptions extends ImageContentOptions {
-  /** 源 ACP 会话已发送的消息数，用于判断宿主是否排除了近期保留尾巴。 */
-  sourceSentCount?: number
-  /** 显式标明被压缩区间是否严格短于源会话已发送历史（优先于 `sourceSentCount` 长度推断）。 */
-  truncatedPrefix?: boolean
+  /** 已由会话协调器核验，且没有原生 messageId 精确截断时才附带范围提示。 */
+  truncatedPrefix: boolean
   /** 步间 `context-overflow` 压缩包含刚执行但尚未交付给 ACP 的工具结果时，随增量一并补发。 */
   extraUndeliveredMessages?: readonly RequestMessage[]
 }
@@ -772,12 +771,7 @@ export async function buildCompactionDeltaPrompt(
   const shadowedPrefix = messages.slice(0, -1)
   const content: ContentBlock[] = []
 
-  const isTruncated =
-    options.truncatedPrefix !== undefined
-      ? options.truncatedPrefix
-      : options.sourceSentCount !== undefined && shadowedPrefix.length < options.sourceSentCount
-
-  if (isTruncated) {
+  if (options.truncatedPrefix) {
     let lastShadowed: RequestMessage | undefined
     for (let i = shadowedPrefix.length - 1; i >= 0; i -= 1) {
       const candidate = shadowedPrefix[i]

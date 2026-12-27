@@ -1622,12 +1622,13 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
     const neon = await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')
     const claude = await catalog.resolveModel('antigravity-acp', 'claude-opus-5-5')
     const orch = await catalog.resolveModel('antigravity-acp', 'gemini-pro-orchestrator')
-    expect(neon.reasoning?.efforts.map((e) => e.id.toString())).toContain('xhigh')
+    // 当前 Neon 选择器没有 xhigh，不能用 availableModels 扩充它。
+    expect(neon.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'medium', 'high'])
     expect(claude.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
     expect(orch.reasoning).toBeUndefined()
 
     await catalog.flush()
-    // 重建 CatalogStore 从 catalog.json 恢复 acpFamilyTiers，且不触发 loadCliModels
+    // 重启后优先查询当前 CLI；无结果时仍能恢复同模型缓存。
     let cliCalls = 0
     const reloaded = new CatalogStore({
       cacheDir: dir,
@@ -1638,7 +1639,7 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
     })
     const claudeReloaded = await reloaded.resolveModel('antigravity-acp', 'claude-opus-5-5')
     expect(claudeReloaded.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'high'])
-    expect(cliCalls).toBe(0)
+    expect(cliCalls).toBe(1)
 
     await adapter.dispose()
     await store.close()

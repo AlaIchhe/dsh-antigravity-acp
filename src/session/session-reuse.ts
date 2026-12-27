@@ -314,6 +314,10 @@ export function prefixHash(messages: readonly RequestMessage[], count: number = 
   return hash.digest('hex')
 }
 
+export function turnAnchorKey(sentHash: string, replyHash: string): string {
+  return createHash('sha256').update(`turn:v2:${sentHash}:${replyHash}`).digest('hex')
+}
+
 export function prefixMatches(messages: readonly RequestMessage[], sentCount: number, sentHash: string): boolean {
   return (
     Number.isSafeInteger(sentCount) &&

@@ -45,6 +45,7 @@ import {
   routeBaseFingerprint,
   routeFingerprint,
   routeSystemFingerprint,
+  turnAnchorKey,
 } from '../src/session/session-reuse.js'
 import type { SessionMapEntry } from '../src/session/session-store.js'
 import { createFileSessionStore, pruneSessionMap, readSessionMap } from '../src/session/session-store.js'
@@ -1135,7 +1136,7 @@ describe('session continuity, persistence, fork & compaction', () => {
     // 1. 纯校验与范围锚点：保留近期尾巴时附带 <dsh-compaction-scope>；存在未见过增量消息或外源回复时必须拒绝分叉回退冷重放
     const scopeBlocks = await buildCompactionDeltaPrompt([sys, hugeUser, a1, compactCmd], {
       supported: false,
-      sourceSentCount: 5,
+      truncatedPrefix: true,
     })
     const scopeText = scopeBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
     expect(scopeText).toContain(COMPACTION_SCOPE_OPEN)
@@ -1439,7 +1440,7 @@ describe('session continuity, persistence, fork & compaction', () => {
           update: {
             sessionUpdate: 'agent_message_chunk',
             messageId: `step-${stepNum - 1}`,
-            content: { type: 'text', text: `reply-${stepNum - 1}` },
+            content: { type: 'text', text: '收到' },
           },
         } as never)
         return { stopReason: 'end_turn' as const }
@@ -1480,7 +1481,7 @@ describe('session continuity, persistence, fork & compaction', () => {
 
     // 磁盘持久化应记录 turnMessageIds（两轮均已落盘）
     const persisted = (await readSessionMap(dir))[`${sid}::chat`]
-    expect(persisted?.turnMessageIds?.[outputHash(a1.content)]).toBe('step-1')
+    expect(persisted?.turnMessageIds?.[turnAnchorKey(prefixHash([u1]), outputHash(a1.content))]).toBe('step-1')
 
     // 保留第 2 轮作为尾巴：compaction 仅传入 [u1, a1, compactCmd]，必须带上 _meta.jetbrains.air.fork.messageId='step-1' 且不再附带 <dsh-compaction-scope>
     const compactCmd: RequestMessage = { role: 'user', content: [{ type: 'text', text: 'COMPACT_NOW' }] }
@@ -1645,7 +1646,7 @@ describe('session continuity, persistence, fork & compaction', () => {
       routeBase: routeBaseFingerprint(baseOpts),
       routeSystem: routeSystemFingerprint(baseOpts),
       routeVersion: ROUTE_FINGERPRINT_VERSION,
-      turnMessageIds: { [mergedHash]: 'step-3' },
+      turnMessageIds: { [turnAnchorKey(prefixHash(baseOpts.messages), mergedHash)]: 'step-3' },
     }
 
     // 1. cancelled 源会话必须拒绝分叉
@@ -1679,6 +1680,18 @@ describe('session continuity, persistence, fork & compaction', () => {
     )
     expect(multiAsst.ok).toBe(true)
     if (multiAsst.ok) expect(multiAsst.source.forkMessageId).toBe('step-3')
+    const cutoff = { ...baseOpts, messages: [sys, d1, u1, a1a, a1b, compactCmd] }
+    const unrelated = createUserMessage({ content: [{ type: 'text', text: 'other' }], source: { kind: 'user' } })
+    expect(
+      evaluateCompactionForkSource(rec, { ...cutoff, messages: [sys, d1, unrelated, a1a, a1b, compactCmd] }, '/work')
+        .ok,
+    ).toBe(false)
+    for (const turnMessageIds of [
+      undefined,
+      { [mergedHash]: 'legacy' },
+      Object.fromEntries(Array.from({ length: 64 }, (_, i) => [String(i).padStart(64, '0'), 'old'])),
+    ])
+      expect(evaluateCompactionForkSource({ ...rec, turnMessageIds }, cutoff, '/work').ok).toBe(false)
 
     // 4. developer 退休导致总长变短并夹带未见消息时不得绕过校验
     const devRec: Parameters<typeof evaluateCompactionForkSource>[0] = {

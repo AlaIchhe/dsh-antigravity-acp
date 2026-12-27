@@ -45,6 +45,48 @@ async function connectClient(url: string, token: string): Promise<Client> {
 }
 
 describe('Plan A concurrent multi-scope McpToolBridge', () => {
+  it('dispatches a real router namesake separately from the advertised synthetic router', async () => {
+    const bridge = new McpToolBridge()
+    bridges.push(bridge)
+    await bridge.start()
+    const long = 'x'.repeat(70)
+    const real = 'dsh_call_tool'
+    const router = 'dsh_call_tool_2'
+    const tools = [real, 'dsh_call_tool_1', long].map((name) => ({ ...READ_TOOL, name }))
+    bridge.beginRound(tools, 'scope')
+    const client = await connectClient(bridge.url!, bridge.tokenFor('scope'))
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual([real, 'dsh_call_tool_1', router])
+    expect(renderToolSignatures(tools)).toContain(`${long}(file_path: string) [via ${router}]`)
+    const parked: BridgeParkedCall[] = []
+    bridge.onParked('scope', (call) => parked.push(call))
+    const args = { file_path: 'file' }
+    for (const name of [real, router]) {
+      const pending = client.callTool({ name, arguments: name === real ? args : { name: long, arguments: args } })
+      await vi.waitFor(() => expect(parked).toHaveLength(1))
+      const call = parked.shift()!
+      expect(call.name).toBe(name === real ? real : long)
+      await bridge.deliverResults([{ callId: call.callId, text: 'ok', isError: false }])
+      expect((await pending).isError).not.toBe(true)
+    }
+  })
+  it('routes even one oversized schema and fails explicitly for impossible budgets', () => {
+    const huge = {
+      ...READ_TOOL,
+      name: 'huge',
+      parameters: {
+        type: 'object',
+        properties: { choice: { type: 'string', enum: Array.from({ length: 6000 }, (_, i) => `choice_${i}`) } },
+      },
+    }
+    for (const tools of [[huge], [huge, READ_TOOL], [{ ...READ_TOOL, name: 'x'.repeat(60000) }]]) {
+      const plan = planExposedTools(tools)
+      expect(plan.routedNames).toContain(tools[0]!.name)
+      expect(plan.estimatedAgyBytes).toBeLessThanOrEqual(MCP_TOOLS_HARD_BUDGET_BYTES)
+      expect(plan.estimatedAgyTokens).toBeLessThanOrEqual(Math.floor(MCP_TOOLS_HARD_BUDGET_BYTES / 3))
+    }
+    expect(() => planExposedTools([huge], { hardBudgetBytes: 100 })).toThrow(RangeError)
+    expect(() => planExposedTools([huge], { allowOverflowRouter: false })).toThrow(RangeError)
+  })
   it('supports two conversations running concurrent tool calls and deliveries without interference', async () => {
     const bridge = new McpToolBridge()
     bridges.push(bridge)

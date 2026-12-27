@@ -7,8 +7,8 @@ import { AGY_CLI_TIMEOUT_MS, AgyCliError } from './cli-runner.js'
 import { redactSensitiveText } from './redact.js'
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{3,127}$/
-const CONVERSATIONS_SUMMARY_RE = /Saved conversations:\s*(\d+)\s*\(total\s+([^)]+)\)/i
-const CONVERSATIONS_BACKUPS_RE = /backups?[^0-9]*([0-9]+(?:\.[0-9]+)?\s*(?:[KMGT]?B))/i
+const CONVERSATIONS_SUMMARY_RE = /^[ \t]*Saved conversations:[ \t]*(\d+)[ \t]*\(total[ \t]+([^)\r\n]+)\)/im
+const CONVERSATIONS_BACKUPS_RE = /^[ \t]*backups?[^0-9\r\n]*([0-9]+(?:\.[0-9]+)?[ \t]*(?:[KMGT]?B))/im
 
 /** 单次 `agy conversations clean --yes <ids...>` 最大 ID 数量，确保 Windows 32 KB 命令行长度安全余量。 */
 export const CLEAN_CONVERSATION_IDS_CHUNK_SIZE = 50
@@ -20,19 +20,20 @@ export interface ConversationsStorageSummary {
 }
 
 export function parseAgyConversationsList(stdout: string): ConversationsStorageSummary {
-  if (/No saved conversations found/i.test(stdout)) {
+  if (/^No saved conversations found\.?$/i.test(stdout.trim())) {
     return { count: 0, totalSize: '0 B' }
   }
   const match = CONVERSATIONS_SUMMARY_RE.exec(stdout)
   if (!match) {
     throw new AgyCliError('cli-bad-output', 'agy conversations list 输出无法解析')
   }
-  const count = Number.parseInt(match[1] ?? '0', 10)
-  const totalSize = (match[2] ?? '0 B').trim()
+  const count = Number(match[1])
+  if (!Number.isSafeInteger(count)) throw new AgyCliError('cli-bad-output', 'agy conversations list 会话数量无效')
+  const totalSize = match[2]!.trim()
   const backupsMatch = CONVERSATIONS_BACKUPS_RE.exec(stdout)
   const backupsSize = backupsMatch?.[1]?.trim()
   return {
-    count: Number.isSafeInteger(count) && count >= 0 ? count : 0,
+    count,
     totalSize,
     ...(backupsSize ? { backupsSize } : {}),
   }

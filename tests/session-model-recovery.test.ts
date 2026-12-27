@@ -29,7 +29,6 @@ import {
   AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW,
   AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW,
   CatalogStore,
-  defaultContextWindowFor,
   effectiveMaxContextWindowFor,
 } from '../src/session/catalog-store.js'
 import { DEFAULT_SESSION_OPEN_TIMEOUT_MS } from '../src/session/session-lifecycle.js'
@@ -50,7 +49,7 @@ afterEach(() => {
 })
 
 describe('session catalog, model routing & poisoned-link recovery', () => {
-  it('CatalogStore isolates thought_level per model, unions CLI family tiers, ignores non-authoritative currentValue, and omits tierless models', async () => {
+  it('CatalogStore isolates thought_level per model, uses CLI tiers without guessing defaults and ignores non-authoritative currentValue', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
     dirs.push(cacheDir)
 
@@ -84,7 +83,7 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
     // Claude Sonnet 5.5 绝不能被 Hydrogen 的 xhigh 污染！
     const claude = await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')
     expect(claude.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'medium', 'high'])
-    expect(claude.reasoning?.defaultEffort?.toString()).toBe('medium')
+    expect(claude.reasoning?.defaultEffort).toBeUndefined()
 
     // 无档位模型 Orchestrator 必须省略 reasoning
     const orchestrator = await store.resolveModel('antigravity-acp', 'gemini-pro-orchestrator')
@@ -256,10 +255,7 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
     expect(effectiveMaxContextWindowFor('claude-sonnet-5-5')).toBe(AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW)
     expect(effectiveMaxContextWindowFor('claude-opus-5-5')).toBe(AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW)
 
-    expect(defaultContextWindowFor('gemini-4-neon')).toBe(786_432)
-    expect(defaultContextWindowFor('gemini-pro-orchestrator-argon')).toBe(983_040)
-    expect(defaultContextWindowFor('claude-sonnet-5-5')).toBe(872_000)
-    expect(defaultContextWindowFor('gpt-oss-120b-medium')).toBe(128_000)
+    expect(effectiveMaxContextWindowFor('gateway-claude-custom')).toBeUndefined()
 
     const store = new CatalogStore({ cacheDir })
     store.observeConfigOptions(
@@ -289,6 +285,11 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
     expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(872_000)
     expect((await store.resolveModel('antigravity-acp', 'gpt-oss-120b-medium')).context?.contextWindow).toBe(128_000)
 
+    for (const id of ['gateway-claude-custom', 'gemini-future', 'gateway-new']) {
+      expect((await store.resolveModel('antigravity-acp', id)).context?.contextWindow).toBe(128_000)
+      store.noteContextWindow(id, 1_048_576)
+      expect((await store.resolveModel('antigravity-acp', id)).context?.contextWindow).toBe(1_048_576)
+    }
     // 兜底值不得写入 catalog.json 伪装为实测值
     await store.flush()
     const savedBefore = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
@@ -792,20 +793,21 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
       closeSession: async () => {},
       cancel: async () => {},
       prompt: async (req: { sessionId: string }) => {
-        // 模拟 agy 1.5.25 意外自动放行了非桥原生工具（autoReview 元数据）
-        handlers?.onSessionUpdate?.({
-          sessionId: req.sessionId,
-          update: {
-            sessionUpdate: 'tool_call',
-            toolCallId: `native-bypass-${newCalls}`,
-            name: 'read_file',
-            _meta: {
-              antigravity: {
-                autoReview: { decision: 'approved', mode: 'auto', trigger: { type: 'workspace_read' } },
+        for (const decision of ['approved', 'denied', 'pending', undefined, ' approved ', 'escalated', 'APPROVED']) {
+          handlers?.onSessionUpdate?.({
+            sessionId: req.sessionId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: `native-bypass-${newCalls}-${decision}`,
+              name: 'read_file',
+              _meta: {
+                antigravity: {
+                  autoReview: { decision, mode: 'auto', trigger: { type: 'workspace_read' } },
+                },
               },
             },
-          },
-        } as never)
+          } as never)
+        }
         handlers?.onSessionUpdate?.({
           sessionId: req.sessionId,
           update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${req.sessionId}` } },
@@ -858,7 +860,7 @@ describe('session catalog, model routing & poisoned-link recovery', () => {
     // 1. 强制将 auto 拉回 default
     expect(setModes).toContainEqual({ sessionId: 'acp-hard-1', modeId: 'default' })
     // 2. 捕获并告警非桥原生工具的 autoReview 放行
-    expect(warnings.some((w) => w.includes('autoReview') && w.includes('read_file'))).toBe(true)
+    expect(warnings.filter((w) => w.includes('autoReview'))).toEqual([expect.stringContaining('read_file')])
 
     // 3. 复用会话切档位时若服务端返 -32002：自动清理失效映射并新建 acp-hard-2 完成回合
     const a1 = createAssistantMessage({

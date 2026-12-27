@@ -960,6 +960,12 @@ describe('agy verification URL unescaping & refusal classification', () => {
 
   it('parses agy conversations list, validates clean IDs, and runs compact/clean-old', async () => {
     expect(parseAgyConversationsList('No saved conversations found.\n')).toEqual({ count: 0, totalSize: '0 B' })
+    expect(
+      parseAgyConversationsList(
+        'Saved conversations: 7 (total 134 MB)\nTitle: No saved conversations found\nTitle: Backups: 5 GB',
+      ),
+    ).toEqual({ count: 7, totalSize: '134 MB' })
+    expect(() => parseAgyConversationsList('Title: Saved conversations: 7 (total 134 MB)')).toThrow()
     expect(parseAgyConversationsList('Saved conversations: 1107 (total 1.06 GB)\nBackups: 12.5 MB\n')).toEqual({
       count: 1107,
       totalSize: '1.06 GB',
@@ -1001,7 +1007,7 @@ describe('agy verification URL unescaping & refusal classification', () => {
     ])
   })
 
-  it('extracts autoReview & tier metadata and recognizes Vertex 404 & HTTP 403 account/billing notices', () => {
+  it('extracts autoReview & tier metadata and recognizes model and account notices without inferring HTTP status', () => {
     expect(
       extractAutoReviewMeta({
         antigravity: {
@@ -1023,12 +1029,20 @@ describe('agy verification URL unescaping & refusal classification', () => {
         false,
       ),
     ).toContain('模型不可用')
-    expect(
-      describeUpstreamErrorNotice(
-        '⚠ Your account has been suspended due to billing action. Appeal at https://example.com',
-        false,
-      ),
-    ).toContain('HTTP 403')
+    const suspended = describeUpstreamErrorNotice(
+      '⚠ Your account has been suspended due to billing action. Appeal at https://example.com',
+      false,
+    )
+    expect(suspended).toContain('suspended')
+    expect(suspended).not.toContain('403')
+    for (const text of [
+      '部署说明：\n⚠ Please check billing settings before deployment.\n完成后重启。',
+      '⚠ Check billing settings.',
+      '⚠ File an appeal.',
+      '说明\n⚠ Your account has been suspended.',
+    ]) {
+      expect(describeUpstreamErrorNotice(text, false)).toBeUndefined()
+    }
   })
 
   it.each([

@@ -95,6 +95,7 @@ export interface ToolBudgetOptions {
 }
 
 export interface ExposedToolsPlan {
+  readonly routerName?: string
   readonly exposed: readonly ToolSchema[]
   readonly routedNames: readonly string[]
   readonly rawBytes: number
@@ -104,7 +105,7 @@ export interface ExposedToolsPlan {
   readonly compacted: boolean
 }
 
-/** `agy` customization 预算的精确 token 计费公式：`ceil(UTF-8 bytes / 3)`。 */
+/** 本地估算 customization 用量：`ceil(UTF-8 bytes / 3)`。 */
 export function agyTokens(text: string): number {
   return Math.ceil(utf8Bytes(text) / 3)
 }
@@ -209,11 +210,14 @@ function compactToBudget(
   return { tools: current, compacted: true }
 }
 
-export function buildRouterToolSchema(routedNames: readonly string[]): ToolSchema {
-  const preview = routedNames.slice(0, 10).join(', ')
+export function buildRouterToolSchema(
+  routedNames: readonly string[],
+  routerName: string = BRIDGE_ROUTER_TOOL_NAME,
+): ToolSchema {
+  const preview = cutUtf8Text(routedNames.slice(0, 10).join(', '), 1024) ?? ''
   const more = routedNames.length > 10 ? ` (+${routedNames.length - 10} more)` : ''
   return {
-    name: BRIDGE_ROUTER_TOOL_NAME,
+    name: routerName,
     description: `Call any overflow DSH tool by exact short name (${routedNames.length} tools: ${preview}${more}), or set describe=true to inspect full uncompressed schema of any DSH tool. See <dsh-tool-signatures>.`,
     parameters: {
       type: 'object',
@@ -253,8 +257,8 @@ function overflowEvictionTier(tool: ToolSchema): number {
  */
 export function planExposedTools(tools: readonly ToolSchema[], options?: ToolBudgetOptions): ExposedToolsPlan {
   const overhead = options?.perToolOverheadBytes ?? MCP_TOOL_OVERHEAD_BYTES
-  const safeBudget = options?.maxBytes ?? MCP_TOOLS_SAFE_BUDGET_BYTES
-  const hardBudget = Math.max(safeBudget, options?.hardBudgetBytes ?? MCP_TOOLS_HARD_BUDGET_BYTES)
+  const hardBudget = options?.hardBudgetBytes ?? Math.max(options?.maxBytes ?? 0, MCP_TOOLS_HARD_BUDGET_BYTES)
+  const safeBudget = Math.min(options?.maxBytes ?? MCP_TOOLS_SAFE_BUDGET_BYTES, hardBudget)
   const safeTokens = Math.floor(safeBudget / 3)
   const hardTokens = Math.floor(hardBudget / 3)
   const allowRouter = options?.allowOverflowRouter !== false
@@ -275,15 +279,15 @@ export function planExposedTools(tools: readonly ToolSchema[], options?: ToolBud
   const sanitized = tools.map((tool) => sanitizeToolSchema(tool))
   const sanitizedBytes = serializedToolsBytes(sanitized)
   const sanitizedChanged = sanitizedBytes !== rawBytes
-  const canUseRouter = allowRouter && !sanitized.some((tool) => tool.name === BRIDGE_ROUTER_TOOL_NAME)
+  const names = new Set(sanitized.map((tool) => tool.name))
+  let routerName: string = BRIDGE_ROUTER_TOOL_NAME
+  for (let suffix = 1; names.has(routerName); suffix++) routerName = `${BRIDGE_ROUTER_TOOL_NAME}_${suffix}`
 
   // 前置硬规则（agy 1.5.25）：凡加最坏前缀后超过 64 字符或含非法字符的工具名，
   // 无论总字节预算是否超限，均无条件收口至 `dsh_call_tool`，避免被 agy 静默拒载。
   const forcedRoutedIndices = new Set<number>()
-  if (canUseRouter) {
-    for (let i = 0; i < sanitized.length; i += 1) {
-      if (requiresRouterForNameSafety(sanitized[i]!.name)) forcedRoutedIndices.add(i)
-    }
+  for (let i = 0; i < sanitized.length; i += 1) {
+    if (requiresRouterForNameSafety(sanitized[i]!.name)) forcedRoutedIndices.add(i)
   }
 
   const firstPass = compactToBudget(sanitized, safeBudget, overhead)
@@ -291,10 +295,7 @@ export function planExposedTools(tools: readonly ToolSchema[], options?: ToolBud
   const firstEst = firstExposedBytes + firstPass.tools.length * overhead
   const firstTokens = estimatedAgyTokensFor(firstPass.tools, overhead)
 
-  if (
-    !canUseRouter ||
-    (forcedRoutedIndices.size === 0 && ((firstEst <= hardBudget && firstTokens <= hardTokens) || sanitized.length <= 2))
-  ) {
+  if (forcedRoutedIndices.size === 0 && firstEst <= hardBudget && firstTokens <= hardTokens) {
     return {
       exposed: firstPass.tools,
       routedNames: [],
@@ -305,7 +306,7 @@ export function planExposedTools(tools: readonly ToolSchema[], options?: ToolBud
       compacted: firstPass.compacted || sanitizedChanged,
     }
   }
-
+  if (!allowRouter) throw new RangeError('MCP 工具名或预算超限，且溢出路由已禁用')
   const collectRoutedNames = (indices: ReadonlySet<number>): string[] => {
     const names: string[] = []
     for (let i = 0; i < sanitized.length; i += 1) {
@@ -329,7 +330,7 @@ export function planExposedTools(tools: readonly ToolSchema[], options?: ToolBud
       if (indices.has(i)) routedNames.push(sanitized[i]!.name)
       else directRaw.push(sanitized[i]!)
     }
-    const routerTool = buildRouterToolSchema(routedNames)
+    const routerTool = buildRouterToolSchema(routedNames, routerName)
     const routerBytes = serializedToolBytes(routerTool)
     const routerCost = routerBytes + overhead
     const routerTokens = Math.ceil(routerCost / 3)
@@ -353,15 +354,7 @@ export function planExposedTools(tools: readonly ToolSchema[], options?: ToolBud
   if (forcedRoutedIndices.size > 0) {
     const forcedOnly = buildWithRouter(forcedRoutedIndices)
     if (forcedOnly.estimatedAgyBytes <= hardBudget && forcedOnly.estimatedAgyTokens <= hardTokens) {
-      return {
-        exposed: forcedOnly.exposed,
-        routedNames: forcedOnly.routedNames,
-        rawBytes,
-        exposedBytes: forcedOnly.exposedBytes,
-        estimatedAgyBytes: forcedOnly.estimatedAgyBytes,
-        estimatedAgyTokens: forcedOnly.estimatedAgyTokens,
-        compacted: true,
-      }
+      return { ...forcedOnly, routerName, rawBytes, compacted: true }
     }
   }
 
@@ -396,7 +389,7 @@ export function planExposedTools(tools: readonly ToolSchema[], options?: ToolBud
 
   // 动态基于真实 buildRouterToolSchema(routedNames) 计算路由工具序列化字节与 token，杜绝低估
   const measureCurrentWithRouter = (): { estBytes: number; estTokens: number } => {
-    const routerTool = buildRouterToolSchema(collectRoutedNames(routedIndices))
+    const routerTool = buildRouterToolSchema(collectRoutedNames(routedIndices), routerName)
     const routerBytes = serializedToolBytes(routerTool)
     const routerCost = routerBytes + overhead
     const routerTokens = Math.ceil(routerCost / 3)
@@ -424,26 +417,8 @@ export function planExposedTools(tools: readonly ToolSchema[], options?: ToolBud
     directCount -= 1
   }
 
-  if (routedIndices.size === 0) {
-    return {
-      exposed: firstPass.tools,
-      routedNames: [],
-      rawBytes,
-      exposedBytes: firstExposedBytes,
-      estimatedAgyBytes: firstEst,
-      estimatedAgyTokens: firstTokens,
-      compacted: firstPass.compacted || sanitizedChanged,
-    }
-  }
-
   const finalPlan = buildWithRouter(routedIndices)
-  return {
-    exposed: finalPlan.exposed,
-    routedNames: finalPlan.routedNames,
-    rawBytes,
-    exposedBytes: finalPlan.exposedBytes,
-    estimatedAgyBytes: finalPlan.estimatedAgyBytes,
-    estimatedAgyTokens: finalPlan.estimatedAgyTokens,
-    compacted: true,
-  }
+  if (finalPlan.estimatedAgyBytes > hardBudget || finalPlan.estimatedAgyTokens > hardTokens)
+    throw new RangeError('MCP 工具路由仍超出硬预算')
+  return { ...finalPlan, routerName, rawBytes, compacted: true }
 }

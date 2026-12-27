@@ -15,7 +15,6 @@ import type {
 import { AGY_BRIDGE_ERROR, BRIDGE_MCP_SERVER_NAME, matchesBridgeToken } from './mcp-types.js'
 import type { ExposedToolsPlan } from './tool-args.js'
 import {
-  BRIDGE_ROUTER_TOOL_NAME,
   formatFullToolSchema,
   formatMissingParameterHints,
   inspectToolArguments,
@@ -410,9 +409,7 @@ export class BridgeScopeManager {
 
     let resolvedName = name
     let resolvedArgs: Record<string, unknown> = args ?? {}
-    const isSyntheticRouter =
-      name === BRIDGE_ROUTER_TOOL_NAME && !scope.tools.some((tool) => tool.name === BRIDGE_ROUTER_TOOL_NAME)
-    if (isSyntheticRouter) {
+    if (name === scope.exposedPlan.routerName) {
       if (args?.describe === true) {
         const rawName = typeof args.name === 'string' ? args.name : ''
         return Promise.resolve(this.#describeToolsLocally(scope, rawName ? [rawName] : []))
@@ -547,7 +544,7 @@ export class BridgeScopeManager {
     if (!rawName) {
       return {
         ok: false,
-        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME} 缺少必填参数 name（目标 DSH 工具短名）。`,
+        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${scope.exposedPlan.routerName} 缺少必填参数 name（目标 DSH 工具短名）。`,
       }
     }
     const targetName = rawName.replace(ROUTER_PREFIX_RE, '')
@@ -572,13 +569,13 @@ export class BridgeScopeManager {
       }
       return {
         ok: false,
-        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME}.arguments 必须是合法 JSON 对象。`,
+        message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${scope.exposedPlan.routerName}.arguments 必须是合法 JSON 对象。`,
       }
     }
     if (isRecord(supplied)) return { ok: true, name: targetName, args: supplied }
     return {
       ok: false,
-      message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${BRIDGE_ROUTER_TOOL_NAME}.arguments 必须是 JSON 对象。`,
+      message: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${scope.exposedPlan.routerName}.arguments 必须是 JSON 对象。`,
     }
   }
 

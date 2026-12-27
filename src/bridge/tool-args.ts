@@ -5,7 +5,7 @@
  */
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { isRecord } from '../core/guards.js'
-import { BRIDGE_ROUTER_TOOL_NAME, planExposedTools } from './tool-router-plan.js'
+import { type ExposedToolsPlan, planExposedTools } from './tool-router-plan.js'
 
 export {
   agyTokens,
@@ -144,10 +144,9 @@ export function renderToolSignature(tool: ToolSchema): string {
 
 export function renderToolSignatures(
   tools: readonly ToolSchema[],
-  options?: { maxBytes?: number; hardBudgetBytes?: number; perToolOverheadBytes?: number },
+  plan: ExposedToolsPlan = planExposedTools(tools),
 ): string | undefined {
   if (tools.length === 0) return undefined
-  const plan = planExposedTools(tools, options)
   const routedSet = new Set(plan.routedNames)
   const header = [
     '随会话工具的参数签名（参数名必须与此逐字一致）：',
@@ -159,14 +158,14 @@ export function renderToolSignatures(
   ]
   if (routedSet.size > 0) {
     header.push(
-      `- 标有 \`[via ${BRIDGE_ROUTER_TOOL_NAME}]\` 的工具已收口至统一路由工具 \`mcp_dsh-tools_<会话后缀>_${BRIDGE_ROUTER_TOOL_NAME}\`，调用时传入 \`{ "name": "<短名>", "arguments": { ... } }\`；未标注的工具照常直接调用。`,
-      `- 若需查看任意工具（含被压缩或已收口工具）未压缩的完整说明与参数约束，调用 \`mcp_dsh-tools_<会话后缀>_${BRIDGE_ROUTER_TOOL_NAME}\` 传入 \`{ "name": "<短名>", "describe": true }\`（桥侧本地即时返回，不执行工具）。`,
+      `- 标有 \`[via ${plan.routerName}]\` 的工具已收口至统一路由工具 \`mcp_dsh-tools_<会话后缀>_${plan.routerName}\`，调用时传入 \`{ "name": "<短名>", "arguments": { ... } }\`；未标注的工具照常直接调用。`,
+      `- 若需查看任意工具（含被压缩或已收口工具）未压缩的完整说明与参数约束，调用 \`mcp_dsh-tools_<会话后缀>_${plan.routerName}\` 传入 \`{ "name": "<短名>", "describe": true }\`（桥侧本地即时返回，不执行工具）。`,
     )
   }
   return [
     ...header,
     ...tools.map(
-      (tool) => `- ${renderToolSignature(tool)}${routedSet.has(tool.name) ? ` [via ${BRIDGE_ROUTER_TOOL_NAME}]` : ''}`,
+      (tool) => `- ${renderToolSignature(tool)}${routedSet.has(tool.name) ? ` [via ${plan.routerName}]` : ''}`,
     ),
   ].join('\n')
 }

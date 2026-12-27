@@ -115,6 +115,36 @@ describe('CatalogStore unified single-Map architecture', () => {
     expect(await reloaded.listAllModels()).toEqual([])
   })
 
+  it('uses one model-specific source, including empty selectors, without borrowing defaults', async () => {
+    const id = 'gemini-4-neon'
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-tier-'))
+    tempDirs.push(cacheDir)
+    const store = new CatalogStore({
+      cacheDir,
+      loadCliModels: async () => [{ id, name: 'Neon', tiers: ['low', 'medium', 'high', 'xhigh'] }],
+    })
+    const select = (values: string[]) =>
+      store.observeConfigOptions(
+        makeConfigOptions(id, [{ value: id, name: 'Neon' }], { currentValue: values[0] ?? '', values }),
+      )
+    const reasoning = async (model = id) => (await store.resolveModel('antigravity-acp', model)).reasoning
+    await store.refreshCliModels(false)
+    store.observeAvailableModels({ availableModels: ['low', 'high'].map((v) => ({ modelId: `${id}-${v}` })) })
+    expect((await reasoning())?.efforts.map((e) => String(e.id))).toEqual(['low', 'high'])
+    expect((await reasoning())?.defaultEffort).toBeUndefined()
+    select(['xhigh'])
+    expect(await reasoning('claude-sonnet-5-5')).toBeUndefined()
+    select(['high'])
+    expect((await reasoning())?.efforts.map((e) => String(e.id))).toEqual(['high'])
+    select([])
+    expect(await reasoning()).toBeUndefined()
+    await store.flush()
+    expect((await new CatalogStore({ cacheDir }).resolveModel('antigravity-acp', id)).reasoning).toBeUndefined()
+    const fresh = new CatalogStore({ cacheDir, loadCliModels: async () => [{ id, name: 'Neon', tiers: ['medium'] }] })
+    expect((await fresh.resolveModel('antigravity-acp', id)).reasoning?.efforts.map((e) => String(e.id))).toEqual([
+      'medium',
+    ])
+  })
   it('merges ACP + CLI models, isolates per-model thought levels, respects hiddenModels, and caps contextWindow', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
     tempDirs.push(cacheDir)
@@ -245,7 +275,7 @@ describe('CatalogStore unified single-Map architecture', () => {
     expect(all.map((m) => m.id)).toEqual(['gemini-4-neon'])
     const resolved = await store.resolveModel('antigravity-acp', 'gemini-4-neon')
     expect(resolved.name).toBe('Gemini 4 Neon')
-    expect(resolved.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['high'])
+    expect(resolved.reasoning).toBeUndefined()
 
     // resolveModel 必须及时响应 AbortSignal 并取消底层 loadCliModels
     let childAborted = false

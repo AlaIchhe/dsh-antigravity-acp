@@ -1,11 +1,11 @@
 import { isVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
 import { describe, expect, it } from 'vitest'
+import { parseAgyUsage } from '../src/runtime/agy-usage.js'
 import { Config, LIVE_SETTING_KEYS, liveHostConfig } from '../src/settings.js'
 import {
   canonicalHiddenModels,
   compareModelDisplayGroups,
   groupedQuotas,
-  matchQuotaGroupForModel,
   modelDisplayGroup,
   resolveQuotaGroupForModel,
   sameHiddenModels,
@@ -29,6 +29,7 @@ import {
   parseSubmitCallbackRequest,
   REMOTE_SERVICE_NAME,
 } from '../src/shared/rpc-contract.js'
+import { createStrictUsageEnvelope, loadVerifiedContractEnvelope } from './contracts/snapshot-loader.js'
 
 describe('v1.0 settings schema & shared contracts', () => {
   it('Config exposes slimmed volatile fields and reflects live updates', () => {
@@ -292,6 +293,13 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(() => parseSubmitCallbackRequest({})).toThrow(TypeError)
   })
 
+  it('retains display-only matching on the signed usage snapshot', () => {
+    const { snapshot } = loadVerifiedContractEnvelope()
+    const groups = groupedQuotas(parseAgyUsage(createStrictUsageEnvelope(snapshot)))
+    expect(resolveQuotaGroupForModel(groups, 'gemini-4-neon-high')?.group).toBe(groups[0])
+    expect(resolveQuotaGroupForModel(groups, 'claude-sonnet-5-5-high')?.group).toBe(groups[1])
+  })
+
   it('groupedQuotas is upstream-driven and resolveQuotaGroupForModel matches across 4 tiers', () => {
     const withArgon = groupedQuotas({
       status: 'ok',
@@ -325,7 +333,7 @@ describe('v1.0 settings schema & shared contracts', () => {
       matchKind: 'family-fallback',
       group: { name: 'Gemini Models' },
     })
-    expect(matchQuotaGroupForModel(withArgon, 'vela-2-pro')?.name).toBe('Vela Experimental')
+    expect(resolveQuotaGroupForModel(withArgon, 'vela-2-pro')?.group.name).toBe('Vela Experimental')
 
     // 无独立 Argon 组时透明回退至 Gemini 组
     const withoutArgon = groupedQuotas({

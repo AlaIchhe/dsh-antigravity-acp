@@ -172,9 +172,9 @@ export function createAgyAuthDriver(options: AgyAuthDriverOptions): AgyAuthDrive
           return { signedIn: true, authKind: 'gateway', gatewayUrl }
         }
         const email = LOGIN_STATUS_EMAIL_RE.exec(combined)?.[1]
-        return { signedIn: true, authKind: 'oauth', ...(email ? { email } : {}) }
+        return email ? { signedIn: true, authKind: 'oauth', email } : { signedIn: true }
       }
-      if (LOGIN_STATUS_DEFINITIVE_UNAUTH_RE.test(combined)) {
+      if (statusOutcome.exitCode === 1 && (!combined.trim() || LOGIN_STATUS_DEFINITIVE_UNAUTH_RE.test(combined))) {
         return { signedIn: false }
       }
       if (statusOutcome.exitCode === 2 || LOGIN_STATUS_UNSUPPORTED_RE.test(combined)) {

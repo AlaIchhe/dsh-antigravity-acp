@@ -143,7 +143,7 @@ describe('transcript & prompt-blocks', () => {
         makeAssistantMessage('cutoff answer'),
         { role: 'user', content: [{ type: 'text', text: 'summarize now' }] },
       ],
-      { supported: false, sourceSentCount: 5 },
+      { supported: false, truncatedPrefix: true },
     )
     expect(compactionBlocks[0]).toMatchObject({ type: 'text' })
     expect((compactionBlocks[0] as { type: 'text'; text: string }).text).toContain(COMPACTION_SCOPE_OPEN)

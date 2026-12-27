@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 未发布
+
+- 取消 2.4.5 引入的额度交叉改判。收到通告不再额外启动 `agy usage` 或等待 12 秒；不根据余额触发自动重试，额度面板不变。
+- 思考档位只使用同一模型的最高优先级来源；不再猜测默认档位。未知模型收到 `usage_update.size` 后按原值报告，已验证模型仍使用宿主提前压缩上限。
+- 压缩分叉将原生消息 ID 与历史前缀和回复绑定，旧记录缺少可靠助手锚点时冷重放。工具提示复用 MCP 实际暴露计划，避免路由重名与小工具集超预算。
+- 登录成功但认证方式不明时不再推断 OAuth；缺失额度列表与合法空列表分开处理。自动审核只在明确 `approved` 时告警，不从账单关键字推断 HTTP 403。
+
 ## 2.7.1 · 2026-12-26（适配 `dsh-provider-ui@1.5.0` 与 DSH `v0.4.0-alpha.2`）
 
 - **适配 DSH `v0.4.0-alpha.2`**（[package.json](../package.json)、[src/session/prompt-blocks.ts](../src/session/prompt-blocks.ts)、[tests/manifest-compat.test.ts](../tests/manifest-compat.test.ts)、[tests/transcript-and-permission.test.ts](../tests/transcript-and-permission.test.ts)）：
@@ -93,7 +100,7 @@
 - **新增：补齐 Windows（`x64` / `arm64`）官方 `agy` CLI 一键安装支持**（[src/runtime/agy-cli-install.ts](../src/runtime/agy-cli-install.ts)、[src/runtime/binary.ts](../src/runtime/binary.ts)、[src/storage/atomic-fs.ts](../src/storage/atomic-fs.ts)、[src/index.ts](../src/index.ts)）：
   - 对齐官方 `install.ps1`：`resolveAgyCliTarget()` 映射 `win32` 至 `windows_amd64` / `windows_arm64`（`agy.exe`），新增 `resolveDefaultAgyCliInstallDir()` 默认落盘到 `%LOCALAPPDATA%\agy\bin`（大小写不敏感匹配环境变量，避开带 Low 强制完整性标签的 `$DSH_HOME`）并与 `agyCliCandidates()` 自动发现路径一致。
   - Windows 目标跳过 POSIX `X_OK` 与 `chmod`、拒绝非预期 `.zip` 归档，并复用 `renameWithRetry()` 吸收杀软扫描/短暂锁触发的 `EPERM`/`EBUSY`/`EACCES`；补充 Windows 目标解析、直连 `.exe` 流式校验落盘、重命名重试与实机 `windows_amd64`/`windows_arm64` manifest 校验用例（[tests/agy-cli-install.test.ts](../tests/agy-cli-install.test.ts)、[tests/core-and-storage.test.ts](../tests/core-and-storage.test.ts)）。
-- **契约基线：同步 `agy 1.6.3` 真实契约快照与文档基线**（[tests/contracts/fixtures/agy-contract-snapshot.json](../tests/contracts/fixtures/agy-contract-snapshot.json)、[tests/quota-probe-retry.test.ts](../tests/quota-probe-retry.test.ts)、[README.md](../README.md)、[docs/reference.md](reference.md)、[docs/claims.md](claims.md) #80）：
+- **契约基线：同步 `agy 1.6.3` 真实契约快照与文档基线**（[tests/contracts/fixtures/agy-contract-snapshot.json](../tests/contracts/fixtures/agy-contract-snapshot.json)、[tests/upstream-notices.test.ts](../tests/upstream-notices.test.ts)、[README.md](../README.md)、[docs/reference.md](reference.md)、[docs/claims.md](claims.md) #80）：
   - 核验 `agy 1.6.1 → 1.6.3` 对 ACP 协议面、多账号文件凭据隔离与托管 `PreToolUse` 钩子零破坏性变更，同步基线快照至 `1.6.3`，并解除额度探针单测对快照采集时刻账号实时余量的硬编码依赖。
 - **验证**：`npm run check`（27 套件，364 passed / 4 skipped）、`npm run check:contract:live`（2/2 passed）与 `CI=true npm run check`（26 套件通过 / 1 跳过，362 passed / 6 skipped）全部通过；PR #37 在真实仓库工作区以 `claude-opus-5-5` medium 连续两次通过 `output.txt` 真机回归，均正常改用桥工具并完成回合。Windows 端安装链路为离线单测 + 实机官方 Windows manifest 验证，尚未在真实 Windows 宿主机实测。
 
@@ -137,7 +144,7 @@
   - 让重试真正成立：DSH 重试的是同一步、同一段输入。`classifyTurnOutcome` 原先把复用会话首次「已结算的 error」判为 `cancelled`，会保留旧会话并推进发送游标，原样重试随即被判成「没有严格追加的新输入」（`AGY_SESSION_UNRECOVERABLE`）。改判出的 `RATE_LIMIT` 现在一律按 `failed` 丢弃映射，重试走冷重放（新增回归用例固定这两种结局）。
   - 边界与合并期契约加固：只对本次请求尚未交付任何工具调用的回合改判，已回喂工具结果的回合重发整次请求会让宿主历史与 ACP 会话历史分叉；对首块疑似单行 `⚠ …` 通告做轻量暂缓发射（普通正文零延迟，确认非错误通告或出现多行/工具时立即原样透传，确认错误通告后丢弃），既避免探测挂起期聊天区闪现原文，也防止探测期间用户取消时经 `dsh-agent-loop` 的 `interruptedBlocks()` 把 429 通告写入正式 `assistant/message`；探测期间用户取消仍按 `ABORTED` 收尾，消费者在探测期间提前关流也会中止本回合，迟到的探测结论作废（否则会经 `onTerminate` 按同一个桥作用域取消下一轮的挂起工具调用）；额度组判定沿用设置页的 4 级匹配（显式 `QUOTA` 文案仅接受 `exact`/`specific` 命中）；探测的等待时间以 12 秒为上限，执行器来不及退出时不再采纳迟到的结果。
   - 代价：出错路径多一次 CLI 冷启（约 6–7 秒）；`agy` 自身对上游 429 已连试多次，DSH 的 5 次重试是其后的补充，真实限流持续时最终仍会以 `RATE_LIMIT` 失败并显示通告原文。
-  - 验证：新增 [tests/quota-probe-retry.test.ts](../tests/quota-probe-retry.test.ts)（23 例，含真实 `agy 1.6.1` L3 契约快照用例、单行/多行 `⚠` 通告缓冲回归、裸资源耗尽与 `family-fallback` 保护，以及两个走真实适配器的回归：复用会话原样重试、探测期间提前关流）；`npm run check` 27 套件（357 passed / 4 skipped）全绿。真实的 429 无法按需复现，未做真机验证。
+  - 验证：新增 [tests/upstream-notices.test.ts](../tests/upstream-notices.test.ts)（23 例，含真实 `agy 1.6.1` L3 契约快照用例、单行/多行 `⚠` 通告缓冲回归、裸资源耗尽与 `family-fallback` 保护，以及两个走真实适配器的回归：复用会话原样重试、探测期间提前关流）；`npm run check` 27 套件（357 passed / 4 skipped）全绿。真实的 429 无法按需复现，未做真机验证。
 
 ## 2.4.4 · 2026-12-21（适配 dsh-provider-ui@1.2.2 与模型选择器账号/额度子面板）
 

@@ -78,15 +78,11 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
         '上游返回了模型不可用错误（The requested model was not found, or your project does not have access to it）：当前账号或项目无法访问所选模型，请刷新模型目录或切换其它模型',
     }
   }
-  const billingOrSuspendedMatch =
-    /^\s*⚠\s+([^\n]*(?:account\s+(?:has been\s+)?(?:suspended|disabled)|billing|terms of service|appeal)[^\n]*)$/im.exec(
-      text,
-    )
-  if (billingOrSuspendedMatch !== null) {
-    const detail = clipNoticeDetail(billingOrSuspendedMatch[1] ?? '')
+  if (warning && /^(?:your |this |the )?account (?:has been |is )?(?:suspended|disabled)\b/i.test(warning)) {
+    const detail = clipNoticeDetail(warning)
     return {
       code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
-      message: `上游返回了账号/账单拦截通告（HTTP 403）：${detail}。请按上游提示核实账号状态或账单设置后重试`,
+      message: `上游返回了账号停用通告：${detail}。请按上游提示核实账号状态后重试`,
     }
   }
   const executorMatch = /^\s*⚠\s+agent executor error\s*:\s*([^\n]+?)\s*$/i.exec(text)
@@ -138,16 +134,6 @@ export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean)
   return classifyUpstreamErrorNotice(text, toolCallSeen)?.message
 }
 
-/**
- * 提取单行 `⚠ …` 通告里紧跟警示符的原文（警示符后允许换行；去掉首尾空白，最长 200 字符）；
- * 不是这种形状时返回 `undefined`。
- * 供调用方在推翻文案分类后，仍然只转述上游原话而不带上已被否定的判断。
- */
-export function upstreamNoticeDetail(text: string): string | undefined {
-  const warning = /^⚠[ \t]*\r?\n?[ \t]*([^\r\n]+)$/.exec(text.trim())?.[1]
-  return warning === undefined ? undefined : clipNoticeDetail(warning)
-}
-
 /** 单行 `⚠ …` 通告缓冲上限：超出即判定为正常回复并立即透传流式文本。 */
 const MAX_SINGLE_LINE_WARNING_BUFFER_CHARS = 1024
 
@@ -157,7 +143,7 @@ const MAX_SINGLE_LINE_WARNING_BUFFER_CHARS = 1024
  * 用于在 `end_turn` 结算前轻量暂缓可疑的 `⚠` 单行碎片：
  * - 首非空字符不是 `⚠` 的普通正文立即返回 `false`（零流式延迟）；
  * - 出现第二行非空正文或超长时立即返回 `false` 并透传；
- * - 确认是错误通告后丢弃暂缓文本，避免探测挂起期间聊天区闪现原文或用户取消时经宿主 `interruptedBlocks()` 写入正式对话历史。
+ * - 确认是错误通告后丢弃暂缓文本，避免错误被写入正式对话历史。
  */
 export function couldBeSingleLineWarningNotice(text: string): boolean {
   if (text.length > MAX_SINGLE_LINE_WARNING_BUFFER_CHARS) return false
@@ -168,18 +154,4 @@ export function couldBeSingleLineWarningNotice(text: string): boolean {
   const nlIdx = afterMark.search(/[\r\n]/)
   if (nlIdx === -1) return true
   return afterMark.slice(nlIdx + 1).trim().length === 0
-}
-
-/**
- * 判断已分类的上游错误通告是否属于「429 / 额度 / 资源耗尽」候选，需在收尾前做一次实时额度交叉校验。
- * 覆盖：
- * - 显式 `QUOTA` 通告；
- * - 带 `status: 429` 的状态前缀通告（如 `RESOURCE_EXHAUSTED (code 429): ...`）；
- * - 不带状态前缀的裸 `⚠ Resource has been exhausted ...` 通告。
- */
-export function isQuotaCrossCheckCandidate(text: string, notice: LlmFailure): boolean {
-  if (notice.code === AGY_TURN_ERROR.QUOTA || notice.status === 429) return true
-  if (notice.code !== AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE) return false
-  const detail = upstreamNoticeDetail(text)
-  return detail !== undefined && /^Resource has been exhausted\b/i.test(detail)
 }

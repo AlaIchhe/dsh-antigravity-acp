@@ -16,10 +16,14 @@ import type { BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { withAbort } from '../core/abort.js'
 import type { AgentLink } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { QuotaAllowance, QuotaProbeOptions } from '../shared/model-groups.js'
 import type { CatalogStore } from './catalog-store.js'
 import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
-import type { LiveSession, SessionCoordinator, TurnDeliveryOutcome } from './session-coordinator.js'
+import type {
+  CompactionForkSource,
+  LiveSession,
+  SessionCoordinator,
+  TurnDeliveryOutcome,
+} from './session-coordinator.js'
 import type { LifecycleAccountRef, LifecycleLog, SessionLifecycleService } from './session-lifecycle.js'
 import { AGY_ADAPTER_ERROR, translateTransientLinkError } from './session-lifecycle.js'
 import {
@@ -64,16 +68,6 @@ export interface RoundOrchestratorDeps {
   }
   readonly beforeResolveAccount?: (signal?: AbortSignal) => Promise<void>
   readonly resolveAccount?: () => LifecycleAccountRef | undefined
-  /**
-   * 额度交叉校验：回合以 429 或额度耗尽通告收尾时强制探测一次所选模型是否还有额度。
-   * 未提供时保持按文案分类的结果。
-   */
-  readonly probeQuotaAllowance?: (
-    model: string | undefined,
-    account: LifecycleAccountRef | undefined,
-    signal?: AbortSignal,
-    options?: QuotaProbeOptions,
-  ) => Promise<QuotaAllowance>
   readonly isSeededSession?: (dshSessionId: string) => boolean
   readonly resolveParentSessionId?: (dshSessionId: string) => string | undefined
   readonly imageOptions: (signal?: AbortSignal) => ImageContentOptions
@@ -203,12 +197,7 @@ export class RoundOrchestrator {
     let live: LiveSession | undefined
     let reused = false
     let deltaStartIndex: number | undefined
-    let compactionForkSourceKey: string | undefined
-    let compactionForkSentCount: number | undefined
-    let compactionForkedAtCutoff = false
-    let compactionForkTruncatedPrefix = false
-    let compactionExtraUndeliveredMessages: readonly RequestMessage[] | undefined
-    let ephemeralForked = false
+    let compactionFork: { key: string; source: CompactionForkSource } | undefined
     let resetFreshForPriorHistory = false
 
     if (chatKey !== undefined) {
@@ -434,12 +423,7 @@ export class RoundOrchestrator {
             retainTurnLink,
           )
           if (forked) {
-            ephemeralForked = true
-            compactionForkSourceKey = sourceKey
-            compactionForkSentCount = resolved.source.sentCount
-            compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
-            compactionForkTruncatedPrefix = resolved.source.truncatedPrefix === true
-            compactionExtraUndeliveredMessages = resolved.source.extraUndeliveredMessages
+            compactionFork = { key: sourceKey, source: resolved.source }
           }
         } else {
           this.#deps.log?.info(`antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`)
@@ -520,9 +504,6 @@ export class RoundOrchestrator {
       enableNativeImageGeneration: nativeImageGenEnabled,
       workspaceCwd: sessionCwd,
       resolveWorkspaceCwd: () => this.#resolveSessionCwd(options.sessionId),
-      probeQuotaAllowance: this.#deps.probeQuotaAllowance
-        ? (signal, probeOptions) => this.#deps.probeQuotaAllowance!(options.model, account, signal, probeOptions)
-        : undefined,
       onConfigOptions: (opts) => {
         if (live) live.configOptions = opts
         if (this.#deps.catalog.acceptsAccount(account)) {
@@ -679,23 +660,17 @@ export class RoundOrchestrator {
           skipToolResults: live.cancelled === true,
         })
         promptContent = await buildDeltaPrompt(delta, imageOpts)
-      } else if (ephemeralForked) {
+      } else if (compactionFork) {
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,
-          ...(!compactionForkedAtCutoff
-            ? {
-                ...(compactionForkSentCount !== undefined ? { sourceSentCount: compactionForkSentCount } : {}),
-                truncatedPrefix: compactionForkTruncatedPrefix,
-              }
-            : {}),
-          ...(compactionExtraUndeliveredMessages && compactionExtraUndeliveredMessages.length > 0
-            ? { extraUndeliveredMessages: compactionExtraUndeliveredMessages }
-            : {}),
+          truncatedPrefix: !compactionFork.source.forkMessageId && compactionFork.source.truncatedPrefix === true,
+          extraUndeliveredMessages: compactionFork.source.extraUndeliveredMessages,
         })
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
           ...imageOpts,
+          toolPlan: this.#deps.bridge.exposedToolsPlan(bridgeOwner),
           enableNativeImageGeneration: nativeImageGenEnabled,
           onBudget: (report) => {
             const extraNotes: string[] = []
@@ -751,7 +726,7 @@ export class RoundOrchestrator {
 
       this.#deps.log?.info(
         `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}` +
-          `${reused ? ' reused=true' : ''}${ephemeralForked ? ' forkedCompaction=true' : ''}`,
+          `${reused ? ' reused=true' : ''}${compactionFork ? ' forkedCompaction=true' : ''}`,
       )
 
       turn.startPrompt(promptContent, options.signal)
@@ -768,18 +743,18 @@ export class RoundOrchestrator {
       })) {
         if (chunk.type === 'finish') {
           sawFinish = true
-          if (ephemeralForked && (chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens')) {
+          if (compactionFork && (chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens')) {
             compactionDelivered = true
           }
         }
         yield chunk
       }
-      if (compactionDelivered && compactionForkSourceKey !== undefined) {
-        this.#deps.coordinator.markCompactionPendingReset(compactionForkSourceKey)
+      if (compactionDelivered && compactionFork) {
+        this.#deps.coordinator.markCompactionPendingReset(compactionFork.key)
       }
     } finally {
       if (!sawFinish) {
-        if (!turn.terminated && (!turn.promptSettled || turn.quotaProbePending)) {
+        if (!turn.terminated && !turn.promptSettled) {
           turn.abort('消费者提前关闭流，取消未完成回合')
         }
         if (chatKey !== undefined && active.checkpointDirty) {
@@ -915,7 +890,7 @@ export class RoundOrchestrator {
         const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
           reused,
           consecutiveErrors: live.consecutiveErrors,
-          retryable: chunk.reason.kind === 'error' && chunk.reason.failure.code === RETRYABLE_NOTICE_CODE,
+          retryable: chunk.reason.kind === 'error' && chunk.reason.failure.code === 'RATE_LIMIT',
         })
         if (chunk.reason.kind === 'error' && outcome === 'cancelled') {
           live.consecutiveErrors = (live.consecutiveErrors ?? 0) + 1
@@ -961,9 +936,6 @@ async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {
     yield chunk
   }
 }
-
-/** 额度交叉校验改判出的 DSH 标准码：DSH 会原样重试同一步，见 `classifyTurnOutcome`。 */
-const RETRYABLE_NOTICE_CODE = 'RATE_LIMIT'
 
 export function classifyTurnOutcome(
   kind: Extract<StreamChunk, { type: 'finish' }>['reason']['kind'],

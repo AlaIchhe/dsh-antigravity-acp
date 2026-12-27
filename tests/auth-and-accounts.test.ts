@@ -1104,7 +1104,15 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
   it('AgyAuthDriver probeAccountStatus uses agy login --status (>= 1.5.28), surfaces upgrade hint on legacy CLI, and honors abort signal', async () => {
     const emptyDir = mkdtempSync(join(tmpdir(), 'agy-drv-status-'))
     dirs.push(emptyDir)
-    let mode: 'signed-in' | 'signed-out' | 'revoked' | 'network-eof' | 'legacy' | 'abort' = 'signed-in'
+    let mode:
+      | 'unknown-auth'
+      | 'empty-status'
+      | 'signed-in'
+      | 'signed-out'
+      | 'revoked'
+      | 'network-eof'
+      | 'legacy'
+      | 'abort' = 'signed-in'
     let terminateCount = 0
     const fakeSubprocess = {
       spawn(opts: { argv: string[]; signal?: AbortSignal }) {
@@ -1148,7 +1156,7 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
               : mode === 'network-eof'
                 ? 'Error: could not verify saved credentials: Post "https://oauth2.googleapis.com/token": EOF\n'
                 : ''
-        const exitCode = mode === 'signed-in' ? 0 : mode === 'legacy' ? 2 : 1
+        const exitCode = mode === 'signed-in' || mode === 'unknown-auth' ? 0 : mode === 'legacy' ? 2 : 1
         return {
           done: Promise.resolve({ exitCode, signal: null, timedOut: false, aborted: false, durationMs: 1 }),
           terminate() {},
@@ -1168,6 +1176,10 @@ describe('accounts isolation, verification whitelist & AccountsManager', () => {
       email: 'neon@example.com',
     })
 
+    mode = 'unknown-auth'
+    expect(await driver.probeAccountStatus({ accountDir: emptyDir })).toEqual({ signedIn: true })
+    mode = 'empty-status'
+    expect(await driver.probeAccountStatus({ accountDir: emptyDir })).toEqual({ signedIn: false })
     mode = 'signed-out'
     expect(await driver.probeAccountStatus({ accountDir: emptyDir })).toEqual({ signedIn: false })
 

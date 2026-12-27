@@ -49,7 +49,7 @@ export interface SessionMapEntry {
   /** 建立该 ACP 会话时所属的账号 ID；切账号时走 `reset-fresh` 而非跨账号 resume。 */
   accountId?: string
   updatedAt: number
-  /** 历史各轮回复的 `outputHash -> ACP messageId`（`agy 1.5.28+` 用于 `_meta.jetbrains.air.fork` 精确逐轮分叉）。 */
+  /** 历史前缀和回复的联合指纹 → ACP messageId，用于精确分叉。 */
   turnMessageIds?: Record<string, string>
   cancelled?: boolean
   /** prompt 已发出但尚未正常收尾（用于崩溃/重启或取消超时后安全 `reset-fresh`，避免复用脏会话也避免误报无映射）。 */

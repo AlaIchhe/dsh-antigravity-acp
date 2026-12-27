@@ -103,7 +103,7 @@ export function extractAutoReviewMeta(meta: unknown): AutoReviewDiagnostic | und
   const review = isRecord(agy?.autoReview) ? agy.autoReview : undefined
   if (!review) return undefined
   const decision =
-    typeof review.decision === 'string' && review.decision.trim() ? review.decision.trim().slice(0, 64) : undefined
+    typeof review.decision === 'string' && review.decision.trim() ? review.decision.slice(0, 64) : undefined
   const mode = typeof review.mode === 'string' && review.mode.trim() ? review.mode.trim().slice(0, 64) : undefined
   let trigger: AutoReviewTriggerDiagnostic | undefined
   if (isRecord(review.trigger) && typeof review.trigger.type === 'string' && review.trigger.type.trim()) {
