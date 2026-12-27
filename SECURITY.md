@@ -6,8 +6,8 @@ Active fixes target the latest published major release. The 3.x line requires De
 
 | Version | Supported |
 | --- | --- |
-| `3.x` | Development; active once released |
-| `2.x` | Until 3.0.0 is released |
+| `3.x` | Yes |
+| `2.x` | No |
 | `1.3.x` (DSH 0.2.x legacy) | Security fixes only on critical issues, best-effort |
 | `< 1.3` | No |
 

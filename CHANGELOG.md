@@ -7,7 +7,7 @@ All notable changes to **Antigravity ACP for DeepSeek Harness** (`dsh-bundle-ant
 
 ## Recent Highlights
 
-- **v3.0.0 (unreleased, breaking)**: Requires DSH `^0.4.0-rc.1` and Cordis 4.3. Uses `dsh-provider-ui@2.0.0` account and quota components. Upgrade the host first or stay on 2.7.1 for DSH 0.3 and 0.4 alpha.
+- **v3.0.0 (2026-12-27, breaking)**: Requires DSH `^0.4.0-rc.1` and Cordis 4.3. Uses `dsh-provider-ui@2.0.0` account and quota components. Upgrade the host first or stay on 2.7.1 for DSH 0.3 and 0.4 alpha.
 - **v2.7.1 (2026-12-26)**: Adapt to `dsh-provider-ui@1.5.0` (localized optimistic rejection messages, reactive locale sync in model menu pane, stabilized slot bridge, React 19 & optimistic-queue retirement fixes) and DSH `v0.4.0-alpha.2` (`@deepseek-ai/dsh-*@0.4.0-alpha.2` / `cordis@4.2.2-alpha.4` baseline and `ImageAttachmentRef.coordinateSpace` resize notices).
 - **v2.7.0 (2026-12-26)**: Import and sync isolated Enterprise LLM Gateway accounts from cc-switch, or enter settings manually. Isolate routing and model caches across accounts, guide users when no account is configured, and correct the login documentation ([#50](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/50)).
 - **v2.6.1 (2026-12-25)**: Resolve CodeQL `js/file-system-race` alert #5 in `tests/acp-runtime.test.ts` using atomic exclusive file creation (`flag: 'wx'`).
