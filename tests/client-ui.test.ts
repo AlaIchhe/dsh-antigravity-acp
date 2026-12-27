@@ -1,5 +1,5 @@
 /**
- * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui@1.5.0`）。
+ * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui`）。
  *
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
@@ -148,7 +148,7 @@ function makeAccounts(overrides: Partial<AccountsResult> = {}): AccountsResult {
   }
 }
 
-describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
+describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
   it('locale/zh.json and locale/en.json have exact key parity with zero dead keys', () => {
     const zhKeys = Object.keys(CLIENT_LOCALE_ZH).sort()
     const enKeys = Object.keys(CLIENT_LOCALE_EN).sort()
@@ -253,7 +253,75 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
     }
   })
 
-  it('AntigravitySettingsCard adapts to dsh-provider-ui v1.5.0 optimistic immediate updates, invalidates quota on proxy commit, and reacts to watchEvents stream', async () => {
+  it('renders labeled account cards with grouped quotas, no empty grid or gateway requests, and confirmed account actions', async () => {
+    const accounts = makeAccounts()
+    accounts.accounts.push({
+      id: 'gw',
+      alias: 'Team',
+      gatewayHost: 'gateway.example.com',
+      authKind: 'gateway',
+      createdAt: 3,
+      ready: true,
+      active: false,
+    })
+    const requested: string[] = []
+    const removed: string[] = []
+    const face = {
+      listAccounts: async () => accounts,
+      readQuota: async ({ accountId }: { accountId: string }) => {
+        requested.push(accountId)
+        return makeQuota({
+          accountId,
+          groups:
+            accountId === 'acc-1'
+              ? [
+                  ...makeQuota().groups,
+                  { name: 'Credits', buckets: [{ name: 'daily', remainingAmount: 0, disabled: false }] },
+                ]
+              : [],
+        })
+      },
+      removeAccount: async ({ id }: { id: string }) => {
+        removed.push(id)
+        return makeAccounts({ accounts: accounts.accounts.filter((row) => row.id !== id) })
+      },
+    }
+    const api = createAntigravityClientApi({ get: (name) => (name === 'remote:antigravity' ? face : undefined) })
+    const mounted = await mountInDom(React.createElement(UiProvider, null, React.createElement(AccountsTab, { api })))
+    try {
+      await mounted.flush(40)
+      const cards = mounted.container.querySelectorAll('article.dp2-account')
+      expect(cards).toHaveLength(3)
+      expect(requested.sort()).toEqual(['acc-1', 'acc-2'])
+      const current = cards[0]!
+      expect(document.getElementById(current.getAttribute('aria-labelledby')!)?.textContent).toBe('a@example.com')
+      expect(current.textContent).toContain('当前使用')
+      expect(current.textContent).not.toContain('已登录')
+      const groups = current.querySelectorAll('.dp2-quota-grid [role="group"]')
+      expect(
+        [...groups].map((group) => document.getElementById(group.getAttribute('aria-labelledby')!)?.textContent),
+      ).toEqual(['Gemini', 'Credits'])
+      expect(groups[0]?.textContent).toContain('86%')
+      expect(groups[1]?.textContent).toContain('余 0 次')
+      expect(cards[1]?.querySelector('.dp2-quota-grid')).toBeNull()
+      expect(cards[2]?.textContent).toContain('额度由网关侧管理')
+      expect(cards[2]?.textContent).not.toContain('刷新额度')
+      await clickElement(cards[1]!.querySelector('button[aria-label="账号操作：Backup"]'))
+      const action = (text: string) =>
+        [...document.querySelectorAll('.dp2-popover button')].find((el) => el.textContent === text) ?? null
+      expect(action('重新登录')).not.toBeNull()
+      await clickElement(action('删除'))
+      expect(removed).toEqual([])
+      await clickElement(action('确认删除'))
+      await mounted.flush(15)
+      expect(removed).toEqual(['acc-2'])
+      expect(mounted.container.querySelectorAll('article.dp2-account')).toHaveLength(2)
+    } finally {
+      await mounted.unmount()
+    }
+  })
+
+  it('AntigravitySettingsCard applies optimistic immediate updates, invalidates quota on proxy commit, and reacts to watchEvents stream', async () => {
     const settings = createFakeSettingsRemote({
       hiddenModels: [],
       proxyUrl: '',
@@ -561,7 +629,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
     }
   })
 
-  it('AgYQuotaPill renders multi-bucket inline miniBars, hides bars when unavailable, and uses 1.2.0 header refresh without close button', async () => {
+  it('AgYQuotaPill renders multi-bucket inline miniBars, hides bars when unavailable, and uses header refresh without close button', async () => {
     const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
     const settings = createFakeSettingsRemote({ showComposerQuota: true })
     const refreshCalls: Array<Record<string, unknown>> = []
@@ -609,7 +677,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
       expect(bars[1]?.querySelector<HTMLElement>('.dp2-quota-mini-fill')?.style.width).toBe('25%')
       expect(bars[2]?.getAttribute('data-disabled')).toBe('true')
 
-      // Open popover and verify dsh-provider-ui 1.2.0 header refresh + no close button + title tooltip + Escape close
+      // Open popover and verify header refresh + no close button + title tooltip + Escape close
       document.body.setAttribute('data-dpui-motion', 'reduced')
       const pillTrigger = mounted.container.querySelector<HTMLButtonElement>('.antigravity-usage-pill')
       expect(pillTrigger).not.toBeNull()
@@ -965,7 +1033,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
     }
   })
 
-  it('supports dsh-provider-ui 1.3.0 row rollback + retry, ModelList skeleton + enabled-only filter, SecretInput hideOnBlur + dismissible Notice, and compact mobile quota pill + settings link', async () => {
+  it('supports row rollback + retry, ModelList skeleton + enabled-only filter, SecretInput hideOnBlur + dismissible Notice, and compact mobile quota pill + settings link', async () => {
     // 1. Optimistic rollback & inline row retry + ModelList skeleton & enabled-only filter
     const settings = createFakeSettingsRemote({
       hiddenModels: ['claude-sonnet-4-6'],
@@ -1299,7 +1367,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
     }
   })
 
-  it('renders v1.4.0 EmptyState/Menu primitives, Enter-to-submit login, non-duplicated storage heading, and graceful zero-account states', async () => {
+  it('renders EmptyState/Menu primitives, Enter-to-submit login, non-duplicated storage heading, and graceful zero-account states', async () => {
     const emptyAccounts: AccountsResult = {
       accounts: [],
       activeAccountId: null,
@@ -1337,7 +1405,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
       get: (name) => (name === 'remote:antigravity' ? face : undefined),
     })
 
-    // 1. AccountsTab 使用 v1.4.0 EmptyState 与 Row 原生弹性输入，并支持 Enter 直接提交登录
+    // 1. AccountsTab 使用 EmptyState 与 Row 原生弹性输入，并支持 Enter 直接提交登录
     const accountsMount = await mountInDom(React.createElement(AccountsTab, { api }))
     try {
       await accountsMount.flush(40)
@@ -1355,7 +1423,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
       await accountsMount.unmount()
     }
 
-    // 2. AgYModelMenuPane 使用 v1.4.0 MenuGroup / MenuDivider / EmptyState 并提供设置跳转按钮
+    // 2. AgYModelMenuPane 使用 MenuGroup / MenuDivider / EmptyState 并提供设置跳转按钮
     let openedFromMenu = 0
     const paneMount = await mountInDom(
       React.createElement(AgYModelMenuPane, {
@@ -1418,8 +1486,8 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.5.0)', () => {
     }
   })
 
-  it('retires confirmed optimistic updates on external reset and reacts to DSH locale updates in AgYModelMenuPane (dsh-provider-ui v1.5.0)', async () => {
-    // 1. 外部重置回原始值时，已确认的乐观覆层不应复活旧编辑（dsh-provider-ui@1.5.0 行为）
+  it('retires confirmed optimistic updates on external reset and reacts to DSH locale updates in AgYModelMenuPane', async () => {
+    // 1. 外部重置回原始值时，已确认的乐观覆层不应复活旧编辑
     const settings = createFakeSettingsRemote({
       resumeSessions: true,
       showComposerQuota: true,

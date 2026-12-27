@@ -92,6 +92,7 @@
     "accounts.callbackPlaceholder": "Paste callback URL (https://antigravity.google/oauth-callback?...) or code",
     "accounts.submitCallback": "Submit callback",
     "accounts.activeTag": "Active",
+    "accounts.actions": "Account actions for {name}",
     "accounts.readyTag": "Signed in",
     "accounts.notReadyTag": "Not signed in",
     "accounts.useAccount": "Use account",

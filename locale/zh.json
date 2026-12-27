@@ -92,6 +92,7 @@
     "accounts.callbackPlaceholder": "粘贴浏览器跳转后的回调地址（https://antigravity.google/oauth-callback?...）或授权码",
     "accounts.submitCallback": "提交回调",
     "accounts.activeTag": "当前使用",
+    "accounts.actions": "账号操作：{name}",
     "accounts.readyTag": "已登录",
     "accounts.notReadyTag": "未登录",
     "accounts.useAccount": "使用此账号",

@@ -1,7 +1,6 @@
 /**
  * DSH 模型选择器扩展：`conversation.input.model.options` + `conversation.input.model.pane`。
  *
- * 全面基于 `dsh-provider-ui@1.5.0` 菜单与排版原语（`MenuGroup`、`MenuItem`、`MenuRadioItem`、`MenuDivider`、`Text`、`EmptyState`）：
  * - 根菜单入口仅在当前会话选中 `antigravity-acp` 时渲染，直接返回 `MenuItem`（零包裹 DOM、自动挂载样式并设置 `data-model-menu-pane`）；
  * - 根菜单仅同步读取客户端已缓存的额度快照，绝不在每次打开模型菜单时触发额外 RPC；
  * - 钻入子面板后按需拉取账号列表并订阅 `watchEvents` 与 SWR 额度，支持一键切换账号、手动刷新额度、空态快捷跳转设置与宿主 toast 错误提示。

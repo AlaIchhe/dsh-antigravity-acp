@@ -1,10 +1,10 @@
 /**
- * 额度展示与输入框旁额度药丸（全面适配 `dsh-provider-ui@1.5.0`）。
+ * 账号卡片、模型菜单、输入框额度药丸共享的额度展示。
  *
  * - 保留未知额度组（不静默丢弃），支持前端切模型零重复请求；
  * - 额度药丸由 `registerComposerQuotaSlot` 自动桥接 `UiContext`（portal / viewport / theme / mobile），
  *   开启 `compact="auto"` 在移动端窄输入框自动收起文字保留圆点与进度条；
- * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，在 DSH 0.4.0 `pluginNavigation` 可用时
+ * - 浮层使用 `showClose={false}` + `refreshPlacement="header"`，在 `pluginNavigation` 可用时
  *   提供页脚「设置」快捷入口一键跳转插件配置页。
  */
 
@@ -13,6 +13,8 @@ import {
   ComposerQuotaPill,
   KeyValueRow,
   Notice,
+  QuotaGrid,
+  QuotaGroup,
   QuotaProgressBar,
   resolveQuotaTone,
   Stack,
@@ -157,45 +159,44 @@ export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | nu
   return (
     <Stack gap="10px">
       {data.status === 'error' && data.error ? <QuotaErrorNotice error={data.error} t={t} /> : null}
-      {groups.map((group) => (
-        <Stack key={group.key} gap="4px">
-          <Text as="strong" size="sm" weight="semibold">
-            {group.name}
-          </Text>
-          {group.buckets.length === 0 ? (
-            <Text size="xs" tone="muted">
-              {t('quota.noBuckets')}
-            </Text>
-          ) : (
-            group.buckets.map((bucket) => {
-              const pct = bucketPercentage(bucket)
-              const amount = bucketRemainingAmount(bucket)
-              const countdown = resetCountdown(bucket.resetTime, t)
-              const valueText = formatBucketValue(bucket, t)
-              if (pct === undefined && !bucket.disabled && amount !== undefined) {
+      <QuotaGrid>
+        {groups.map((group) => (
+          <QuotaGroup key={group.key} title={group.name}>
+            {group.buckets.length === 0 ? (
+              <Text size="xs" tone="muted">
+                {t('quota.noBuckets')}
+              </Text>
+            ) : (
+              group.buckets.map((bucket) => {
+                const pct = bucketPercentage(bucket)
+                const amount = bucketRemainingAmount(bucket)
+                const countdown = resetCountdown(bucket.resetTime, t)
+                const valueText = formatBucketValue(bucket, t)
+                if (pct === undefined && !bucket.disabled && amount !== undefined) {
+                  return (
+                    <KeyValueRow
+                      key={`${group.key}:${bucket.name}`}
+                      label={windowLabel(bucket, t)}
+                      value={countdown ? `${valueText} · ${countdown}` : valueText}
+                    />
+                  )
+                }
                 return (
-                  <KeyValueRow
+                  <QuotaProgressBar
                     key={`${group.key}:${bucket.name}`}
+                    size="sm"
                     label={windowLabel(bucket, t)}
-                    value={countdown ? `${valueText} · ${countdown}` : valueText}
+                    valueText={valueText}
+                    subtitle={bucket.disabled ? t('quota.disabledWindow') : countdown || undefined}
+                    percent={pct ?? null}
+                    disabled={bucket.disabled}
                   />
                 )
-              }
-              return (
-                <QuotaProgressBar
-                  key={`${group.key}:${bucket.name}`}
-                  size="sm"
-                  label={windowLabel(bucket, t)}
-                  valueText={valueText}
-                  subtitle={bucket.disabled ? t('quota.disabledWindow') : countdown || undefined}
-                  percent={pct ?? null}
-                  disabled={bucket.disabled}
-                />
-              )
-            })
-          )}
-        </Stack>
-      ))}
+              })
+            )}
+          </QuotaGroup>
+        ))}
+      </QuotaGrid>
     </Stack>
   )
 }
