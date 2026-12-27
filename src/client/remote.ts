@@ -1,3 +1,4 @@
+import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 /**
  * Web Client 侧 `remote:antigravity` 挂载、一元 RPC 调用与 `watchEvents` 实时事件流封装。
  *
@@ -54,13 +55,13 @@ export type SettingsMutationOp =
   | { readonly op: 'set'; readonly path: string[]; readonly value: unknown }
   | { readonly op: 'unset'; readonly path: string[] }
 
+export interface ClientMountContext {
+  remote: Pick<TypertClientRemote, '$mount'>
+}
+
 export interface ClientContextLike {
-  get?(name: string): unknown
+  get(name: string): unknown
   remote?: {
-    $mount?(spec: {
-      package: string
-      descriptors: unknown[]
-    }): Promise<() => void | Promise<void>> | (() => void | Promise<void>)
     $on?(event: string, listener: (ns?: string) => void): () => void
     settings?: {
       describe(): Promise<unknown>
@@ -79,12 +80,12 @@ export interface AntigravityClientApi {
   notifyAccountChanged(options?: { invalidate?: boolean }): void
   subscribeAccountChanged(listener: () => void): () => void
   subscribeHostEvents(listener: (event: AntigravityEvent) => void): () => void
-  /** 启动 Host `watchEvents` 流订阅（自动重连，Host/mock 未提供流时优雅静默降级）。 */
+  /** 启动 Host `watchEvents` 流订阅（自动重连，由 Cordis 子作用域卸载时取消）。 */
   startEventStream(): () => void
   /** 当前 `watchEvents` 实时事件流是否处于已连接状态。 */
-  isEventStreamConnected?(): boolean
+  isEventStreamConnected(): boolean
   /** 订阅 `watchEvents` 断线重连成功事件（供 UI 在宿主重启恢复后静默重同步 SWR 快照）。 */
-  subscribeStreamReconnected?(listener: () => void): () => void
+  subscribeStreamReconnected(listener: () => void): () => void
   getComposerQuotaVisible(): boolean | undefined
   setComposerQuotaVisible(visible: boolean): void
   subscribeComposerQuotaVisible(listener: (visible: boolean) => void): () => void
@@ -93,9 +94,9 @@ export interface AntigravityClientApi {
   listAccounts(): Promise<AccountsResult>
   startAccountLogin(req: StartLoginRequest): Promise<AccountsResult>
   importAccountRefreshToken(req: ImportRefreshTokenRequest): Promise<AccountsResult>
-  importAccountGateway?(req: ImportGatewayConfigRequest): Promise<AccountsResult>
-  syncAccountHostGateway?(id: string): Promise<AccountsResult>
-  setAccountAutoSync?(id: string, enabled: boolean): Promise<AccountsResult>
+  importAccountGateway(req: ImportGatewayConfigRequest): Promise<AccountsResult>
+  syncAccountHostGateway(id: string): Promise<AccountsResult>
+  setAccountAutoSync(id: string, enabled: boolean): Promise<AccountsResult>
   submitAccountCallback(callbackUrl: string): Promise<AccountsResult>
   cancelAccountLogin(): Promise<AccountsResult>
   activateAccount(id: string): Promise<AccountsResult>
@@ -105,8 +106,6 @@ export interface AntigravityClientApi {
   maintainStorage(action: StorageMaintenanceAction): Promise<StorageStatsResult>
 }
 
-const FACE_WAIT_MS = 20_000
-const FACE_POLL_MS = 80
 const CALL_TIMEOUT_MS = 35_000
 /**
  * 客户端等待 `installCli` RPC 的总超时上限（16.5 分钟）。
@@ -124,87 +123,17 @@ export function isTransientTransportError(error: unknown): boolean {
   return TRANSIENT_TRANSPORT_RE.test(message)
 }
 
-function readRemoteFace(ctx: ClientContextLike): AntigravityRawRemoteFace | undefined {
-  // DSH 0.4.0+ 将关联服务键由 `remote.<ns>` 迁移为 `remote:<ns>`，0.3.x 仍使用 `remote.<ns>`。
-  // 优先读取规范冒号键并在 0.3.x 上无缝回退点号键；始终走非抛出的 `ctx.get()`，
-  // 绝不访问未声明在 `inject` 中的 `ctx.remote[REMOTE_SERVICE_NAME]` 属性。
-  const viaGet = (ctx.get?.(`remote:${REMOTE_SERVICE_NAME}`) ?? ctx.get?.(`remote.${REMOTE_SERVICE_NAME}`)) as
-    | AntigravityRawRemoteFace
-    | undefined
-  return viaGet && typeof viaGet.readQuota === 'function' ? viaGet : undefined
-}
-
-type SettingsRemoteFace = NonNullable<NonNullable<ClientContextLike['remote']>['settings']>
-
-function readSettingsFace(ctx: ClientContextLike): SettingsRemoteFace | undefined {
-  const viaGet = (ctx.get?.('remote:settings') ?? ctx.get?.('remote.settings')) as SettingsRemoteFace | undefined
-  if (viaGet && typeof viaGet.describe === 'function' && typeof viaGet.mutate === 'function') return viaGet
-  // 仅在无 `ctx.get()` 的单测桩上回退直接属性访问；真实 Cordis 上下文不触碰未声明的 `ctx.remote.settings`。
-  if (typeof ctx.get !== 'function') {
-    const direct = ctx.remote?.settings
-    if (direct && typeof direct.describe === 'function' && typeof direct.mutate === 'function') return direct
-  }
-  return undefined
-}
-
-async function waitForSettingsFace(ctx: ClientContextLike, timeoutMs = FACE_WAIT_MS): Promise<SettingsRemoteFace> {
-  const immediate = readSettingsFace(ctx)
-  if (immediate) return immediate
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const face = readSettingsFace(ctx)
-    if (face) return face
-    await new Promise((resolve) => setTimeout(resolve, FACE_POLL_MS))
-  }
-  throw new Error('remote:settings 未就绪，请确认宿主设置服务已启用')
-}
-
-/**
- * 构造跨 DSH 0.3.x（`remote.settings`）与 0.4.x（`remote:settings`）兼容的远程设置代理。
- * 使客户端插件顶层 `inject` 无需硬编码点号或冒号关联键，兼顾 0.3.x 兼容与 0.4.x 去过渡层后的长期稳定。
- */
-export function createSettingsRemoteFacade(ctx: ClientContextLike): ClientContextLike['remote'] {
-  const rawRemote = ctx.remote
-  const hasSettings =
-    readSettingsFace(ctx) !== undefined || typeof ctx.get === 'function' || rawRemote?.settings !== undefined
-  return {
-    ...(typeof rawRemote?.$mount === 'function' ? { $mount: (spec) => rawRemote.$mount!(spec) } : {}),
-    ...(typeof rawRemote?.$on === 'function' ? { $on: (event, listener) => rawRemote.$on!(event, listener) } : {}),
-    ...(hasSettings
-      ? {
-          settings: {
-            describe: async () => (await waitForSettingsFace(ctx)).describe(),
-            mutate: async (entryId, ops, revision) => (await waitForSettingsFace(ctx)).mutate(entryId, ops, revision),
-          },
-        }
-      : {}),
-  }
-}
-
-async function waitForRemoteFace(ctx: ClientContextLike, timeoutMs = FACE_WAIT_MS): Promise<AntigravityRawRemoteFace> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const face = readRemoteFace(ctx)
-    if (face) return face
-    await new Promise((resolve) => setTimeout(resolve, FACE_POLL_MS))
-  }
-  throw new Error('remote:antigravity 未就绪，请确认宿主插件已启用')
-}
-
-export async function mountAntigravityRemote(ctx: ClientContextLike): Promise<() => void | Promise<void>> {
-  if (typeof ctx.remote?.$mount !== 'function') return () => undefined
-  // Call through the traceable remote proxy directly. Extracting the method
-  // and using `.call(ctx.remote, ...)` loses Cordis's shadow context, so the
-  // gateway reads `typert` from this plugin's context (which does not inject
-  // it). See mountContribution in @deepseek-ai/dsh-api-gateway.
-  const dispose = await ctx.remote.$mount({
+/** 通过 Cordis 的可追踪代理调用，不能解构 $mount 后再调用，否则会丢失 Gateway 的 shadow context。 */
+export function mountAntigravityRemote(ctx: ClientMountContext): Promise<() => void | Promise<void>> {
+  return ctx.remote.$mount({
     package: PACKAGE_NAME,
     descriptors: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
   })
-  return typeof dispose === 'function' ? dispose : () => undefined
 }
 
 export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityClientApi {
+  // 调用方已在子作用域注入完整命名空间，Cordis 撤销服务时同步卸载该作用域。
+  const face = ctx.get(`remote:${REMOTE_SERVICE_NAME}`) as AntigravityRawRemoteFace
   const quotaListeners = new Set<(snapshot: QuotaSnapshot) => void>()
   const accountQuotaListeners = new Map<string, Set<(snapshot: QuotaSnapshot) => void>>()
   const accountListeners = new Set<() => void>()
@@ -304,12 +233,10 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   }
 
   const call = async <T>(
-    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown> | undefined,
+    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown>,
     timeoutMs = CALL_TIMEOUT_MS,
   ): Promise<T> => {
-    const face = await waitForRemoteFace(ctx)
     const raw = invoke(face)
-    if (!raw) throw new Error('Remote method unavailable')
     return unwrapEnvelope<T>(
       (await withTimeout(raw, timeoutMs, 'Host request timed out; please retry')) as T | RemoteEnvelope<T>,
     )
@@ -317,7 +244,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
 
   /** 幂等读操作专用：遭遇 HTTP 502/503/504 等瞬态传输抖动时短退避自动重试，平滑吸收宿主重启或代理闪断。 */
   const callRead = async <T>(
-    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown> | undefined,
+    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown>,
     timeoutMs = CALL_TIMEOUT_MS,
   ): Promise<T> => {
     let attempt = 0
@@ -380,7 +307,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   }
 
   const mutateAccounts = (
-    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown> | undefined,
+    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown>,
     options?: { forceSwitch?: boolean; before?: () => void; after?: () => void },
   ): Promise<AccountsResult> => {
     const startMutationEpoch = ++mutationEpoch
@@ -406,7 +333,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const startAccountEpoch = activeAtStart ? accountEpochFor(activeAtStart) : 0
       const task = (async () => {
         const swrReq: ReadQuotaRequest = { ...req, mode: 'swr' }
-        const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota?.(swrReq))
+        const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota(swrReq))
         const stillCurrent =
           startGlobalEpoch === globalQuotaEpoch &&
           startCurrentEpoch === currentQuotaEpoch &&
@@ -443,7 +370,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const startGlobalEpoch = globalQuotaEpoch
       const startAccountEpoch = accountEpochFor(accountId)
       const task = (async () => {
-        const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota?.({ accountId, force, mode: 'swr' }))
+        const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota({ accountId, force, mode: 'swr' }))
         const stillValid = startGlobalEpoch === globalQuotaEpoch && accountEpochFor(accountId) === startAccountEpoch
         if (snapshot.status === 'ok' && stillValid) {
           emitAccountQuota(accountId, snapshot)
@@ -505,11 +432,9 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       const run = async (): Promise<void> => {
         while (!stopped) {
           try {
-            const face = await waitForRemoteFace(ctx)
-            if (stopped || typeof face.watchEvents !== 'function') return
             controller = new AbortController()
             const iterable = await face.watchEvents(controller.signal)
-            if (!iterable || typeof iterable[Symbol.asyncIterator] !== 'function') return
+            if (stopped) return
             streamConnected = true
             if (hadDisconnect) {
               hadDisconnect = false
@@ -570,11 +495,11 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         composerQuotaListeners.delete(listener)
       }
     },
-    listModels: (force = false) => callRead<ModelsResult>((face) => face.listModels?.({ force })),
+    listModels: (force = false) => callRead<ModelsResult>((face) => face.listModels({ force })),
     listAccounts() {
       if (inflightListAccounts) return inflightListAccounts
       const startAccountsEpoch = accountsEpoch
-      const task = callRead<AccountsResult>((face) => face.listAccounts?.())
+      const task = callRead<AccountsResult>((face) => face.listAccounts())
         .then((res) => (startAccountsEpoch === accountsEpoch ? observeAccounts(res) : res))
         .finally(() => {
           if (inflightListAccounts === task) inflightListAccounts = undefined
@@ -582,22 +507,22 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       inflightListAccounts = task
       return task
     },
-    startAccountLogin: (req) => mutateAccounts((face) => face.startAccountLogin?.(req)),
+    startAccountLogin: (req) => mutateAccounts((face) => face.startAccountLogin(req)),
     importAccountRefreshToken: (req) => {
       const wasCold = activeAccountIdCache === undefined || activeAccountIdCache === null
-      return mutateAccounts((face) => face.importAccountRefreshToken?.(req), { forceSwitch: wasCold })
+      return mutateAccounts((face) => face.importAccountRefreshToken(req), { forceSwitch: wasCold })
     },
     importAccountGateway: (req) => {
       const wasCold = activeAccountIdCache === undefined || activeAccountIdCache === null
-      return mutateAccounts((face) => face.importAccountGateway?.(req), { forceSwitch: wasCold })
+      return mutateAccounts((face) => face.importAccountGateway(req), { forceSwitch: wasCold })
     },
     syncAccountHostGateway: (id) =>
-      mutateAccounts((face) => face.syncAccountHostGateway?.({ id }), { forceSwitch: activeAccountIdCache === id }),
-    setAccountAutoSync: (id, enabled) => mutateAccounts((face) => face.setAccountAutoSync?.({ id, enabled })),
-    submitAccountCallback: (callbackUrl) => mutateAccounts((face) => face.submitAccountCallback?.({ callbackUrl })),
-    cancelAccountLogin: () => mutateAccounts((face) => face.cancelAccountLogin?.()),
+      mutateAccounts((face) => face.syncAccountHostGateway({ id }), { forceSwitch: activeAccountIdCache === id }),
+    setAccountAutoSync: (id, enabled) => mutateAccounts((face) => face.setAccountAutoSync({ id, enabled })),
+    submitAccountCallback: (callbackUrl) => mutateAccounts((face) => face.submitAccountCallback({ callbackUrl })),
+    cancelAccountLogin: () => mutateAccounts((face) => face.cancelAccountLogin()),
     activateAccount: (id) =>
-      mutateAccounts((face) => face.activateAccount?.({ id }), {
+      mutateAccounts((face) => face.activateAccount({ id }), {
         forceSwitch: true,
         before: invalidateCurrentQuota,
       }),
@@ -608,7 +533,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         accountQuotaCache.delete(id)
         clearInflightForAccount(id)
       }
-      return mutateAccounts((face) => face.removeAccount?.({ id }), {
+      return mutateAccounts((face) => face.removeAccount({ id }), {
         forceSwitch: affectedCurrent,
         before: () => {
           purge()
@@ -617,8 +542,8 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         after: purge,
       })
     },
-    installCli: () => call<InstallCliResult>((face) => face.installCli?.(), INSTALL_CLI_TIMEOUT_MS),
-    getStorageStats: () => callRead<StorageStatsResult>((face) => face.getStorageStats?.()),
-    maintainStorage: (action) => call<StorageStatsResult>((face) => face.maintainStorage?.({ action }), 130_000),
+    installCli: () => call<InstallCliResult>((face) => face.installCli(), INSTALL_CLI_TIMEOUT_MS),
+    getStorageStats: () => callRead<StorageStatsResult>((face) => face.getStorageStats()),
+    maintainStorage: (action) => call<StorageStatsResult>((face) => face.maintainStorage({ action }), 130_000),
   }
 }

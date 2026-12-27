@@ -1,15 +1,4 @@
-/**
- * Web Client 插件入口（经 rolldown 打包成单文件 `dist/client.js`）。
- *
- * 全面适配 `dsh-provider-ui@1.5.0` 与 DSH `0.4.0-alpha.2`：
- * - 通过 `registerProviderSettings` 完成双槽位注册（`settings.section` + `plugins.bundle.config`，
- *   遵循联合类型 `DshSettingsPageProps`、透传 `form` 与内部 `ctx.inject(['slots', 'theme', 'uiResponsive'])` 生命周期契约；
- *   省略静态 `uiLocale` 以保持 `<html lang>` 自动跟随，由各视图内层 `UiProvider` 响应式同步宿主 `locale` 服务）；
- * - 通过 `registerComposerQuotaSlot` 自动桥接 `DocumentPortal` / `DocumentViewport` / `Theme` / `Mobile`，
- *   可选对接 DSH 0.4.0 `pluginNavigation`（浮层快捷跳转设置）与 `pluginChanges`（bundle 重载期间暂停轮询）；
- * - 通过 `registerModelMenuOptionSlot` + `registerModelMenuPaneSlot` 在模型选择器内提供 Antigravity 账号切换与额度子面板；
- * - `remote:antigravity` 绝不写进 `inject`，采用共享 `startConflictRetry` 挂载并启动 `watchEvents` 实时流。
- */
+/** Web Client：由父作用域挂载 Remote，子作用域在命名空间就绪后注册 UI。 */
 import {
   type Disposer,
   type DshClientContext,
@@ -35,8 +24,8 @@ import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from './mod
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from './quota-view.js'
 import {
   type ClientContextLike,
+  type ClientMountContext,
   createAntigravityClientApi,
-  createSettingsRemoteFacade,
   mountAntigravityRemote,
 } from './remote.js'
 import { AntigravitySettingsCard } from './settings/SettingsCard.js'
@@ -44,64 +33,33 @@ import { AntigravitySettingsCard } from './settings/SettingsCard.js'
 interface ClientCordisContext extends ClientContextLike, DshClientContext {
   slots: DshSlotRegistry
   modelDirectories?: { directoryFor(sessionId: string): { store: ModelDirectoryStoreLike } }
-  on?(event: string, listener: (...args: unknown[]) => void): () => void
   effect(fn: () => (() => void | Promise<void>) | void, label?: string): void
   inject(deps: string[], fn: (scope: ClientCordisContext) => Disposer): { dispose: Disposer }
   inject(deps: string[], fn: (scope: ClientCordisContext) => void): { dispose: Disposer }
 }
 
-interface OptionalServiceStore<T> {
-  getSnapshot(): T | undefined
-  subscribe(listener: () => void): () => void
-  bind(ctx: ClientCordisContext): () => void
-}
-
-function createOptionalServiceStore<T>(
-  ctx: ClientCordisContext,
-  serviceName: string,
-  validate: (candidate: unknown) => T | undefined,
-): OptionalServiceStore<T> {
+/** 插件管理页只在当前用户具备权限时提供导航。可选服务的增删由 Cordis 子作用域负责。 */
+function observeService<T>(ctx: ClientCordisContext, name: string) {
+  let current: T | undefined
   const listeners = new Set<() => void>()
-  let current: T | undefined = validate(ctx.get?.(serviceName))
-
-  const refresh = (): void => {
-    const next = validate(ctx.get?.(serviceName))
-    if (Object.is(next, current)) return
-    current = next
-    for (const listener of listeners) {
-      try {
-        listener()
-      } catch {
-        // 隔离单个订阅者异常
-      }
+  function update(value: T | undefined) {
+    current = value
+    for (const listener of listeners) listener()
+  }
+  ctx.inject([name], (scope) => {
+    scope.effect(() => {
+      update(scope.get(name) as T)
+      return () => update(undefined)
+    })
+  })
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
     }
   }
-
-  return {
-    getSnapshot: () => current,
-    subscribe(listener) {
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    bind(targetCtx) {
-      const off =
-        typeof targetCtx.on === 'function'
-          ? targetCtx.on('internal/service', (name) => {
-              if (name === serviceName) refresh()
-            })
-          : undefined
-      refresh()
-      return () => {
-        off?.()
-      }
-    },
-  }
-}
-
-function useOptionalService<T>(store: OptionalServiceStore<T>): T | undefined {
-  return React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+  const snapshot = () => current
+  return { subscribe, snapshot }
 }
 
 const CLIENT_MOUNT_RETRY_MS = 100
@@ -116,25 +74,10 @@ function AntigravityNavIcon({ size }: DshSettingsSectionIconProps) {
   )
 }
 
-function ConnectedQuotaPill({
-  store,
-  api,
-  remote,
-  locale,
-  pluginChangesStore,
-  navigationStore,
-}: {
-  store?: ModelDirectoryStoreLike
-  api: ReturnType<typeof createAntigravityClientApi>
-  remote: ClientContextLike['remote']
-  locale?: ClientLocaleServiceLike
-  pluginChangesStore: OptionalServiceStore<DshPluginChangesService>
-  navigationStore: OptionalServiceStore<DshPluginNavigationService>
-}) {
-  const pluginChanges = useOptionalService(pluginChangesStore)
-  const navigation = useOptionalService(navigationStore)
-  const paused = useBundleChanging(pluginChanges, PACKAGE_NAME)
-  const onOpenSettings = React.useMemo(
+type Navigation = ReturnType<typeof observeService<DshPluginNavigationService>>
+function useOpenSettings({ subscribe, snapshot }: Navigation) {
+  const navigation = React.useSyncExternalStore(subscribe, snapshot, snapshot)
+  return React.useMemo(
     () =>
       navigation
         ? () => {
@@ -143,76 +86,35 @@ function ConnectedQuotaPill({
         : undefined,
     [navigation],
   )
+}
+function ConnectedQuotaPill({
+  navigation,
+  changes,
+  ...props
+}: React.ComponentProps<typeof AgYQuotaPill> & {
+  navigation: Navigation
+  changes: ReturnType<typeof observeService<DshPluginChangesService>>
+}) {
+  const service = React.useSyncExternalStore(changes.subscribe, changes.snapshot, changes.snapshot)
   return (
     <AgYQuotaPill
-      store={store}
-      api={api}
-      remote={remote}
-      locale={locale}
-      paused={paused}
-      onOpenSettings={onOpenSettings}
+      {...props}
+      paused={useBundleChanging(service, PACKAGE_NAME)}
+      onOpenSettings={useOpenSettings(navigation)}
     />
   )
 }
-
 function ConnectedModelMenuPane({
-  locked,
-  reportFailure,
-  api,
-  locale,
-  navigationStore,
-}: Pick<DshModelMenuPaneSlotProps, 'locked' | 'reportFailure'> & {
-  api: ReturnType<typeof createAntigravityClientApi>
-  locale?: ClientLocaleServiceLike
-  navigationStore: OptionalServiceStore<DshPluginNavigationService>
-}) {
-  const navigation = useOptionalService(navigationStore)
-  const onOpenSettings = React.useMemo(
-    () =>
-      navigation
-        ? () => {
-            navigation.openBundle(PACKAGE_NAME)
-          }
-        : undefined,
-    [navigation],
-  )
-  return (
-    <AgYModelMenuPane
-      locked={locked}
-      reportFailure={reportFailure}
-      api={api}
-      locale={locale}
-      onOpenSettings={onOpenSettings}
-    />
-  )
+  navigation,
+  ...props
+}: React.ComponentProps<typeof AgYModelMenuPane> & { navigation: Navigation }) {
+  return <AgYModelMenuPane {...props} onOpenSettings={useOpenSettings(navigation)} />
 }
 
 const clientPlugin = {
   name: PACKAGE_NAME,
-  // 仅声明顶层稳定服务键；`remote:settings` / `remote.settings` 由 `createSettingsRemoteFacade`
-  // 经 `ctx.get()` 动态解析，`pluginNavigation` / `pluginChanges` 经 Cordis `internal/service` 响应式跟踪，同时兼容 DSH 0.3.x 与 0.4.x。
-  inject: ['slots', 'remote', 'theme', 'uiResponsive'],
-  apply(ctx: ClientCordisContext): void {
-    const getLocale = (): ClientLocaleServiceLike | undefined =>
-      ctx.get?.('locale') as ClientLocaleServiceLike | undefined
-    const navigationStore = createOptionalServiceStore<DshPluginNavigationService>(ctx, 'pluginNavigation', (raw) => {
-      const candidate = raw as Partial<DshPluginNavigationService> | undefined
-      return candidate && typeof candidate.openBundle === 'function'
-        ? (candidate as DshPluginNavigationService)
-        : undefined
-    })
-    const pluginChangesStore = createOptionalServiceStore<DshPluginChangesService>(ctx, 'pluginChanges', (raw) => {
-      const candidate = raw as Partial<DshPluginChangesService> | undefined
-      return candidate && typeof candidate.bundle === 'function' ? (candidate as DshPluginChangesService) : undefined
-    })
-
-    ctx.effect(() => registerClientLocales(getLocale()), 'antigravity-acp: locales')
-    ctx.effect(() => navigationStore.bind(ctx), 'antigravity-acp: watch pluginNavigation')
-    ctx.effect(() => pluginChangesStore.bind(ctx), 'antigravity-acp: watch pluginChanges')
-
-    const api = createAntigravityClientApi(ctx)
-    const settingsRemote = createSettingsRemoteFacade(ctx)
-
+  inject: ['slots', 'remote', 'remote:settings', 'theme', 'uiResponsive', 'locale'],
+  apply(ctx: ClientCordisContext & ClientMountContext): void {
     ctx.effect(
       () =>
         startConflictRetry({
@@ -227,108 +129,118 @@ const clientPlugin = {
       'antigravity-acp: mount remote',
     )
 
-    ctx.effect(() => api.startEventStream(), 'antigravity-acp: watch host events')
+    ctx.inject(['remote:antigravity'], registerUi)
+  },
+}
 
-    function BoundSettingsPage(props: DshSettingsPageProps) {
-      const form = 'form' in props ? props.form : undefined
-      return <AntigravitySettingsCard remote={settingsRemote} form={form} api={api} locale={getLocale()} />
-    }
-    BoundSettingsPage.displayName = 'AntigravityBoundSettingsPage'
+function registerUi(ctx: ClientCordisContext): void {
+  const api = createAntigravityClientApi(ctx)
+  const settingsRemote = ctx.remote
+  const locale = ctx.get('locale') as ClientLocaleServiceLike
+  const navigation = observeService<DshPluginNavigationService>(ctx, 'pluginNavigation')
+  const changes = observeService<DshPluginChangesService>(ctx, 'pluginChanges')
+  ctx.effect(() => registerClientLocales(locale), 'antigravity-acp: locales')
+  ctx.effect(() => api.startEventStream(), 'antigravity-acp: watch host events')
 
-    ctx.effect(
-      () =>
-        registerProviderSettings(
-          ctx,
-          {
-            id: 'antigravity-acp',
-            order: 42,
-            label: () => 'Antigravity ACP',
-            icon: AntigravityNavIcon,
-            bundleKey: PACKAGE_NAME,
-            messages: () => resolveProviderUiMessages(getLocale()),
-          },
-          BoundSettingsPage,
-        ),
-      'antigravity-acp: settings slots',
-    )
+  function boundSettingsPage(props: DshSettingsPageProps) {
+    const form = 'form' in props ? props.form : undefined
+    return <AntigravitySettingsCard remote={settingsRemote} form={form} api={api} locale={locale} />
+  }
+  boundSettingsPage.displayName = 'AntigravityBoundSettingsPage'
 
-    ctx.inject(['slots', 'modelDirectories'], (scope) => {
-      const renderQuotaPill = (props: DshComposerSlotProps) => {
-        const sessionId = props.sessionId
-        const store = sessionId ? scope.modelDirectories?.directoryFor(sessionId)?.store : undefined
-        return (
-          <ConnectedQuotaPill
-            store={store}
-            api={api}
-            remote={settingsRemote}
-            locale={getLocale()}
-            pluginChangesStore={pluginChangesStore}
-            navigationStore={navigationStore}
-          />
-        )
-      }
-      renderQuotaPill.displayName = 'AntigravityBoundQuotaPill'
+  ctx.effect(
+    () =>
+      registerProviderSettings(
+        ctx,
+        {
+          id: 'antigravity-acp',
+          order: 42,
+          label: () => 'Antigravity ACP',
+          icon: AntigravityNavIcon,
+          bundleKey: PACKAGE_NAME,
+          messages: () => resolveProviderUiMessages(locale),
+        },
+        boundSettingsPage,
+      ),
+    'antigravity-acp: settings slots',
+  )
 
-      scope.effect(
-        () =>
-          registerComposerQuotaSlot(
-            scope,
-            {
-              id: 'antigravity-quota',
-              order: 1002,
-              messages: () => resolveProviderUiMessages(getLocale()),
-            },
-            renderQuotaPill,
-          ),
-        'antigravity-acp: composer quota slot',
-      )
-
-      const renderModelMenuOption = (props: DshModelMenuOptionsSlotProps) => {
-        const sessionId = props.sessionId
-        const store = sessionId ? scope.modelDirectories?.directoryFor(sessionId)?.store : undefined
-        return <AgYModelMenuOption openPane={props.openPane} store={store} api={api} locale={getLocale()} />
-      }
-      renderModelMenuOption.displayName = 'AntigravityBoundModelMenuOption'
-
-      scope.effect(
-        () =>
-          registerModelMenuOptionSlot(
-            scope,
-            {
-              id: 'antigravity-account-quota',
-              order: 100,
-              messages: () => resolveProviderUiMessages(getLocale()),
-            },
-            renderModelMenuOption,
-          ),
-        'antigravity-acp: model menu option slot',
-      )
-
-      const renderModelMenuPane = (props: DshModelMenuPaneSlotProps) => (
-        <ConnectedModelMenuPane
-          locked={props.locked}
-          reportFailure={props.reportFailure}
+  ctx.inject(['slots', 'modelDirectories'], (scope) => {
+    const renderQuotaPill = (props: DshComposerSlotProps) => {
+      const sessionId = props.sessionId
+      const store = sessionId ? scope.modelDirectories?.directoryFor(sessionId)?.store : undefined
+      return (
+        <ConnectedQuotaPill
+          store={store}
           api={api}
-          locale={getLocale()}
-          navigationStore={navigationStore}
+          remote={settingsRemote}
+          locale={locale}
+          changes={changes}
+          navigation={navigation}
         />
       )
-      renderModelMenuPane.displayName = 'AntigravityBoundModelMenuPane'
+    }
+    renderQuotaPill.displayName = 'AntigravityBoundQuotaPill'
 
-      scope.effect(
-        () =>
-          registerModelMenuPaneSlot(
-            scope,
-            {
-              key: MODEL_MENU_PANE_KEY,
-              messages: () => resolveProviderUiMessages(getLocale()),
-            },
-            renderModelMenuPane,
-          ),
-        'antigravity-acp: model menu pane slot',
-      )
-    })
-  },
+    scope.effect(
+      () =>
+        registerComposerQuotaSlot(
+          scope,
+          {
+            id: 'antigravity-quota',
+            order: 1002,
+            messages: () => resolveProviderUiMessages(locale),
+          },
+          renderQuotaPill,
+        ),
+      'antigravity-acp: composer quota slot',
+    )
+
+    const renderModelMenuOption = (props: DshModelMenuOptionsSlotProps) => {
+      const sessionId = props.sessionId
+      const store = sessionId ? scope.modelDirectories?.directoryFor(sessionId)?.store : undefined
+      return <AgYModelMenuOption openPane={props.openPane} store={store} api={api} locale={locale} />
+    }
+    renderModelMenuOption.displayName = 'AntigravityBoundModelMenuOption'
+
+    scope.effect(
+      () =>
+        registerModelMenuOptionSlot(
+          scope,
+          {
+            id: 'antigravity-account-quota',
+            order: 100,
+            messages: () => resolveProviderUiMessages(locale),
+          },
+          renderModelMenuOption,
+        ),
+      'antigravity-acp: model menu option slot',
+    )
+
+    const renderModelMenuPane = (props: DshModelMenuPaneSlotProps) => (
+      <ConnectedModelMenuPane
+        locked={props.locked}
+        reportFailure={props.reportFailure}
+        api={api}
+        locale={locale}
+        navigation={navigation}
+      />
+    )
+    renderModelMenuPane.displayName = 'AntigravityBoundModelMenuPane'
+
+    scope.effect(
+      () =>
+        registerModelMenuPaneSlot(
+          scope,
+          {
+            key: MODEL_MENU_PANE_KEY,
+            messages: () => resolveProviderUiMessages(locale),
+          },
+          renderModelMenuPane,
+        ),
+      'antigravity-acp: model menu pane slot',
+    )
+  })
 }
 
 export default clientPlugin

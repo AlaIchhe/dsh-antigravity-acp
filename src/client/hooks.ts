@@ -3,8 +3,8 @@
  * - `useQuotaSnapshot`：药丸与账号卡片共用的 SWR 额度拉取、订阅与轮询逻辑；
  * - `useBundleChanging`：监听 DSH 0.4.0 `pluginChanges` 服务，在 bundle 更新/重载期间暂停后台轮询；
  * - `useComposerQuotaVisibility`：`showComposerQuota` 热更新设置监听（严格丢弃乱序旧响应）；
- * - `useAntigravitySettings`：基于 `dsh-provider-ui@1.5.0` `useOptimisticSettings` 的乐观即时设置状态机，
- *   统一管理模型可见性与连接/行为/超时配置，兼容 `DshConfigPageForm` 与 `remote.settings` 双通道。
+ * - `useAntigravitySettings`：基于 `dsh-provider-ui` `useOptimisticSettings` 的乐观即时设置状态机，
+ *   统一管理模型可见性与连接/行为/超时配置，分别接入插件表单与 `remote:settings`。
  */
 import {
   commitDshConfigForm,
@@ -182,7 +182,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
       setData(readCached())
       void load(false)
     })
-    const offReconnect = api.subscribeStreamReconnected?.(() => {
+    const offReconnect = api.subscribeStreamReconnected(() => {
       if (!alive || isPageHidden()) return
       void load(false)
     })
@@ -208,7 +208,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
       setLocalRefreshing(false)
       offQuota()
       offAccount()
-      offReconnect?.()
+      offReconnect()
       if (timer !== undefined) clearInterval(timer)
       if (pollIntervalMs && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -229,7 +229,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
 
     const schedule = (): void => {
       if (cancelled) return
-      const streamLive = api.isEventStreamConnected?.() === true
+      const streamLive = api.isEventStreamConnected()
       if (!streamLive && step >= FALLBACK_REFRESH_DELAYS_MS.length) return
       const delay = streamLive ? STREAM_SAFETY_RESYNC_MS : FALLBACK_REFRESH_DELAYS_MS[step]!
       if (!streamLive) step += 1

@@ -852,24 +852,17 @@ export const ANTIGRAVITY_RPC_SPEC = {
 
 export type AntigravityRpcMethodName = keyof typeof ANTIGRAVITY_RPC_SPEC
 
-/** 从唯一方法表派生的客户端远程代理接口（兼容 Gateway 直接返回或信封包装）。 */
-export interface AntigravityRawRemoteFace {
-  readQuota?(req?: ReadQuotaRequest): Promise<unknown>
-  listModels?(req?: ListModelsRequest): Promise<unknown>
-  listAccounts?(): Promise<unknown>
-  startAccountLogin?(req: StartLoginRequest): Promise<unknown>
-  importAccountRefreshToken?(req: ImportRefreshTokenRequest): Promise<unknown>
-  importAccountGateway?(req: ImportGatewayConfigRequest): Promise<unknown>
-  syncAccountHostGateway?(req: AccountIdRequest): Promise<unknown>
-  setAccountAutoSync?(req: SetAccountAutoSyncRequest): Promise<unknown>
-  submitAccountCallback?(req: SubmitCallbackRequest): Promise<unknown>
-  cancelAccountLogin?(): Promise<unknown>
-  activateAccount?(req: AccountIdRequest): Promise<unknown>
-  removeAccount?(req: AccountIdRequest): Promise<unknown>
-  installCli?(): Promise<unknown>
-  getStorageStats?(): Promise<unknown>
-  maintainStorage?(req: MaintainStorageRequest): Promise<unknown>
-  watchEvents?(signal?: AbortSignal): AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>
+type RemoteMethod<S extends AnyMethodSpec> = S extends StreamMethodSpec
+  ? (signal?: AbortSignal) => AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>
+  : S extends { req: { parse: (value: unknown) => infer Request } }
+    ? S extends { req: { optional: true } }
+      ? (req?: Request) => Promise<unknown>
+      : (req: Request) => Promise<unknown>
+    : () => Promise<unknown>
+
+/** 命名空间注入后方法全部可用；只有声明 optional 的请求参数可省略。 */
+export type AntigravityRawRemoteFace = {
+  [K in AntigravityRpcMethodName]: RemoteMethod<(typeof ANTIGRAVITY_RPC_SPEC)[K]>
 }
 
 function buildInvocationDescriptor(method: string, spec: AnyMethodSpec): InvocationDescriptor {
