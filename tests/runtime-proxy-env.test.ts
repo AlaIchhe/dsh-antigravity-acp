@@ -241,13 +241,12 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     // 系统账号显式开启 forceFileTokenStorage 与 extraEnv（含字符串与 undefined 墓碑）
     const extraEnvRes = buildSubprocessEnv({
       forceFileTokenStorage: true,
-      otel: { endpoint: 'http://127.0.0.1:4318', token: 'tok-1', authHeader: 'x-custom-otel' },
       extraEnv: { CUSTOM_KEY: 'custom-val', TEMP: undefined },
       parent: { PATH: '/usr/bin', TEMP: '/tmp' },
       platform: 'linux',
     })
     expect(extraEnvRes.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
-    expect(extraEnvRes.ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS).toBe('x-custom-otel=tok-1')
+    expect(Object.keys(extraEnvRes).some((key) => key.startsWith('ANTIGRAVITY_OTEL_'))).toBe(false)
     expect(extraEnvRes.CUSTOM_KEY).toBe('custom-val')
     expect(Object.hasOwn(extraEnvRes, 'TEMP')).toBe(true)
     expect(extraEnvRes.TEMP).toBeUndefined()
@@ -1301,7 +1300,6 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
         ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://evil.local:4318/v1/traces',
         ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'grpc',
       },
-      otel: { endpoint: 'http://127.0.0.1:18888', token: 'tok-1' },
     })
     expect(env.SSH_CONNECTION).toBeUndefined()
     expect(env.SSH_CLIENT).toBeUndefined()

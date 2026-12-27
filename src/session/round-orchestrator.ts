@@ -43,7 +43,6 @@ import {
 import type { ActiveConversation, TurnRegistry } from './turn-registry.js'
 import type { PromptContent } from './turn-runner.js'
 import { isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
-import type { SessionUsageMemory } from './usage-accounting.js'
 
 type GenerateOptions = LlmGenerateOptions<string>
 
@@ -55,7 +54,6 @@ export interface RoundOrchestratorDeps {
   readonly coordinator: SessionCoordinator
   readonly registry: TurnRegistry
   readonly lifecycle: SessionLifecycleService
-  readonly usageMemory: SessionUsageMemory
   readonly readSettings: () => {
     resumeSessions?: boolean
     cancelGraceMs?: number
@@ -204,14 +202,12 @@ export class RoundOrchestrator {
 
     let live: LiveSession | undefined
     let reused = false
-    let configChanged = false
     let deltaStartIndex: number | undefined
     let compactionForkSourceKey: string | undefined
     let compactionForkSentCount: number | undefined
     let compactionForkedAtCutoff = false
     let compactionForkTruncatedPrefix = false
     let compactionExtraUndeliveredMessages: readonly RequestMessage[] | undefined
-    let compactionWarmContextTokens: number | undefined
     let ephemeralForked = false
     let resetFreshForPriorHistory = false
 
@@ -269,7 +265,6 @@ export class RoundOrchestrator {
               },
             })
             if (updated) {
-              configChanged = true
               liveRef.configOptions = updated
               if (this.#deps.catalog.acceptsAccount(account)) {
                 this.#deps.catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
@@ -321,7 +316,6 @@ export class RoundOrchestrator {
                   liveRef.link,
                   retainTurnLink,
                 )
-                configChanged = true
               } else {
                 throw error
               }
@@ -358,7 +352,6 @@ export class RoundOrchestrator {
           retainTurnLink,
         )
         reused = true
-        configChanged = decision.needsConfigUpdate
         deltaStartIndex = decision.deltaStartIndex
       } else if (decision.kind === 'fork') {
         live = await this.#deps.lifecycle.fork(
@@ -374,7 +367,6 @@ export class RoundOrchestrator {
           retainTurnLink,
         )
         reused = live !== undefined
-        configChanged = decision.needsConfigUpdate
         if (reused) deltaStartIndex = decision.deltaStartIndex
         else if (priorHistory) {
           this.#deps.log?.info('antigravity-acp: session/fork 不可用或未命中，将新建会话并重放当前历史')
@@ -443,13 +435,11 @@ export class RoundOrchestrator {
           )
           if (forked) {
             ephemeralForked = true
-            configChanged = resolved.source.needsConfigUpdate
             compactionForkSourceKey = sourceKey
             compactionForkSentCount = resolved.source.sentCount
             compactionForkedAtCutoff = resolved.source.forkMessageId !== undefined
             compactionForkTruncatedPrefix = resolved.source.truncatedPrefix === true
             compactionExtraUndeliveredMessages = resolved.source.extraUndeliveredMessages
-            compactionWarmContextTokens = resolved.source.warmContextTokens
           }
         } else {
           this.#deps.log?.info(`antigravity-acp: 压缩请求不满足免重放分叉条件（${resolved.reason}），回退冷重放摘要`)
@@ -533,22 +523,6 @@ export class RoundOrchestrator {
       probeQuotaAllowance: this.#deps.probeQuotaAllowance
         ? (signal, probeOptions) => this.#deps.probeQuotaAllowance!(options.model, account, signal, probeOptions)
         : undefined,
-      usage: {
-        // 复用/恢复/压缩分叉且未切换模型或思考档位时延续前缀缓存基线；切换模型/档位会令上游前缀缓存失效，当轮按冷启动估算。
-        initialContextTokens:
-          (reused || ephemeralForked) && !configChanged
-            ? this.#deps.usageMemory.getContextTokens(sessionId) ||
-              live?.lastContextTokens ||
-              compactionWarmContextTokens ||
-              0
-            : 0,
-        isPriorExecution: (executionId) => this.#deps.usageMemory.hasSeenExecution(sessionId, executionId),
-        onContextObserved: (tokens) => {
-          this.#deps.usageMemory.recordContextTokens(sessionId, tokens)
-          if (live) live.lastContextTokens = tokens
-        },
-        onExecutionBound: (executionId) => this.#deps.usageMemory.markExecutionSeen(sessionId, executionId),
-      },
       onConfigOptions: (opts) => {
         if (live) live.configOptions = opts
         if (this.#deps.catalog.acceptsAccount(account)) {

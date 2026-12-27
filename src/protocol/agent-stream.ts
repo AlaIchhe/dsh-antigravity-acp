@@ -264,7 +264,6 @@ export function launchAcpAgent(subprocess: SubprocessRuntime, options: LaunchAcp
       binaryDir,
       tmpDir: options.tmpDir,
       proxy: options.proxy,
-      ...(options.otel ? { otel: options.otel } : {}),
       disableAutoUpdate: true,
       autoCompactOverride: options.autoCompactOverride ?? DEFAULT_ACP_AUTO_COMPACT_OVERRIDE,
       ...isolationEnv,

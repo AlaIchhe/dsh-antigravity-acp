@@ -19,7 +19,6 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
-import type { OtelBridgeConfig, OtelUsageSample } from '../bridge/mcp-bridge.js'
 import { McpToolBridge } from '../bridge/mcp-bridge.js'
 import { throwIfAborted, withAbort } from '../core/abort.js'
 import { toLlmError } from '../core/errors.js'
@@ -41,7 +40,6 @@ import type { SessionStore } from './session-store.js'
 import type { ImageReader } from './transcript.js'
 import { TurnRegistry } from './turn-registry.js'
 import { AGY_TURN_ERROR } from './turn-runner.js'
-import { SessionUsageMemory } from './usage-accounting.js'
 
 type GenerateOptions = LlmGenerateOptions<string>
 
@@ -120,8 +118,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   readonly #options: AntigravityAdapterOptions
   readonly #cwd: string
   readonly #handlers: AgentLinkHandlers
-  /** 按 ACP sessionId 维护跨 Turn 上下文前缀水位与历史 OTel executionId（防晚到 span 串台）。 */
-  readonly #usageMemory = new SessionUsageMemory()
   #discoverInflight: InflightDiscovery | undefined
   #currentLink: AgentLink | undefined
   #idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -147,7 +143,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         this.#options.log?.warn(`antigravity-acp: MCP 桥 ${context}`, error)
       },
     })
-    this.#bridge.onOtelUsage((sample) => this.#handleOtelUsage(sample))
     this.#coordinator = new SessionCoordinator(this.#cwd, options.sessionStore)
     this.#registry = new TurnRegistry({ onLinkIdle: options.onLinkIdle })
     this.#handlers = {
@@ -188,7 +183,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       coordinator: this.#coordinator,
       registry: this.#registry,
       lifecycle: this.#lifecycle,
-      usageMemory: this.#usageMemory,
       readSettings: options.readSettings,
       beforeResolveAccount: options.beforeResolveAccount ? (signal) => this.#syncAccount(signal) : undefined,
       resolveAccount: options.resolveAccount,
@@ -207,13 +201,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
 
   get busy(): boolean {
     return this.#activeStreams > 0 || this.#registry.hasActiveOrCancelling
-  }
-
-  /** 确保本地 loopback 桥已监听并返回 OTel `/v1/traces` 接收配置（供启动 `agy acp` 注入环境变量）。 */
-  async ensureOtelConfig(): Promise<OtelBridgeConfig | undefined> {
-    if (this.#disposed) return undefined
-    if (!this.#bridge.listening) await this.#bridge.start()
-    return this.#bridge.otelConfig
   }
 
   /** 指定 `AgentLink` 上是否仍有活跃流、挂起工具续轮或未确认取消。 */
@@ -435,7 +422,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       this.#discoverInflight = undefined
     }
     this.#registry.dispose()
-    this.#usageMemory.clear()
     this.#coordinator.clearMemory()
     await this.#bridge.close()
   }
@@ -459,20 +445,6 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         this.#catalog.observeConfigOptions(notification.update.configOptions, { authoritative: false })
       }
     }
-  }
-
-  #handleOtelUsage(sample: OtelUsageSample): void {
-    const active = this.#registry.getBySession(sample.sessionId)
-    if (active) {
-      if (active.turn.noteOtelUsage(sample)) return
-      // 活跃回合拒绝的晚到/重复 span：仅登记 executionId 防后续串台，绝不倒灌覆盖当前活跃回合的 lastContextTokens。
-      if (sample.executionId) this.#usageMemory.markExecutionSeen(sample.sessionId, sample.executionId)
-      return
-    }
-    this.#usageMemory.noteLateOtelSample(sample)
-    const live = this.#coordinator.findBySessionId(sample.sessionId)
-    const prompt = sample.inputTokens + sample.cacheReadTokens + sample.cacheWriteTokens
-    if (live && prompt > 0) live.lastContextTokens = prompt
   }
 
   #dispatchPermission(request: RequestPermissionRequest) {

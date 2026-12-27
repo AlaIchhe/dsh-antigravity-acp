@@ -43,7 +43,7 @@ Thank you for your interest in contributing! Whether you are fixing a bug, impro
 DSH Host (Cordis)
   └─ src/index.ts (Composition Root)
        ├─ src/session/        Adapter, RoundOrchestrator, SessionCoordinator, SessionLifecycle, CatalogStore
-       ├─ src/bridge/         Private loopback multi-scope MCP bridge, OTel receiver, tool schema & RE2 sanitizer
+       ├─ src/bridge/         Private loopback multi-scope MCP bridge, tool schema & RE2 sanitizer
        ├─ src/protocol/       ACP v1 stdio JSON-RPC link & buffered stream
        ├─ src/runtime/        Shared per-account ACP runtime, managed agent, proxy, CLI installer, redaction
        ├─ src/accounts/       Isolated account directories, OAuth/RT transactions, AccountsManager

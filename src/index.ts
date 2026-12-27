@@ -142,7 +142,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     resolveAccount: () => accounts.active(),
     cacheDir,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
-    resolveOtelConfig: () => adapterRef?.ensureOtelConfig() ?? Promise.resolve(undefined),
     log,
   })
   runtimeRef = runtime

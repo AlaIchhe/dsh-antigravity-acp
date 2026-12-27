@@ -1,12 +1,10 @@
-import { gzipSync } from 'node:zlib'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BridgeParkedCall, OtelUsageSample } from '../src/bridge/mcp-bridge.js'
+import type { BridgeParkedCall } from '../src/bridge/mcp-bridge.js'
 import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
-import { OTEL_AUTH_HEADER, OTEL_MAX_BODY_BYTES, OTEL_TRACES_PATH } from '../src/bridge/otel-receiver.js'
 import {
   BRIDGE_ROUTER_TOOL_NAME,
   MCP_TOOL_OVERHEAD_BYTES,
@@ -458,70 +456,20 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
     expect(bridge.requestTimeout).toBe(0)
   })
 
-  it('rejects /v1/traces gzip bombs exceeding OTEL_MAX_BODY_BYTES without crashing or disrupting /mcp', async () => {
+  it('only serves /mcp, even with a valid bearer token on /v1/traces', async () => {
     const bridge = new McpToolBridge()
     bridges.push(bridge)
     await bridge.start()
 
-    const otel = bridge.otelConfig!
-    const received: OtelUsageSample[] = []
-    bridge.onOtelUsage((sample) => received.push(sample))
-
-    // 构造压缩后仅数 KB、解压后超过 OTEL_MAX_BODY_BYTES (2 MiB) 的全零 gzip 炸弹
-    const bomb = gzipSync(Buffer.alloc(OTEL_MAX_BODY_BYTES + 256 * 1024))
-    expect(bomb.byteLength).toBeLessThan(64 * 1024)
-
-    const tracesUrl = `${otel.endpoint}${OTEL_TRACES_PATH}`
-    const bombRes = await fetch(tracesUrl, {
+    bridge.beginRound([READ_TOOL], 'conv-mcp')
+    const token = bridge.tokenFor('conv-mcp')
+    const response = await fetch(new URL('/v1/traces', bridge.url!), {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'content-encoding': 'gzip',
-        [OTEL_AUTH_HEADER]: otel.token,
-      },
-      body: bomb,
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     })
-    expect(bombRes.status).toBe(413)
-    const bombBody = await bombRes.text()
-    expect(bombBody).toBe('')
-    expect(received).toHaveLength(0)
-
-    // 拦截炸弹后，正常 /v1/traces 与 /mcp 服务必须持续可用
-    const validPayload = JSON.stringify({
-      resourceSpans: [
-        {
-          scopeSpans: [
-            {
-              spans: [
-                {
-                  attributes: [
-                    { key: 'event.name', value: { stringValue: 'antigravity.gen_ai.usage' } },
-                    { key: 'gen_ai.conversation.id', value: { stringValue: 'sess-after-bomb' } },
-                    { key: 'gen_ai.usage.input_tokens', value: { intValue: '120' } },
-                    { key: 'gen_ai.usage.output_tokens', value: { intValue: '45' } },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    })
-    const okTraceRes = await fetch(tracesUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'content-encoding': 'gzip',
-        [OTEL_AUTH_HEADER]: otel.token,
-      },
-      body: gzipSync(Buffer.from(validPayload, 'utf8')),
-    })
-    expect(okTraceRes.status).toBe(200)
-    expect(received).toHaveLength(1)
-    expect(received[0]?.sessionId).toBe('sess-after-bomb')
-
-    bridge.beginRound([READ_TOOL], 'conv-after-bomb')
-    const client = await connectClient(bridge.url!, bridge.tokenFor('conv-after-bomb'))
+    expect(response.status).toBe(404)
+    const client = await connectClient(bridge.url!, token)
     const listed = await client.listTools()
     expect(listed.tools.map((t) => t.name)).toContain('read_note')
   })
@@ -718,11 +666,9 @@ describe('Plan A concurrent multi-scope McpToolBridge', () => {
       await bridge.start()
       expect(bridge.listening).toBe(true)
       expect(bridge.url).toBeTruthy()
-      expect(bridge.otelConfig).toBeDefined()
     }
     expect(disposedBridge.listening).toBe(false)
     expect(disposedBridge.url).toBeUndefined()
-    expect(disposedBridge.otelConfig).toBeUndefined()
 
     // 2. Concurrent parkCall + releaseScope() settles released owner's call with error without affecting other scopes
     const bridge = new McpToolBridge()

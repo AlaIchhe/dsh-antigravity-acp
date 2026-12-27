@@ -587,7 +587,7 @@ export class AgentLink implements AsyncDisposable {
     if (this.#boundSessionId === sessionId) this.#boundSessionId = undefined
   }
 
-  /** 发送一轮用户 prompt；响应只含 stopReason，流式内容走 session/update。 */
+  /** 发送一轮用户 prompt；响应包含 stopReason 和可选的回合总用量，流式内容走 session/update。 */
   async prompt(params: PromptRequest, options?: AgentLinkRequestOptions): Promise<PromptResponse> {
     this.#requireInitialized('session/prompt')
     const capabilities = this.#initializeResponse?.agentCapabilities?.promptCapabilities

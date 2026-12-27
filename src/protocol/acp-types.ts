@@ -36,7 +36,6 @@ import type {
   Stream,
 } from '@agentclientprotocol/sdk'
 import { isRecord } from '../core/guards.js'
-import type { SubprocessOtelEnvConfig } from '../runtime/process-env.js'
 import type { ProxySettings } from '../runtime/proxy.js'
 
 /** ACP v1 协议版本号（对齐 `@agentclientprotocol/sdk` 与 `agy 1.6.1` `acp-initialize.json`）。 */
@@ -179,12 +178,11 @@ export interface AgentLinkOptions {
   closeTimeoutMs?: number
 }
 
-/** 官方 ACP server 环境变量构造选项（使用 `SubprocessOtelEnvConfig` 解耦 `bridge` 层）。 */
+/** 官方 ACP server 环境变量构造选项。 */
 export interface OfficialAgentEnvOptions {
   binaryDir: string
   tmpDir: string
   proxy?: ProxySettings | undefined
-  otel?: SubprocessOtelEnvConfig | undefined
   homeDir?: string
   forceFileTokenStorage?: boolean
   disableAutoUpdate?: boolean
@@ -199,8 +197,6 @@ export interface LaunchAcpAgentOptions {
   cwd?: string
   tmpDir: string
   proxy?: ProxySettings | undefined
-  /** 可选：本地 loopback OTel `/v1/traces` 接收配置。 */
-  otel?: SubprocessOtelEnvConfig | undefined
   /** 隔离账号目录；系统账号省略。 */
   homeDir?: string
   /** 隔离账号开启文件凭据隔离，防止静默退回 OS 钥匙串（传入 `homeDir` 时已自动启用）。 */

@@ -15,7 +15,7 @@ import type {
 } from '@agentclientprotocol/sdk'
 import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { BridgeParkedCall, BridgeToolResult, McpToolBridge, OtelUsageSample } from '../bridge/mcp-bridge.js'
+import type { BridgeParkedCall, BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
 import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
@@ -39,7 +39,6 @@ import {
   isQuotaCrossCheckCandidate,
   upstreamNoticeDetail,
 } from './upstream-errors.js'
-import type { TurnUsageAccountingOptions } from './usage-accounting.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
 
 export {
@@ -88,9 +87,8 @@ export interface PromptTurnOptions {
   workspaceCwd?: string
   /** 动态解析当前会话工作区目录（覆盖单回合工具续轮中途通过 `enter_worktree` 等切换目录的场景，Issue #29）。 */
   resolveWorkspaceCwd?: () => string | undefined
-  usage?: TurnUsageAccountingOptions
   onConfigOptions?(options: readonly SessionConfigOption[]): void
-  onUsageUpdate?(size: number | undefined, used: number | undefined): void
+  onUsageUpdate?(size: number): void
   onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
   /**
@@ -123,7 +121,7 @@ export class PromptTurn {
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
   #settledWaiters: Array<() => void> = []
-  readonly #usage: TurnUsageAccounting
+  readonly #usage = new TurnUsageAccounting()
   #phase: TurnPhase = 'idle'
   #promptStarted = false
   #promptSettled = false
@@ -189,7 +187,6 @@ export class PromptTurn {
     this.#enableNativeImageGeneration = options.enableNativeImageGeneration === true
     this.#workspaceCwd = options.workspaceCwd
     this.#resolveWorkspaceCwd = options.resolveWorkspaceCwd
-    this.#usage = new TurnUsageAccounting(options.usage)
     this.#callbacks = options
   }
 
@@ -229,20 +226,12 @@ export class PromptTurn {
     return this.#phase === 'awaiting-tools' && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
   }
 
-  noteOtelUsage(sample: OtelUsageSample): boolean {
-    if (sample.sessionId !== this.sessionId || this.terminated || this.#promptSettled) return false
-    return this.#usage.noteOtelUsage(sample)
-  }
-
   handleSessionUpdate(notification: SessionNotification): void {
     if (notification.sessionId !== this.sessionId || this.terminated || this.#promptSettled) return
     this.#promptTimer?.touch()
     if (notification.update.sessionUpdate === 'usage_update') {
-      const update = notification.update as { size?: number; used?: number }
-      if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used > 0) {
-        this.#usage.noteObservedUsed(update.used)
-      }
-      this.#callbacks.onUsageUpdate?.(update.size, update.used)
+      this.#usage.observe(notification.update)
+      this.#callbacks.onUsageUpdate?.(notification.update.size)
       return
     }
     if (this.roundEnded) {
@@ -465,7 +454,7 @@ export class PromptTurn {
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     this.#parkTimer = setTimeout(() => {
       this.#parkTimer = undefined
-      this.finishRound(this.#usage.emitIntermediateStep())
+      this.finishRound(this.#usage.takeStep())
     }, this.#parkSettleMs)
     this.#parkTimer.unref?.()
   }
@@ -585,7 +574,7 @@ export class PromptTurn {
       }
     }
     this.#flushPendingNotice()
-    this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
+    this.finishRound(this.#usage.finish(response.usage))
   }
 
   /**

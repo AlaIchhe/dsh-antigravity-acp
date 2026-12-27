@@ -48,7 +48,6 @@ import {
   MID_TURN_EVENTS_OPEN,
 } from '../src/session/transcript.js'
 import { AGY_TURN_ERROR, describeUpstreamErrorNotice, PromptTurn } from '../src/session/turn-runner.js'
-import { TurnUsageAccounting } from '../src/session/usage-accounting.js'
 import {
   collectAdapterStream,
   configOptionsFor,
@@ -1213,53 +1212,74 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
     expect(missingDecision).toMatchObject({ kind: 'unrecoverable' })
   })
 
-  it('usage accounting, upstream error notice detection, and model-router pure helpers work accurately', () => {
-    const acc = new TurnUsageAccounting()
-    acc.noteObservedUsed(12_000)
-    const step1 = acc.emitIntermediateStep()
-    expect(step1?.outputTokens).toBe(0)
-    expect(step1?.totalTokens).toBe(12_000)
-    acc.noteObservedUsed(13_000)
-    const final = acc.reconcileFinalStep({
-      inputTokens: 15_000,
-      cachedReadTokens: 10_000,
-      cachedWriteTokens: 0,
-      outputTokens: 320,
-      thoughtTokens: 120,
-      totalTokens: 25_320,
-    })
-    expect(final?.outputTokens).toBe(320)
-    expect(final?.reasoningTokens).toBe(120)
-    expect(
-      final!.inputTokens + (final!.cacheReadTokens ?? 0) + (final!.cacheWriteTokens ?? 0) + final!.outputTokens,
-    ).toBe(final!.totalTokens)
+  it('ContinuationState tolerates mid-turn reasoningEffort drift (cold catalog discovery) while rejecting model/system changes', () => {
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'call ping' }], source: { kind: 'user' } })
+    const step1Opts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('medium'),
+      system: 'sys-prompt',
+      messages: [u1],
+    }
+    const cont = new ContinuationState(step1Opts)
+    const call1 = {
+      type: 'tool-call' as const,
+      id: ToolCallId('dsh-tools-1'),
+      name: 'mcp__probe__ping',
+      arguments: '{"text":"a"}',
+    }
+    cont.emitted(call1)
 
+    const nextMessages = [
+      u1,
+      createAssistantMessage({ content: [call1], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } }),
+      createToolResultMessage({
+        callId: ToolCallId('dsh-tools-1'),
+        content: [{ type: 'text', text: 'pong:a' }],
+        isError: false,
+      }),
+    ]
+
+    // Cold-start catalog updates default effort from medium -> high between Step 1 and Step 2
+    expect(
+      cont.accepts(
+        {
+          ...step1Opts,
+          reasoningEffort: ReasoningEffortId('high'),
+          messages: nextMessages,
+        },
+        1,
+      ),
+    ).toBe(true)
+
+    // Changing model or system mid-turn must still be rejected
+    expect(
+      cont.accepts(
+        {
+          ...step1Opts,
+          model: 'claude-opus-5-5',
+          reasoningEffort: ReasoningEffortId('high'),
+          messages: nextMessages,
+        },
+        1,
+      ),
+    ).toBe(false)
+    expect(
+      cont.accepts(
+        {
+          ...step1Opts,
+          system: 'changed-system',
+          messages: nextMessages,
+        },
+        1,
+      ),
+    ).toBe(false)
+  })
+
+  it('upstream error notice detection and model-router pure helpers work accurately', () => {
     expect(describeUpstreamErrorNotice('⚠ RESOURCE_EXHAUSTED (code 429): quota', false)).toContain('HTTP 429')
     expect(describeUpstreamErrorNotice('⚠ RESOURCE_EXHAUSTED (code 429): quota', true)).toBeUndefined()
     expect(describeUpstreamErrorNotice('⚠ 5-hour usage limit reached', false)).toContain('5 小时滚动额度上限')
-
-    // 同一次 LLM 调用若拆成多批工具派发（无新 usage_update），emitIntermediateStep 不重复累加；
-    // 末步差额若因累积扣减归零或低于实测水位下限，按整轮真实缓存比例锚定到 observedUsed，不把 DSH 上下文环清成 0%。
-    const accMulti = new TurnUsageAccounting()
-    accMulti.noteObservedUsed(266_562)
-    expect(accMulti.emitIntermediateStep()?.totalTokens).toBe(266_562)
-    expect(accMulti.emitIntermediateStep()).toBeUndefined()
-    accMulti.noteObservedUsed(283_846)
-    expect(accMulti.emitIntermediateStep()?.totalTokens).toBe(283_846)
-    const anchored = accMulti.reconcileFinalStep({
-      inputTokens: 180_000,
-      cachedReadTokens: 120_000,
-      cachedWriteTokens: 0,
-      outputTokens: 5_264,
-      thoughtTokens: 4_000,
-      totalTokens: 305_264,
-    })
-    expect(anchored).toBeDefined()
-    expect(anchored!.inputTokens + (anchored!.cacheReadTokens ?? 0) + (anchored!.cacheWriteTokens ?? 0)).toBe(283_846)
-    expect(anchored!.cacheReadTokens).toBeGreaterThan(100_000)
-    expect(anchored!.outputTokens).toBe(5_264)
-    expect(anchored!.reasoningTokens).toBe(4_000)
-    expect(anchored!.totalTokens).toBe(283_846 + 5_264)
 
     const opts = configOptionsFor('gemini-4-neon', 'high')
     expect(findModelSelector(opts)?.currentValue).toBe('gemini-4-neon')

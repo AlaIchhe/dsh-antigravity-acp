@@ -33,8 +33,6 @@ const FORWARD_SYSTEM_KEYS = [
   'TMPDIR',
 ] as const
 
-const DEFAULT_OTEL_AUTH_HEADER = 'x-agy-otel-token'
-
 // agy 1.6.4：除 ParseEnvOverrides 的 AGY_LLM_GATEWAY_* 外，登录、后端选择和模型请求也会读取这些覆盖。
 const HOST_AUTH_OVERRIDES = new Set([
   'AGY_ACP_ENABLE_GATEWAY_AUTH',
@@ -53,13 +51,6 @@ const HOST_AUTH_OVERRIDES = new Set([
  * （Gemini 4 系列 786,432 / Claude 5.5 系列 872,000 / Orchestrator Argon 983,040），解除默认 512K 硬切。
  */
 export const DEFAULT_ACP_AUTO_COMPACT_OVERRIDE = '100%'
-
-/** 结构兼容 `OtelBridgeConfig`，避免 `runtime -> bridge` 反向依赖。 */
-export interface SubprocessOtelEnvConfig {
-  readonly endpoint: string
-  readonly token: string
-  readonly authHeader?: string
-}
 
 export function isolatedHomeEnv(homeDir: string, platform: NodeJS.Platform = process.platform): Record<string, string> {
   const env: Record<string, string> = {
@@ -94,8 +85,6 @@ export interface SubprocessEnvOptions {
   autoCompactOverride?: string | undefined
   /** 可选：显式代理配置；未传时继承 parent 中的代理环境。 */
   proxy?: ProxySettings | undefined
-  /** 可选：本地 loopback OTel `/v1/traces` 接收配置（结构兼容，仅 ACP server 进程启用）。 */
-  otel?: SubprocessOtelEnvConfig | undefined
   /** 可选：调用方显式附加或覆写的环境变量（支持 `undefined` 墓碑）。 */
   extraEnv?: Readonly<Record<string, string | undefined>>
   parent?: Readonly<Record<string, string | undefined>>
@@ -143,14 +132,19 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): NodeJS.P
     env.SystemRoot = 'C:\\Windows'
   }
 
+  // DSH 在父环境上合并 env，必须显式清除外部遥测配置；隔离账号还需防止宿主网关或认证覆盖。
+  for (const key of Object.keys(parent)) {
+    const name = platform === 'win32' ? key.toUpperCase() : key
+    if (
+      name.startsWith('ANTIGRAVITY_OTEL_') ||
+      (options.homeDir && (name.startsWith('AGY_LLM_GATEWAY_') || HOST_AUTH_OVERRIDES.has(name)))
+    ) {
+      env[name] = undefined
+    }
+  }
+
   if (options.homeDir) {
     Object.assign(env, isolatedHomeEnv(options.homeDir, platform))
-    // DSH 会把 env 合并到宿主环境上；仅不转发仍会继承宿主地址，并可能把隔离密钥发往该地址。
-    // Windows 的 childEnv 按大写键名覆盖，POSIX 则精确匹配；undefined 必须是显式自有属性。
-    for (const key of Object.keys(parent)) {
-      const name = platform === 'win32' ? key.toUpperCase() : key
-      if (name.startsWith('AGY_LLM_GATEWAY_') || HOST_AUTH_OVERRIDES.has(name)) env[name] = undefined
-    }
   } else {
     // 系统账号显式下发 undefined 墓碑，防止父进程 shell 中的隔离/SSH 环境变量泄漏进受管子进程。
     env.ANTIGRAVITY_GEMINI_DIR = undefined
@@ -176,25 +170,6 @@ export function buildSubprocessEnv(options: SubprocessEnvOptions = {}): NodeJS.P
 
   // DSH 集成禁用 agy 原生工具（搜索统一走 DSH MCP 工具），关闭内嵌 ripgrep 解压以减少冷启动 I/O。
   env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP = 'true'
-
-  if (options.otel) {
-    const authHeader = options.otel.authHeader ?? DEFAULT_OTEL_AUTH_HEADER
-    env.ANTIGRAVITY_OTEL_ENABLED = 'true'
-    env.ANTIGRAVITY_OTEL_TRACES_EXPORTER = 'otlp'
-    env.ANTIGRAVITY_OTEL_LOGS_EXPORTER = 'none'
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL = 'http/json'
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT = options.otel.endpoint
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_INSECURE = 'true'
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_COMPRESSION = 'none'
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS = `${authHeader}=${options.otel.token}`
-    // 清理可能存在于父进程环境的高优先级信号级 TRACES 变量，避免覆盖通用级 loopback 配置。
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = undefined
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL = undefined
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_INSECURE = undefined
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_HEADERS = undefined
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_TIMEOUT = undefined
-    env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_COMPRESSION = undefined
-  }
 
   const proxyEnv = (options.proxy ? buildProxyEnv(options.proxy) : undefined) ?? ambientProxyEnv(parent)
   if (proxyEnv) {

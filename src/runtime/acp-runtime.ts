@@ -35,7 +35,6 @@ import {
 import { ensureManagedCustomAgent } from './custom-agent.js'
 import { describeLowIntegrity, isLowIntegrityTarget, runIcacls } from './integrity.js'
 import { ensureIsolatedCliSettings, readCliDirOverrides } from './isolated-cli-settings.js'
-import type { SubprocessOtelEnvConfig } from './process-env.js'
 import { ProxyConfigError, resolveProxy } from './proxy.js'
 import { redactSensitiveText } from './redact.js'
 
@@ -58,8 +57,6 @@ export interface AcpRuntimeManagerOptions {
   disableIsolatedCliSettings?: boolean
   /** 判断指定链路是否仍有在途对话；切换账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
-  /** 启动受管 ACP 进程前准备本地 loopback OTel `/v1/traces` 接收端点（失败时降级省略，不阻塞启动）。 */
-  resolveOtelConfig?: () => Promise<SubprocessOtelEnvConfig | undefined>
   log?: AcpRuntimeLog
   /** 仅测试覆写：检查 Windows Low 完整性。 */
   checkLowIntegrity?: (executable: string) => Promise<boolean>
@@ -569,8 +566,6 @@ export class AcpRuntimeManager implements AsyncDisposable {
       }
 
       launchSignal.throwIfAborted()
-      const otel = await this.#options.resolveOtelConfig?.().catch(() => undefined)
-      launchSignal.throwIfAborted()
       let managedAgent: { readonly rootDir: string; readonly agentName: string } | undefined
       if (!this.#options.disableManagedAgent) {
         try {
@@ -633,7 +628,6 @@ export class AcpRuntimeManager implements AsyncDisposable {
         extraArgs,
         tmpDir: tx.directory.tmpDir,
         proxy,
-        ...(otel ? { otel } : {}),
         ...(account.dir ? { homeDir: account.dir } : {}),
       })
 

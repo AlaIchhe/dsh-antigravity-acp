@@ -68,7 +68,6 @@ export interface ScopeBridgeDiagnostic {
 export interface McpToolBridgeOptions {
   port?: number
   token?: string
-  otelBodyTimeoutMs?: number
   onToolsListed?: (diag: ToolsListedDiagnostic) => void
   onError?: (context: string, error: unknown) => void
   /** @internal 仅测试注入：在向工具调用 SSE 流写入通知前触发，用于模拟瞬态通知发送失败。 */

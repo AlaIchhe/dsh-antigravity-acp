@@ -8,7 +8,6 @@ import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
-import { buildOtelSubprocessEnv } from '../../src/bridge/otel-receiver.js'
 import type { AgentLinkHandlers, AgentLink as AgentLinkType } from '../../src/protocol/agent-link.js'
 import { AGY_CLIENT_INFO, AgentLink, agentStreamFromSubprocess } from '../../src/protocol/agent-link.js'
 import { resolveAgentArgs } from '../../src/runtime/binary.js'
@@ -71,11 +70,9 @@ export async function createRealAdapter(
   const runtimeDir = await fs.mkdtemp(join(tmpdir(), 'agy-run-'))
 
   let activeLink: AgentLinkType | undefined
-  let adapterRef: AntigravityAcpAdapter | undefined
   const getLink = async (handlers: AgentLinkHandlers, signal?: AbortSignal): Promise<AgentLinkType> => {
     signal?.throwIfAborted()
     if (activeLink && !activeLink.closed) return activeLink
-    const otel = await adapterRef?.ensureOtelConfig().catch(() => undefined)
     const managedAgent = await ensureManagedCustomAgent(cacheDir)
     const child = spawn(REAL_ADAPTER_BIN, resolveAgentArgs(undefined, { managedAgent }), {
       cwd: options.cwd ?? process.cwd(),
@@ -85,7 +82,6 @@ export async function createRealAdapter(
         TEMP: runtimeDir,
         TMP: runtimeDir,
         TMPDIR: runtimeDir,
-        ...(otel ? buildOtelSubprocessEnv(otel) : {}),
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -132,7 +128,6 @@ export async function createRealAdapter(
         }),
     },
   })
-  adapterRef = adapter
 
   return {
     adapter,

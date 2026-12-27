@@ -27,7 +27,7 @@ dsh plugin --profile web add "file:$PWD"
 | [`src/storage/`](../src/storage/) | 统一原子文件写入原语（`atomic-fs.ts`）与目录互斥锁（`dir-lock.ts`） |
 | [`src/accounts/`](../src/accounts/) | 账号目录隔离（`isolation.ts`）、`agy >= 1.5.28` 登录与登录态探测（`agy-auth-driver.ts`）、事务化 RT 导入与解析（`auth-tx.ts`、`rt-parser.ts`）和账号状态管理（`manager.ts`、`store.ts`） |
 | [`src/protocol/`](../src/protocol/) | ACP v1 stdio JSON-RPC 链路（`agent-link.ts`）、缓冲流（`agent-stream.ts`）与扩展类型（`acp-types.ts`，对齐 `@agentclientprotocol/sdk@1.4.0`） |
-| [`src/bridge/`](../src/bridge/) | 私有 loopback 多作用域并发 MCP 桥（`mcp-bridge.ts`、`mcp-scope.ts`、`mcp-types.ts`）、异步流式 OTel 接收器（`otel-receiver.ts`）及纯工具 Schema/RE2 清理与动态路由规划（`tool-schema.ts`、`re2-sanitizer.ts`、`tool-router-plan.ts`、`tool-args.ts`） |
+| [`src/bridge/`](../src/bridge/) | 私有 loopback 多作用域并发 MCP 桥（`mcp-bridge.ts`、`mcp-scope.ts`、`mcp-types.ts`）及纯工具 Schema/RE2 清理与动态路由规划（`tool-schema.ts`、`re2-sanitizer.ts`、`tool-router-plan.ts`、`tool-args.ts`） |
 | [`src/session/`](../src/session/) | 核心领域：`adapter`（薄外观）、`round-orchestrator`（单回合与工具续轮编排）、`session-lifecycle`、`session-coordinator`、`session-reuse`、`session-store`、`turn-registry`、`turn-runner`、`upstream-errors`、`catalog-store`、`model-router`、`usage-accounting`、`transcript`、`prompt-blocks`、`permission`、`media-path-guard` |
 | [`src/runtime/`](../src/runtime/) | `acp-runtime`（方案 A 共享进程与事务化冷启）、`custom-agent`、`isolated-cli-settings`、`binary`、`process-env`、`proxy`、`cli-runner`、`account-refusal`、`agy-usage`、`agy-conversations`、`agy-cli`（汇总出口）、`agy-cli-install`、`agy-paths`、`integrity`、`redact` |
 | [`src/remote/`](../src/remote/) | `remote:antigravity` 宿主 Typert 服务与 `watchEvents` 事件流广播 |

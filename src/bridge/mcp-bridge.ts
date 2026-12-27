@@ -7,10 +7,9 @@
  *   - `GET /mcp` 返回 `405 Method Not Allowed`（不维持独立 GET SSE）；
  *   - `POST /mcp` 支持 `initialize` / `ping` / `tools/list` / `tools/call` 与 `202` notification；
  *   - `tools/call` 响应在需要推送 `notifications/tools/list_changed` 且客户端接受 `text/event-stream`
- *     时以单次 SSE 流先推通知再写结果并收尾，其余请求直接返回 `application/json`；
- * - 同端口复用 `/v1/traces` 接收本地 OTel 实时用量样本。
+ *     时以单次 SSE 流先推通知再写结果并收尾，其余请求直接返回 `application/json`。
  */
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -34,13 +33,6 @@ import {
   BRIDGE_SESSION_HEADER,
   matchesBridgeToken,
 } from './mcp-types.js'
-import type { OtelBridgeConfig, OtelUsageSample } from './otel-receiver.js'
-import {
-  handleOtelTracesRequest,
-  OTEL_BODY_TIMEOUT_MS,
-  OTEL_MAX_BODY_BYTES,
-  OTEL_TRACES_PATH,
-} from './otel-receiver.js'
 import type { ExposedToolsPlan } from './tool-args.js'
 
 export type {
@@ -48,8 +40,6 @@ export type {
   BridgeToolResult,
   McpCallToolResult,
   McpToolBridgeOptions,
-  OtelBridgeConfig,
-  OtelUsageSample,
   ScopeBridgeDiagnostic,
   ToolsListedDiagnostic,
 }
@@ -147,12 +137,9 @@ function isJsonRpcId(value: unknown): value is JsonRpcId {
 
 export class McpToolBridge implements AsyncDisposable {
   readonly #requestedPort: number
-  readonly #otelBodyTimeoutMs: number
   readonly #onError: ((context: string, error: unknown) => void) | undefined
   readonly #beforeSendNotification: McpToolBridgeOptions['beforeSendNotification']
   readonly #scopes: BridgeScopeManager
-  readonly #otelToken = randomBytes(32).toString('hex')
-  readonly #otelListeners = new Set<(sample: OtelUsageSample) => void>()
   readonly #activeMcpResponses = new Set<Promise<void>>()
   readonly #inFlightCalls = new Map<string, AbortController>()
   #http: Server | undefined
@@ -161,11 +148,9 @@ export class McpToolBridge implements AsyncDisposable {
   #bound = false
   #closed = false
   #address: string | undefined
-  #otelEndpoint: string | undefined
 
   constructor(options: McpToolBridgeOptions = {}) {
     this.#requestedPort = options.port ?? 0
-    this.#otelBodyTimeoutMs = options.otelBodyTimeoutMs ?? OTEL_BODY_TIMEOUT_MS
     this.#onError = options.onError
     this.#beforeSendNotification = options.beforeSendNotification
     this.#scopes = new BridgeScopeManager({
@@ -184,18 +169,6 @@ export class McpToolBridge implements AsyncDisposable {
   get requestTimeout(): number | undefined {
     return this.#http?.requestTimeout
   }
-  get otelConfig(): OtelBridgeConfig | undefined {
-    return this.#otelEndpoint ? { endpoint: this.#otelEndpoint, token: this.#otelToken } : undefined
-  }
-
-  /** 订阅通过 `/v1/traces` 接收到的 `antigravity.gen_ai.usage` 实时用量样本；返回退订函数。 */
-  onOtelUsage(listener: (sample: OtelUsageSample) => void): () => void {
-    this.#otelListeners.add(listener)
-    return () => {
-      this.#otelListeners.delete(listener)
-    }
-  }
-
   tokenFor(owner = DEFAULT_SCOPE_OWNER): string {
     return this.#scopes.tokenFor(owner)
   }
@@ -326,8 +299,7 @@ export class McpToolBridge implements AsyncDisposable {
       this.#http = http
       const address = http.address() as AddressInfo | null
       const port = address?.port ?? this.#requestedPort
-      this.#otelEndpoint = `http://127.0.0.1:${port}`
-      this.#address = `${this.#otelEndpoint}/mcp`
+      this.#address = `http://127.0.0.1:${port}/mcp`
       this.#bound = true
     })()
     this.#starting = run
@@ -379,23 +351,15 @@ export class McpToolBridge implements AsyncDisposable {
     this.#scopes.cancelPending(`${AGY_BRIDGE_ERROR.CLOSED}: MCP 桥已关闭，未执行的工具调用作废`)
     this.#scopes.clearAllForClose()
     this.#inFlightCalls.clear()
-    this.#otelListeners.clear()
-    this.#otelEndpoint = undefined
     this.#address = undefined
     this.#bound = false
   }
 
   async #handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const pathname = (req.url ?? '').split('?')[0] ?? ''
-    if (pathname === OTEL_TRACES_PATH) {
-      await handleOtelTracesRequest(req, res, {
-        token: this.#otelToken,
-        unauthorizedMessage: AGY_BRIDGE_ERROR.UNAUTHORIZED,
-        maxBytes: OTEL_MAX_BODY_BYTES,
-        timeoutMs: this.#otelBodyTimeoutMs,
-        listeners: this.#otelListeners,
-        ...(this.#onError ? { onError: this.#onError } : {}),
-      })
+    if (pathname !== '/mcp') {
+      res.writeHead(404)
+      res.end()
       return
     }
 

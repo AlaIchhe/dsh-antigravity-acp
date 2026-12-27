@@ -75,24 +75,8 @@ export interface LiveSession {
   configDirty?: boolean
   /** 仅内存态：该 ACP 会话连续以 error 结束的次数，达到阈值后放弃复用。 */
   consecutiveErrors?: number
-  /** 最近一次观测到的上下文前缀 token 水位（落盘至 sessions.json 供跨进程 resume/fork 延续缓存基线）。 */
-  lastContextTokens?: number
   /** 历史各轮回复的 `outputHash -> ACP messageId`（`agy 1.5.28+` 精确逐轮分叉）。 */
   turnMessageIds?: Record<string, string>
-}
-
-/** 磁盘落盘的 `lastContextTokens` 仅在该热缓存时间窗内视为有效（超出则按冷启动保守估计）。 */
-export const PERSISTED_CACHE_WARM_TTL_MS = 10 * 60 * 1000
-
-function warmContextTokensFromRecord(
-  record: { lastContextTokens?: number; updatedAt?: number },
-  now = Date.now(),
-): number | undefined {
-  const tokens = record.lastContextTokens
-  if (typeof tokens !== 'number' || !Number.isSafeInteger(tokens) || tokens <= 0) return undefined
-  if (record.updatedAt === undefined) return tokens
-  if (record.updatedAt <= 0 || now - record.updatedAt > PERSISTED_CACHE_WARM_TTL_MS) return undefined
-  return tokens
 }
 
 export type SessionDecision =
@@ -127,7 +111,6 @@ export interface EvaluatedRecord {
   routeVersion: number
   accountId?: string
   updatedAt?: number
-  lastContextTokens?: number
   turnMessageIds?: Record<string, string>
   cancelled?: boolean
   inFlight?: boolean
@@ -263,7 +246,6 @@ export interface CompactionForkSource {
   readonly sessionId: string
   readonly sentCount: number
   readonly needsConfigUpdate: boolean
-  readonly warmContextTokens?: number
   /** 当压缩范围保留近期尾巴且命中历史回合 `ACP messageId` 时，透传给 `_meta.jetbrains.air.fork` 精确截断分叉。 */
   readonly forkMessageId?: string
   /** 被压缩区间是否严格短于源会话已发送历史（宿主保留了近期尾巴），用于精确决定是否附带 `<dsh-compaction-scope>`。 */
@@ -396,14 +378,12 @@ export function evaluateCompactionForkSource(
     }
     truncatedPrefix = true
   }
-  const warmContextTokens = warmContextTokensFromRecord(record)
   return {
     ok: true,
     source: {
       sessionId: record.sessionId,
       sentCount: record.sentCount,
       needsConfigUpdate,
-      ...(warmContextTokens === undefined ? {} : { warmContextTokens }),
       ...(forkMessageId === undefined ? {} : { forkMessageId }),
       ...(truncatedPrefix ? { truncatedPrefix: true } : {}),
       ...(extraUndeliveredMessages && extraUndeliveredMessages.length > 0 ? { extraUndeliveredMessages } : {}),
@@ -811,9 +791,6 @@ export class SessionCoordinator {
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
       ...(input.entry.cancelled === true ? { cancelled: true } : {}),
-      ...(warmContextTokensFromRecord(input.entry) !== undefined
-        ? { lastContextTokens: warmContextTokensFromRecord(input.entry)! }
-        : {}),
       ...(input.entry.turnMessageIds ? { turnMessageIds: { ...input.entry.turnMessageIds } } : {}),
     }
     this.#live.set(input.key, live)
@@ -865,9 +842,6 @@ export class SessionCoordinator {
       systemViaMeta: true,
       ...(input.configOptions ? { configOptions: input.configOptions } : {}),
       ...(input.parentEntry.cancelled === true ? { cancelled: true } : {}),
-      ...(warmContextTokensFromRecord(input.parentEntry) !== undefined
-        ? { lastContextTokens: warmContextTokensFromRecord(input.parentEntry)! }
-        : {}),
       ...(input.parentEntry.turnMessageIds ? { turnMessageIds: { ...input.parentEntry.turnMessageIds } } : {}),
     }
     this.#live.set(input.key, live)
@@ -945,9 +919,6 @@ export class SessionCoordinator {
       routeVersion: live.routeVersion,
       ...(live.accountId === undefined ? {} : { accountId: live.accountId }),
       updatedAt: Date.now(),
-      ...(live.lastContextTokens !== undefined && live.lastContextTokens > 0
-        ? { lastContextTokens: live.lastContextTokens }
-        : {}),
       ...(live.turnMessageIds ? { turnMessageIds: { ...live.turnMessageIds } } : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
       inFlight: true,
@@ -1029,9 +1000,6 @@ export class SessionCoordinator {
       routeVersion: live.routeVersion,
       ...(live.accountId === undefined ? {} : { accountId: live.accountId }),
       updatedAt: Date.now(),
-      ...(live.lastContextTokens !== undefined && live.lastContextTokens > 0
-        ? { lastContextTokens: live.lastContextTokens }
-        : {}),
       ...(live.turnMessageIds ? { turnMessageIds: { ...live.turnMessageIds } } : {}),
       ...(live.cancelled === true ? { cancelled: true } : {}),
     }

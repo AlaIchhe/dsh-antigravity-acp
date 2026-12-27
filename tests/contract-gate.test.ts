@@ -19,7 +19,6 @@ import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subpr
 import { afterEach, describe, expect, it } from 'vitest'
 import { createAgyAuthDriver } from '../src/accounts/agy-auth-driver.js'
 import { emailFromAgyLog, isolationArgsForAccount } from '../src/accounts/isolation.js'
-import { buildOtelSubprocessEnv, parseOtlpTracesPayload } from '../src/bridge/otel-receiver.js'
 import { MCP_TOOL_ALWAYS_LOAD_META } from '../src/bridge/tool-router-plan.js'
 import { isRecord } from '../src/core/guards.js'
 import { AGY_CLIENT_CAPABILITIES } from '../src/protocol/acp-types.js'
@@ -210,11 +209,10 @@ describe('真实契约机械门禁（Contract Gate）', () => {
   })
 
   describe('门禁 C：生产代码设置的全部 AGY_* / ANTIGRAVITY_* 环境变量必须真实存在于二进制', () => {
-    it('buildSubprocessEnv（系统账号 + 隔离账号 + OTel + autoCompact）与 buildOtelSubprocessEnv 零假键', () => {
+    it('buildSubprocessEnv（系统账号 + 隔离账号 + autoCompact）零假键且不启用遥测', () => {
       const systemEnv = buildSubprocessEnv({
         disableAutoUpdate: true,
         autoCompactOverride: DEFAULT_ACP_AUTO_COMPACT_OVERRIDE,
-        otel: { endpoint: 'http://127.0.0.1:4318', token: 'tok' },
       })
       const isolatedEnv = buildSubprocessEnv({
         // 只核验插件主动构造的键；宿主动态覆盖的删除墓碑由 gateway-env 单测覆盖。
@@ -223,15 +221,17 @@ describe('真实契约机械门禁（Contract Gate）', () => {
         forceFileTokenStorage: true,
         disableAutoUpdate: true,
         autoCompactOverride: DEFAULT_ACP_AUTO_COMPACT_OVERRIDE,
-        otel: { endpoint: 'http://127.0.0.1:4318', token: 'tok' },
       })
       const directIsolated = isolatedHomeEnv('/tmp/isolated-home')
-      const directOtel = buildOtelSubprocessEnv({ endpoint: 'http://127.0.0.1:4318', token: 'tok' })
 
       assertValidAgyEnvKeys(systemEnv, snapshot)
       assertValidAgyEnvKeys(isolatedEnv, snapshot)
       assertValidAgyEnvKeys(directIsolated, snapshot)
-      assertValidAgyEnvKeys(directOtel, snapshot)
+      for (const env of [systemEnv, isolatedEnv]) {
+        expect(
+          Object.entries(env).filter(([key, value]) => key.startsWith('ANTIGRAVITY_OTEL_') && value !== undefined),
+        ).toEqual([])
+      }
     })
   })
 
@@ -359,7 +359,7 @@ describe('真实契约机械门禁（Contract Gate）', () => {
       expect(folded[0]?.tiers).toContain(String(data.effort))
     })
 
-    it('parseOtlpTracesPayload 仅依赖真实二进制证实的 OTel 属性键', () => {
+    it('历史 OTLP 对照样本只包含真实二进制证实的属性键', () => {
       const otlpPayload = createStrictOtlpUsagePayload(snapshot, [
         {
           startTimeUnixNano: '1796710000000000000',
@@ -377,20 +377,9 @@ describe('真实契约机械门禁（Contract Gate）', () => {
           ],
         },
       ])
-      expect(parseOtlpTracesPayload(otlpPayload)).toEqual([
-        {
-          sessionId: 'sess-real-1',
-          executionId: 'exec-real-1',
-          generatorIndex: 0,
-          responseId: 'resp-real-1',
-          inputTokens: 1024,
-          cacheReadTokens: 512,
-          cacheWriteTokens: 64,
-          outputTokens: 256,
-          reasoningTokens: 128,
-          startTimeMs: 1_796_710_000_000,
-        },
-      ])
+      const attributes = otlpPayload.resourceSpans[0]!.scopeSpans[0]!.spans[0]!.attributes
+      const event = attributes.find(({ key }) => key === 'event.name')
+      expect(snapshot.otelAttributesVerifiedInBinary).toContain(event?.value.stringValue)
     })
 
     it('ACP initialize / session _meta / AutoReview / MCP alwaysLoad 与真实快照和二进制对齐', () => {
@@ -402,6 +391,7 @@ describe('真实契约机械门禁（Contract Gate）', () => {
       expect(init.protocolVersion).toBe(1)
       expect(metaAgy.tier).toBe(true)
       expect(metaAgy.autoReview).toBe(true)
+      expect(tokens.has('turnUsage')).toBe(true)
       expect(metaAgy.turnUsage).toBe(true)
       expect(isRecord(metaAgy.systemPrompt) && metaAgy.systemPrompt.append).toBe(true)
 
