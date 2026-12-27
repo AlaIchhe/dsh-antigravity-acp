@@ -16,7 +16,7 @@
   <a href="https://www.npmjs.com/package/dsh-bundle-antigravity-acp"><img alt="npm version" src="https://img.shields.io/npm/v/dsh-bundle-antigravity-acp?color=427ded"></a>
   <a href="https://www.npmjs.com/package/dsh-bundle-antigravity-acp"><img alt="npm downloads" src="https://img.shields.io/npm/dm/dsh-bundle-antigravity-acp?color=2f9e44"></a>
   <a href="https://github.com/AlaIchhe/dsh-antigravity-acp/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/AlaIchhe/dsh-antigravity-acp/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="#compatibility"><img alt="DSH 0.3.x | 0.4.x" src="https://img.shields.io/badge/DSH-0.3.x%20%7C%200.4.x-318ccf"></a>
+  <a href="#compatibility"><img alt="DSH ^0.4.0-rc.1" src="https://img.shields.io/badge/DSH-%5E0.4.0--rc.1-318ccf"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-7461d5"></a>
 </p>
 
@@ -39,7 +39,7 @@
 - **Shared per-account processes & session continuity**: Concurrent conversations share a single long-lived `agy` process per account with idle recycling, cross-restart `session/resume`, sub-session `session/fork`, and budget-aware cold replay for long tool histories.
 - **Isolated multi-account management & live quota views**: Every account runs in its own isolated directory managed from Settings—supporting Google OAuth sign-in (including headless callback paste), Refresh Token import, Enterprise LLM Gateway import (one-click import & optional auto/manual sync from host `~/.gemini/config/config.json` such as `cc-switch`, or manual form/JSON paste), and one-click CLI installation on Linux, macOS, and Windows. Quota views use SWR caching plus real-time event streaming so UI updates stay fast and proxy-safe.
 - **Native thought levels & multimodal support**: Exposes each model's declared `thought_level` options directly in DSH's reasoning menu, supports image attachments, and offers opt-in Nano Banana image generation behind strict path guards.
-- **Contract-tested against real `agy` releases**: Verified with SHA-256 contract snapshots, live zero-token binary checks, and 370+ automated unit/UI tests across DSH `0.3.x` and `0.4.x`.
+- **Contract-tested against real `agy` releases**: SHA-256 contract snapshots, live zero-token binary checks, and automated unit/UI tests.
 
 ## Quick Start
 
@@ -47,10 +47,11 @@
 
 | Plugin | DeepSeek Harness | Recommendation |
 | --- | --- | --- |
-| **2.x** | `>=0.3.0-rc.1 <0.5.0-0` | Supports both DSH `0.3.x` and `0.4.x` (including `0.4.0-alpha.2`) |
-| **1.3.23** | `0.2.x` | Stay on `1.3.23` until upgrading DSH to `0.3.x+` |
+| **3.x** | `^0.4.0-rc.1` | Upgrade DSH first. Keep your existing accounts and settings. |
+| **2.7.1** | `0.3.x` or `0.4.0-alpha` | Pin `dsh-bundle-antigravity-acp@2.7.1` until you upgrade DSH. |
+| **1.3.23** | `0.2.x` | Stay on `1.3.23` until upgrading DSH. |
 
-Requirements for `2.x`:
+Requirements for `3.x`:
 - Node.js `^24.22.3` or `>=26.13.1`
 - A Google account with access to Antigravity, or an Enterprise LLM Gateway configuration (`~/.gemini/config/config.json`)
 - Official `agy` CLI `1.5.32+` recommended (verified through `1.6.4`; minimum supported `1.5.28`; `1.5.32+` enables `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` for expanded context windows). Don't have `agy` installed yet? You can install it directly from the plugin settings page.

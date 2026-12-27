@@ -2,11 +2,12 @@
 
 ## Supported Versions
 
-Only the latest `2.x` release line (targeting DeepSeek Harness `0.3.x` / `0.4.x`) receives active security fixes.
+Active fixes target the latest published major release. The 3.x line requires DeepSeek Harness `^0.4.0-rc.1`.
 
 | Version | Supported |
 | --- | --- |
-| `2.x` (latest) | Yes |
+| `3.x` | Development; active once released |
+| `2.x` | Until 3.0.0 is released |
 | `1.3.x` (DSH 0.2.x legacy) | Security fixes only on critical issues, best-effort |
 | `< 1.3` | No |
 
