@@ -3,9 +3,9 @@
  *
  * 验证：
  * 1. `dist/client.js` 注册到 `window.__ModuleLoader__.load`，不含任何 Node 原生模块导入；
- * 2. 客户端导出严格符合 DSH Typert Gateway 的 13 个方法 arity 与深层严格 codec 契约；
- * 3. `dsh-provider-ui@1.5.0` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
- *    严格校验 DSH 0.3.0/0.4.0 `slots.register(options, component)` 签名）
+ * 2. 客户端导出严格符合 DSH Typert Gateway 的 16 个方法 arity 与深层严格 codec 契约；
+ * 3. `dsh-provider-ui@2` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
+ *    严格校验 DSH RC `slots.register(options, component)` 签名）
  *    与 `conversation.input.right` 额度药丸自动桥接 `UiProvider`（portal/viewport/theme selector/mobile）及 DSH 0.4.0 `pluginNavigation`；
  * 4. 客户端 `$mount` 遇 HMR `already registered` 冲突自动退避重试，遇致命错误不崩溃。
  */
@@ -14,11 +14,12 @@ import { builtinModules } from 'node:module'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { Context } from '@deepseek-ai/cordis'
 import React from 'react'
 import * as ReactJsxRuntime from 'react/jsx-runtime'
 import * as ReactDOM from 'react-dom'
 import * as ReactDOMClient from 'react-dom/client'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   PACKAGE_NAME,
@@ -110,6 +111,7 @@ function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code
     queueMicrotask,
     URL,
     Promise,
+    AbortController,
   }
   vm.runInNewContext(code, sandbox, { filename: BUNDLE_PATH })
   if (!factory) throw new Error('dist/client.js did not invoke window.__ModuleLoader__.load')
@@ -125,14 +127,13 @@ function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code
   return { id: loadedId, plugin: factory(requireShim) as LoadedClientPlugin, code }
 }
 
-describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => {
+describe('dist/client.js bundle contract & dsh-provider-ui v2 smoke', () => {
   it('registers under package name, forbids Node builtins, and declares valid DSH client inject list', () => {
     const { id, plugin, code } = loadBuiltClientPlugin()
     expect(id).toBe(PACKAGE_NAME)
     expect(plugin.name).toBe(PACKAGE_NAME)
-    expect(plugin.inject).toEqual(['slots', 'remote', 'theme', 'uiResponsive'])
+    expect(plugin.inject).toEqual(['slots', 'remote', 'remote:settings', 'theme', 'uiResponsive', 'locale'])
     expect(plugin.inject).not.toContain('remote.settings')
-    expect(plugin.inject).not.toContain('remote:settings')
     expect(plugin.inject).not.toContain('remote:antigravity')
     expect(plugin.inject).not.toContain('remote.antigravity')
     expect(code.trimEnd().endsWith('//# sourceMappingURL=client.js.map')).toBe(true)
@@ -143,6 +144,56 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
     for (const match of code.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)) {
       expect(builtins.has(match[1] ?? '')).toBe(false)
     }
+  })
+
+  it('binds UI to the real Cordis namespace lifetime without re-mounting the gateway', async () => {
+    const { plugin } = loadBuiltClientPlugin()
+    const root = new Context()
+    const slots = new Set<object>()
+    const unmount = vi.fn()
+    const mount = vi.fn(async () => unmount)
+    const streams: AbortSignal[] = []
+    const face = {
+      async *watchEvents(signal: AbortSignal) {
+        streams.push(signal)
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }
+    try {
+      root.provide('slots', {
+        register(entry: object) {
+          slots.add(entry)
+          return () => {
+            slots.delete(entry)
+          }
+        },
+        inject(_name: string, apply: () => () => void) {
+          return apply()
+        },
+      })
+      root.provide('remote', { $mount: mount, settings: {} })
+      for (const key of ['theme', 'uiResponsive', 'locale', 'modelDirectories', 'remote:settings'])
+        root.provide(key, {})
+      await root.plugin(plugin)
+      await vi.waitFor(() => expect(mount).toHaveBeenCalledOnce())
+      expect(slots.size).toBe(0)
+      for (let cycle = 1; cycle <= 2; cycle++) {
+        const release = root.provide('remote:antigravity', face)
+        await vi.waitFor(() => {
+          expect(slots.size).toBe(6)
+          expect(streams).toHaveLength(cycle)
+        })
+        await release()
+        await vi.waitFor(() => {
+          expect(slots.size).toBe(0)
+          expect(streams.at(-1)?.aborted).toBe(true)
+        })
+      }
+      expect(mount).toHaveBeenCalledOnce()
+    } finally {
+      await root.fiber.dispose()
+    }
+    expect(unmount).toHaveBeenCalledOnce()
   })
 
   it('mounts all 16 strict Typert descriptors, registers dual-seat settings & composer slots, and renders in happy-dom', async () => {
@@ -189,22 +240,9 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
     }
 
     let openedBundle: string | null = null
-    let exposePluginNavigation = false
-    const serviceListeners = new Set<(name: unknown) => void>()
-    const emitService = (name: string) => {
-      for (const listener of serviceListeners) listener(name)
-    }
+    const services = new Map<string, unknown>()
+    const subscriptions = new Map<string, () => unknown>()
     const ctx = {
-      on(event: string, listener: (...args: unknown[]) => void) {
-        if (event === 'internal/service') {
-          const wrapped = (name: unknown) => listener(name)
-          serviceListeners.add(wrapped)
-          return () => {
-            serviceListeners.delete(wrapped)
-          }
-        }
-        return () => undefined
-      },
       slots: {
         register(options: Record<string, unknown>, component: React.ComponentType<Record<string, unknown>>) {
           expect(typeof options).toBe('object')
@@ -235,32 +273,17 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
           return () => undefined
         },
         $on: () => () => undefined,
-        get settings(): never {
-          throw new Error('cannot get property "remote:settings" without inject')
+        settings: {
+          describe: async () => ({
+            writable: true,
+            namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 1, value: { showComposerQuota: true } }],
+          }),
+          mutate: async () => ({ ok: true }),
         },
       },
       get(name: string) {
         if (name === 'remote:antigravity') return remoteFace
-        if (name === 'pluginNavigation' && exposePluginNavigation) {
-          return {
-            openBundle(pkg: string) {
-              openedBundle = pkg
-            },
-            openItem: () => undefined,
-            openList: () => undefined,
-            openSection: () => undefined,
-          }
-        }
-        if (name === 'remote:settings') {
-          return {
-            describe: async () => ({
-              writable: true,
-              namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 1, value: { showComposerQuota: true } }],
-            }),
-            mutate: async () => ({ ok: true }),
-          }
-        }
-        return undefined
+        return services.get(name)
       },
       effect(fn: () => (() => void | Promise<void>) | void) {
         const cleanup = fn()
@@ -268,6 +291,10 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
       },
       inject(deps: readonly string[], fn: (scope: unknown) => unknown) {
         injectedDeps.push([...deps])
+        if (deps.length === 1) {
+          subscriptions.set(deps[0]!, () => fn(ctx))
+          return { dispose: () => subscriptions.delete(deps[0]!) }
+        }
         const cleanup = fn(ctx)
         return {
           dispose: () => {
@@ -280,6 +307,8 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
     plugin.apply(ctx)
     await new Promise((r) => setTimeout(r, 30))
 
+    expect(slots).toHaveLength(0)
+    subscriptions.get('remote:antigravity')!()
     expect(mountedSpec?.package).toBe(PACKAGE_NAME)
     expect(mountedSpec?.descriptors).toHaveLength(ANTIGRAVITY_REMOTE_INVOCATIONS.length)
     expect(injectedDeps).toContainEqual(['slots', 'theme', 'uiResponsive'])
@@ -361,10 +390,10 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
       expect(mounted.container.textContent).toContain('75%')
       expect(mounted.container.textContent).toContain('alice@example.com')
       expect(mounted.container.querySelector('svg')).not.toBeNull()
-      // ComposerQuotaPill 1.1.2+ renders inline mini quota bars inside the pill trigger
+      // ComposerQuotaPill renders inline mini quota bars inside the pill trigger
       const miniBars = mounted.container.querySelectorAll('.antigravity-usage-pill .dp2-quota-mini-bar')
       expect(miniBars).toHaveLength(1)
-      // ComposerQuotaPill 1.2.0+ uses showClose={false} + refreshPlacement="header" (subtle header refresh, no footer without pluginNavigation)
+      // ComposerQuotaPill uses showClose={false} + refreshPlacement="header" (subtle header refresh, no footer without pluginNavigation)
       const pillBtn = mounted.container.querySelector<HTMLButtonElement>('.antigravity-usage-pill')
       expect(pillBtn).not.toBeNull()
       await clickElement(pillBtn)
@@ -374,11 +403,15 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
       expect(
         document.querySelector('.dp2-popover .dp2-overlay-actions .dp2-button')?.getAttribute('data-variant'),
       ).toBe('subtle')
-      // When DSH 0.4.0 pluginNavigation arrives asynchronously via Cordis internal/service (no parent rerender),
-      // popover footer reactively exposes Settings shortcut calling openBundle(PACKAGE_NAME)
-      exposePluginNavigation = true
+      // Cordis activates and withdraws plugin navigation when the peer permissions change.
+      const effectIndex = effects.length
+      services.set('pluginNavigation', {
+        openBundle(pkg: string) {
+          openedBundle = pkg
+        },
+      })
       await React.act(async () => {
-        emitService('pluginNavigation')
+        subscriptions.get('pluginNavigation')!()
       })
       await mounted.flush(20)
       const settingsShortcut = document.querySelector<HTMLButtonElement>('.dp2-popover .dp2-quota-settings-btn')
@@ -387,9 +420,9 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
       await mounted.flush(20)
       expect(openedBundle).toBe(PACKAGE_NAME)
       // When pluginNavigation is later disposed, shortcut disappears reactively
-      exposePluginNavigation = false
+      services.delete('pluginNavigation')
       await React.act(async () => {
-        emitService('pluginNavigation')
+        await effects.splice(effectIndex, 1)[0]!()
       })
       await clickElement(pillBtn)
       await mounted.flush(20)
@@ -406,7 +439,7 @@ describe('dist/client.js bundle contract & dsh-provider-ui v1.5.0 smoke', () => 
       await clickElement(menuOptionBtn)
       expect(openedPane).toEqual({ key: 'antigravity-account-quota', title: 'Antigravity 账号与额度' })
       expect(mounted.container.querySelector('.antigravity-model-menu-pane')).not.toBeNull()
-      // SettingsPage 1.1.x+ uses <div role="heading" aria-level="2"> instead of <h2>
+      // SettingsPage uses <div role="heading" aria-level="2"> instead of <h2>
       expect(mounted.container.querySelector('[role="heading"][aria-level="2"]')).not.toBeNull()
       expect(mounted.container.querySelector('[data-variant="embedded"]')).not.toBeNull()
     } finally {
