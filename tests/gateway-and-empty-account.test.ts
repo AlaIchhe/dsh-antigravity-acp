@@ -488,7 +488,7 @@ describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-acco
       loadCliModels: async () => [{ id: 'gemini-4-helium', name: 'Gemini 4 Helium' }],
     })
     let hasAccount = false
-    const beforeListModels = vi.fn(async () => undefined)
+    const beforeResolveAccount = vi.fn(async () => undefined)
     const adapter = new AntigravityAcpAdapter({
       catalog,
       getLink: async () => {
@@ -496,7 +496,7 @@ describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-acco
       },
       recycleLink: async () => undefined,
       resolveAccount: () => (hasAccount ? { id: 'acc-1', authKind: 'gateway' } : undefined),
-      beforeListModels,
+      beforeResolveAccount,
       readSettings: () => ({}),
     })
 
@@ -504,7 +504,7 @@ describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-acco
       name: LlmError.name,
       code: AGY_ADAPTER_ERROR.NO_ACCOUNT,
     })
-    expect(beforeListModels).toHaveBeenCalledTimes(1)
+    expect(beforeResolveAccount).toHaveBeenCalledTimes(1)
 
     hasAccount = true
     const models = await adapter.listModels('antigravity-acp')
@@ -624,6 +624,8 @@ describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-acco
         subscribeAccountChanged: () => () => undefined,
         subscribeHostEvents: () => () => undefined,
         startEventStream: () => () => undefined,
+        isEventStreamConnected: () => false,
+        subscribeStreamReconnected: () => () => undefined,
         getComposerQuotaVisible: () => true,
         setComposerQuotaVisible: () => undefined,
         subscribeComposerQuotaVisible: () => () => undefined,

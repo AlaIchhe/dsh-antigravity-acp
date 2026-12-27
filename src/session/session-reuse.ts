@@ -19,6 +19,7 @@ import {
   isDirectUserRequest,
   isTurnDriverRequest,
   lastAssistantFromOtherProvider,
+  messageContextForm,
 } from './transcript.js'
 
 export const ROUTE_FINGERPRINT_VERSION = 3
@@ -27,18 +28,7 @@ export const ROUTE_FINGERPRINT_VERSION = 3
 export const DSH_TOOL_RESULT_PRUNE_MARKER = '\n\n[... tool result middle pruned ...]\n\n'
 
 export function messageId(message: RequestMessage): string {
-  const id = (message as { readonly id?: unknown }).id
-  return typeof id === 'string' ? id : ''
-}
-
-export function messageSourceKind(message: RequestMessage): string | undefined {
-  const source = (message as { readonly source?: { readonly kind?: unknown } }).source
-  return source && typeof source.kind === 'string' ? source.kind : undefined
-}
-
-export function messageSourceForm(message: RequestMessage): string | undefined {
-  const source = (message as { readonly source?: { readonly form?: unknown } }).source
-  return source && typeof source.form === 'string' ? source.form : undefined
+  return message.id ?? ''
 }
 
 /**
@@ -62,7 +52,7 @@ export function isRetirableInjectedMessage(message: RequestMessage): boolean {
   if (message.role === 'developer') return true
   if (message.role !== 'user') return false
   if (isTurnDriverRequest(message)) return false
-  const form = messageSourceForm(message)
+  const form = messageContextForm(message)
   return form !== undefined && RETIRABLE_USER_CONTEXT_FORMS.has(form)
 }
 
@@ -165,9 +155,7 @@ export function hasCompactionCheckpoint(messages: readonly RequestMessage[]): bo
 
 function stripImageOffloadedBlock(block: ContentBlock): unknown {
   if (block.type !== 'image') return block
-  const record = block as unknown as Record<string, unknown>
-  if (!('offloaded' in record)) return block
-  const { offloaded: _ignored, ...rest } = record
+  const { offloaded: _ignored, ...rest } = block
   return rest
 }
 
@@ -178,9 +166,7 @@ function stripImageOffloadedContent(content: readonly ContentBlock[]): unknown[]
 function contentBlockMatchesWithOffload(original: ContentBlock, candidate: ContentBlock): boolean {
   if (stableJson(original) === stableJson(candidate)) return true
   if (original.type !== 'image' || candidate.type !== 'image') return false
-  const origOffloaded = (original as { readonly offloaded?: unknown }).offloaded === true
-  const candOffloaded = (candidate as { readonly offloaded?: unknown }).offloaded === true
-  if (!candOffloaded || origOffloaded) return false
+  if (!candidate.offloaded || original.offloaded) return false
   return stableJson(stripImageOffloadedBlock(original)) === stableJson(stripImageOffloadedBlock(candidate))
 }
 
@@ -189,9 +175,7 @@ function hasPrunedToolText(content: readonly ContentBlock[]): boolean {
 }
 
 function hasOffloadedImageBlock(content: readonly ContentBlock[]): boolean {
-  return content.some(
-    (block) => block.type === 'image' && (block as { readonly offloaded?: unknown }).offloaded === true,
-  )
+  return content.some((block) => block.type === 'image' && block.offloaded === true)
 }
 
 /**

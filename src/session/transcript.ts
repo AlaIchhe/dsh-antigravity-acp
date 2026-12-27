@@ -3,9 +3,8 @@
  * 消息编码、图像读取与工具回包渲染已拆分至 `./prompt-blocks.ts` 并在此统一重导出。
  */
 import type { ContentBlock } from '@agentclientprotocol/sdk'
-import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { AssistantMessage, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
-import { isRecord } from '../core/guards.js'
 import { appendMessageContent, encodeMessage, type ImageContentOptions, textBlock, utf8Bytes } from './prompt-blocks.js'
 
 export {
@@ -81,33 +80,22 @@ export const CURRENT_REQUEST_NOTICE_TEXT = [
   '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
 ].join('\n')
 
-function messageSource(message: RequestMessage): Record<string, unknown> | undefined {
-  const raw = (message as { readonly source?: unknown }).source
-  return isRecord(raw) ? raw : undefined
-}
-
 /** 真实请求（含 `/goal` 自动续轮与定时/IM/Webhook 请求）开启新轮次；宿主上下文通知不改变当前请求归属。 */
 export function isDirectUserRequest(message: RequestMessage): boolean {
   if (message.role !== 'user') return false
-  const rawSource = (message as { readonly source?: unknown }).source
-  if (rawSource === undefined) return true
-  if (!isRecord(rawSource)) return false
-  return typeof rawSource.kind === 'string' && DIRECT_REQUEST_SOURCE_KINDS.has(rawSource.kind)
+  return message.source === undefined || DIRECT_REQUEST_SOURCE_KINDS.has(message.source.kind)
 }
 
 /** 判断用户侧消息是否为子智能体/团队中继驱动源。 */
 export function isTurnDriverRequest(message: RequestMessage): boolean {
   if (isDirectUserRequest(message)) return true
   if (message.role !== 'user') return false
-  const rawSource = (message as { readonly source?: unknown }).source
-  if (!isRecord(rawSource)) return false
-  return typeof rawSource.kind === 'string' && AGENT_RELAY_SOURCE_KINDS.has(rawSource.kind)
+  return message.source !== undefined && AGENT_RELAY_SOURCE_KINDS.has(message.source.kind)
 }
 
 /** 判断消息是否为宿主 `/compact` 或 `dsh-live-compact` 产出的压缩检查点（`compact-checkpoint` / `spine-checkpoint` / `spine-fold`）。 */
 export function isCompactionCheckpointMessage(message: RequestMessage): boolean {
-  const src = messageSource(message)
-  return typeof src?.kind === 'string' && COMPACTION_CHECKPOINT_SOURCE_KINDS.has(src.kind)
+  return message.source !== undefined && COMPACTION_CHECKPOINT_SOURCE_KINDS.has(message.source.kind)
 }
 
 export function hasPriorConversation(messages: readonly RequestMessage[]): boolean {
@@ -126,8 +114,7 @@ export function hasPriorProviderConversation(messages: readonly RequestMessage[]
   for (const message of messages) {
     if (message.role !== 'assistant') continue
     hasAssistant = true
-    const src = messageSource(message)
-    if (typeof src?.provider !== 'string' || src.provider === '' || src.provider === provider) {
+    if (!message.source?.provider || message.source.provider === provider) {
       return true
     }
   }
@@ -144,8 +131,7 @@ export function lastAssistantFromOtherProvider(messages: readonly RequestMessage
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (message?.role !== 'assistant') continue
-    const src = messageSource(message)
-    return typeof src?.provider === 'string' && src.provider !== '' && src.provider !== provider
+    return Boolean(message.source?.provider && message.source.provider !== provider)
   }
   return false
 }
@@ -209,7 +195,7 @@ export const FULL_PROMPT_BYTE_BUDGET = 140_000
 
 const SDK_JSDOC_LINE_RE = /^([ \t]*)\/\*\*([\s\S]*?)\*\/[ \t]*\r?\n?/gm
 const STANDALONE_FENCE_CLOSE_RE = /^```[ \t]*$/m
-const V04_PTC_TOOL_HEADING_RE = /^Available `run_code` tool `[^\n]+`:[ \t]*$/gm
+const PTC_TOOL_HEADING_RE = /^Available `run_code` tool `[^\n]+`:[ \t]*$/gm
 
 function clipSingleLineSummary(raw: string, maxChars = 100): string {
   const clean = raw
@@ -228,46 +214,16 @@ function findStandaloneClosingFence(text: string, fromIndex: number): number {
 }
 
 /**
- * 压缩 DSH 0.3.x PTC 模式注入在 `system` 消息里的 `ToolArgsMap` / `ToolOutputMap` 独立行 JSDoc 注释：
- * - `summary`：保留 `ToolArgsMap` 顶层工具注释的单行摘要（≤100 字符），移除参数注释与 `ToolOutputMap` 注释；
- * - `strip`：移除两段 SDK 接口内的全部独立行 JSDoc 注释。
- */
-function compactLegacyPtcSdkInterfaces(text: string, mode: 'summary' | 'strip'): string {
-  const argsStart = text.indexOf('interface ToolArgsMap {')
-  if (argsStart < 0) return text
-  const outStart = text.indexOf('interface ToolOutputMap {', argsStart)
-  const searchFrom = outStart >= 0 ? outStart : argsStart
-  const end = findStandaloneClosingFence(text, searchFrom)
-  const rewriteSection = (section: string, keepTopLevel: boolean): string =>
-    section.replace(SDK_JSDOC_LINE_RE, (_match, indent: string, body: string) => {
-      if (mode !== 'summary' || !keepTopLevel || indent.length > 2) return ''
-      const clipped = clipSingleLineSummary(body)
-      return clipped ? `${indent}/** ${clipped} */\n` : ''
-    })
-  const head = text.slice(0, argsStart)
-  const tail = text.slice(end)
-  if (outStart >= 0 && outStart < end) {
-    return (
-      head +
-      rewriteSection(text.slice(argsStart, outStart), true) +
-      rewriteSection(text.slice(outStart, end), false) +
-      tail
-    )
-  }
-  return head + rewriteSection(text.slice(argsStart, end), true) + tail
-}
-
-/**
- * 压缩 DSH 0.4.x PTC 模式逐工具渲染的 `Available \`run_code\` tool \`<name>\`:` 分节：
+ * 压缩 DSH PTC 模式逐工具渲染的 `Available \`run_code\` tool \`<name>\`:` 分节：
  * - `summary`：保留标题行、工具描述的单行摘要（≤100 字符）与完整 TS 签名，移除代码块内全部独立行 JSDoc；
  * - `strip`：移除标题与代码块之间的描述段以及代码块内全部独立行 JSDoc，完整保留标题与 TS 签名。
  */
-function compactV04PtcToolSections(text: string, mode: 'summary' | 'strip'): string {
+function compactPtcToolSections(text: string, mode: 'summary' | 'strip'): string {
   if (!text.includes('Available `run_code` tool `')) return text
-  V04_PTC_TOOL_HEADING_RE.lastIndex = 0
+  PTC_TOOL_HEADING_RE.lastIndex = 0
   const chunks: string[] = []
   let cursor = 0
-  for (let match = V04_PTC_TOOL_HEADING_RE.exec(text); match !== null; match = V04_PTC_TOOL_HEADING_RE.exec(text)) {
+  for (let match = PTC_TOOL_HEADING_RE.exec(text); match !== null; match = PTC_TOOL_HEADING_RE.exec(text)) {
     const headingStart = match.index
     if (headingStart < cursor) continue
     const headingEnd = headingStart + match[0].length
@@ -293,20 +249,11 @@ function compactV04PtcToolSections(text: string, mode: 'summary' | 'strip'): str
 
     chunks.push(text.slice(cursor, headingEnd), descPart, '\n```ts\n', compactedCode)
     cursor = codeEnd
-    V04_PTC_TOOL_HEADING_RE.lastIndex = codeEnd
+    PTC_TOOL_HEADING_RE.lastIndex = codeEnd
   }
   if (chunks.length === 0) return text
   chunks.push(text.slice(cursor))
   return chunks.join('')
-}
-
-/**
- * 仅压缩 PTC 模式注入在 `system` 消息里的 SDK 注释/描述（同时兼容 DSH 0.3.x 与 0.4.x 渲染格式）。
- * 不改动任何工具名、参数名、类型、枚举、可选标记或非 SDK 指令正文。
- */
-function compactSdkJsDocs(text: string, mode: 'summary' | 'strip'): string {
-  const afterLegacy = compactLegacyPtcSdkInterfaces(text, mode)
-  return compactV04PtcToolSections(afterLegacy, mode)
 }
 
 export type SystemBudgetCompactionMode = 'summary' | 'strip'
@@ -340,7 +287,7 @@ function compactSystemMessagesForBudget(
       let changed = false
       const content = message.content.map((block) => {
         if (block.type !== 'text') return block
-        const compacted = compactSdkJsDocs(block.text, mode)
+        const compacted = compactPtcToolSections(block.text, mode)
         if (compacted !== block.text) {
           changed = true
           return { ...block, text: compacted }
@@ -457,9 +404,9 @@ function elidedToolMessage(message: RequestMessage, originalBytes: number): Requ
 /** 遵循 DSH `ContextForm` 契约：规则/记忆召回/目录/中继绝不当作可丢弃的瞬态通知省略。 */
 const PROTECTED_CONTEXT_FORMS = new Set(['instructions', 'recall', 'catalog', 'relay'])
 
-function messageContextForm(message: RequestMessage): string | undefined {
-  const src = messageSource(message)
-  return typeof src?.form === 'string' ? src.form : undefined
+export function messageContextForm(message: RequestMessage): string | undefined {
+  const src = message.source
+  return src && 'form' in src && typeof src.form === 'string' ? src.form : undefined
 }
 
 function hasProtectedDeveloperBlocks(message: RequestMessage): boolean {
@@ -494,48 +441,31 @@ type AssistantElisionTarget = 'reasoning' | 'tool-args'
 
 /**
  * 按单块级严格长度门控压缩助手消息内部细节（仅当替换后单块严格变短时才替换，绝不误抹短参数）：
- * - `reasoning`：压缩 `@deepseek-ai/dsh-llm` 的 `reasoning` 块（兼防御性兼容 `thinking`）；
+ * - `reasoning`：压缩 `@deepseek-ai/dsh-llm` 的 `reasoning` 块；
  * - `tool-args`：压缩较长的 `tool-call.arguments`（如整段 `run_code` 源码），保留 `id`、`name` 与可见回复正文。
  */
-function elideAssistantDetails(message: RequestMessage, target: AssistantElisionTarget): RequestMessage {
+function elideAssistantDetails(message: AssistantMessage, target: AssistantElisionTarget): AssistantMessage {
   let changed = false
   const content = message.content.map((block) => {
-    const raw = block as unknown as { type?: unknown; text?: unknown; arguments?: unknown }
-    if (
-      target === 'reasoning' &&
-      (raw.type === 'reasoning' || raw.type === 'thinking') &&
-      typeof raw.text === 'string' &&
-      raw.text.length > 0
-    ) {
-      const originalBytes = utf8Bytes(raw.text)
+    if (target === 'reasoning' && block.type === 'reasoning' && block.text.length > 0) {
+      const originalBytes = utf8Bytes(block.text)
       const replacement = `[较早推理已省略（原约 ${originalBytes} 字节）]`
       if (utf8Bytes(replacement) >= originalBytes) return block
       changed = true
-      return {
-        ...(block as unknown as Record<string, unknown>),
-        text: replacement,
-      } as unknown as RequestMessage['content'][number]
+      return { ...block, text: replacement }
     }
-    if (
-      target === 'tool-args' &&
-      raw.type === 'tool-call' &&
-      typeof raw.arguments === 'string' &&
-      raw.arguments.length > 0
-    ) {
-      const originalBytes = utf8Bytes(raw.arguments)
+    if (target === 'tool-args' && block.type === 'tool-call' && block.arguments.length > 0) {
+      const originalBytes = utf8Bytes(block.arguments)
       const replacement = JSON.stringify({
         _dshElided: `较早工具调用参数已省略（原约 ${originalBytes} 字节）`,
       })
       if (utf8Bytes(replacement) >= originalBytes) return block
       changed = true
-      return {
-        ...(block as unknown as Record<string, unknown>),
-        arguments: replacement,
-      } as unknown as RequestMessage['content'][number]
+      return { ...block, arguments: replacement }
     }
     return block
   })
-  return changed ? ({ ...message, content } as RequestMessage) : message
+  return changed ? { ...message, content } : message
 }
 
 function droppedMarker(count: number): RequestMessage {
@@ -547,7 +477,7 @@ function droppedMarker(count: number): RequestMessage {
         text: `[DSH 冷重放字节预算：此处已省略 ${count} 条更早的对话消息，仅保留系统约束、近期对话与当前请求。]`,
       },
     ],
-  } as unknown as RequestMessage
+  }
 }
 
 /**

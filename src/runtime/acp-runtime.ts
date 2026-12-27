@@ -339,11 +339,6 @@ export class AcpRuntimeManager implements AsyncDisposable {
     }
   }
 
-  /** 热修改 `proxyUrl` 后调用（兼容别名，等价于 `retireIfRuntimeConfigChanged`）。 */
-  async retireIfProxyChanged(): Promise<void> {
-    await this.retireIfRuntimeConfigChanged()
-  }
-
   /**
    * 优雅退位指定链路（如检测到常驻 ACP 进程模型目录残缺时）：
    * - 仅当 `link` 仍是当前活跃链路时将其移入 `#retired`，不中断同一进程上其它在途并发对话；

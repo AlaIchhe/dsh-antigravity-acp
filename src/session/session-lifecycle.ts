@@ -91,7 +91,7 @@ export interface OpenedSessionPayload {
 
 export interface SessionLifecycleOptions {
   cwd: string
-  resolveCwd?: (dshSessionId?: string) => string
+  resolveCwd?: (dshSessionId: GenerateOptions['sessionId']) => string
   bridge: McpToolBridge
   catalog: CatalogStore
   coordinator: SessionCoordinator
@@ -154,8 +154,7 @@ export class SessionLifecycleService {
   }
 
   #resolveCwd(sessionId: GenerateOptions['sessionId'] | undefined): string {
-    const id = sessionId === undefined ? undefined : String(sessionId)
-    const resolved = this.#options.resolveCwd?.(id)?.trim()
+    const resolved = this.#options.resolveCwd?.(sessionId)?.trim()
     return resolved && resolved.length > 0 ? resolved : this.#options.cwd
   }
 

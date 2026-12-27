@@ -10,11 +10,14 @@
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-llm'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-subprocess'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
@@ -41,12 +44,6 @@ import type { InstallCliResult } from './shared/rpc-contract.js'
 export { AGY_PROVIDER_ID } from './session/adapter.js'
 export type { AntigravityHostConfig } from './settings.js'
 export { Config } from './settings.js'
-
-declare module '@deepseek-ai/cordis' {
-  interface Events {
-    'loader/volatile-update'(paths: string[][]): void
-  }
-}
 
 export const name = 'llm-antigravity-acp'
 export const inject = ['llm', 'subprocess']
@@ -162,44 +159,14 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)
     },
-    isSeededSession: (dshSessionId) => {
-      const sessions = ctx.get('sessions') as
-        | { get?(id: string): { header?: { isSeeded?: boolean } } | undefined }
-        | undefined
-      return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
-    },
-    resolveParentSessionId: (dshSessionId) => {
-      // DSH 0.3.0 中普通 fork 省略 parentSession（仍保留 isSeeded: true 以走平滑 reset-fresh），
-      // subagent / 侧边会话保留 parentSession，可触发 ACP session/fork 免冷重放。
-      const sessions = ctx.get('sessions') as
-        | { get?(id: string): { header?: { isSeeded?: boolean; parentSession?: string } } | undefined }
-        | undefined
-      const header = sessions?.get?.(dshSessionId)?.header
-      if (header?.isSeeded !== true || !header.parentSession) return undefined
-      return String(header.parentSession)
-    },
+    resolveSessionHeader: (id) => ctx.get('sessions')?.get(id)?.header,
     resolveSessionCwd: (dshSessionId) => {
       // 优先读取 DSH 工作目录服务（涵盖 session.header.cwd 初始值及 enter_worktree 等 workspace-root/change 动态切换），
       // 其次降级读取 session.header.cwd，最后回退 defaultDirectory；不依赖宿主进程 process.cwd()（Issue #29）。
-      try {
-        const sessions = ctx.get('sessions') as
-          | { get?(id: string): { header?: { cwd?: string } } | undefined }
-          | undefined
-        const workingDirectory = ctx.get('workingDirectory') as
-          | { get?(session: unknown): string | undefined; defaultDirectory?: string }
-          | undefined
-        const session = dshSessionId ? sessions?.get?.(dshSessionId) : undefined
-        if (session) {
-          const current = workingDirectory?.get?.(session)
-          if (typeof current === 'string' && current.trim().length > 0) return current.trim()
-          const headerCwd = session.header?.cwd
-          if (typeof headerCwd === 'string' && headerCwd.trim().length > 0) return headerCwd.trim()
-        }
-        const fallback = workingDirectory?.defaultDirectory
-        return typeof fallback === 'string' && fallback.trim().length > 0 ? fallback.trim() : undefined
-      } catch {
-        return undefined
-      }
+      const session = dshSessionId ? ctx.get('sessions')?.get(dshSessionId) : undefined
+      const workingDirectory = ctx.get('workingDirectory')
+      if (session) return workingDirectory?.get(session) ?? session.header.cwd ?? workingDirectory?.defaultDirectory
+      return workingDirectory?.defaultDirectory
     },
     onEphemeralSessionClosed: (ephemeralSessionId, acc) => {
       ephemeralCleaner.enqueue(ephemeralSessionId, acc?.dir)
@@ -340,10 +307,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // 抑制自动表单生成，由自定义客户端卡片接管设置页。
   ctx.inject(['settings'], (settingsCtx) => {
-    const settings = settingsCtx.get('settings') as {
-      configure: (opts: { auto: boolean }, fiber: unknown) => () => void
-    }
-    settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber), 'antigravity-acp: custom settings card')
+    settingsCtx.effect(
+      () => settingsCtx.settings.configure({ auto: false }, ctx.fiber),
+      'antigravity-acp: custom settings card',
+    )
   })
 
   // 卸载清理闭环（逆序释放）。

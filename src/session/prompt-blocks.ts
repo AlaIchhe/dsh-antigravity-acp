@@ -38,9 +38,9 @@ export function textBlock(text: string): ContentBlock {
 }
 
 /**
- * DSH 0.4.0-alpha.2 起 `ImageAttachmentRef.coordinateSpace` 可声明全图逻辑坐标空间。
+ * `ImageAttachmentRef.coordinateSpace` 可声明全图逻辑坐标空间。
  * 当实际发送的图片像素尺寸与逻辑坐标空间不一致时，生成与 `@deepseek-ai/dsh-llm` `requestImageHandleText`
- * 一致的 `<image_resize_notice>` 缩放换算提示；未声明或尺寸相等时返回 `undefined`（保持 0.3.x 行为不变）。
+ * 一致的 `<image_resize_notice>` 缩放换算提示；未声明或尺寸相等时返回 `undefined`。
  */
 export function imageCoordinateResizeNotice(
   ref: Pick<ImageAttachmentRef, 'width' | 'height' | 'coordinateSpace'>,
@@ -78,9 +78,7 @@ export function encodeMessage(message: RequestMessage): string {
     message.content.length > 0 &&
     message.content.every((block) => block.type === 'text')
   ) {
-    const plain = message.content
-      .map((block) => (block as { readonly type: 'text'; readonly text: string }).text)
-      .join('\n\n')
+    const plain = message.content.map((block) => block.text).join('\n\n')
     if (!plain.includes(MESSAGE_CLOSE)) {
       return `${MESSAGE_OPEN_PREFIX}system${MESSAGE_OPEN_SUFFIX}\n${plain}\n${MESSAGE_CLOSE}`
     }

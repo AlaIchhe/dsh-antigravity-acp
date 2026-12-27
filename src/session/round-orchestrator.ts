@@ -11,6 +11,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { appDataDirOf, geminiDirOf } from '../accounts/isolation.js'
 import type { BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { withAbort } from '../core/abort.js'
@@ -26,13 +27,7 @@ import type {
 } from './session-coordinator.js'
 import type { LifecycleAccountRef, LifecycleLog, SessionLifecycleService } from './session-lifecycle.js'
 import { AGY_ADAPTER_ERROR, translateTransientLinkError } from './session-lifecycle.js'
-import {
-  ContinuationState,
-  incrementalMessages,
-  messageSourceKind,
-  reusableSessionKey,
-  rotateContinuation,
-} from './session-reuse.js'
+import { ContinuationState, incrementalMessages, reusableSessionKey, rotateContinuation } from './session-reuse.js'
 import {
   buildCompactionDeltaPrompt,
   buildDeltaPrompt,
@@ -52,7 +47,7 @@ type GenerateOptions = LlmGenerateOptions<string>
 
 export interface RoundOrchestratorDeps {
   readonly cwd: string
-  readonly resolveCwd?: (dshSessionId?: string) => string
+  readonly resolveCwd?: (dshSessionId?: SessionId) => string
   readonly bridge: McpToolBridge
   readonly catalog: CatalogStore
   readonly coordinator: SessionCoordinator
@@ -68,8 +63,7 @@ export interface RoundOrchestratorDeps {
   }
   readonly beforeResolveAccount?: (signal?: AbortSignal) => Promise<void>
   readonly resolveAccount?: () => LifecycleAccountRef | undefined
-  readonly isSeededSession?: (dshSessionId: string) => boolean
-  readonly resolveParentSessionId?: (dshSessionId: string) => string | undefined
+  readonly resolveSessionHeader?: (id: SessionId) => Pick<SessionHeader, 'isSeeded' | 'parentSession'> | undefined
   readonly imageOptions: (signal?: AbortSignal) => ImageContentOptions
   readonly isDisposed: () => boolean
   readonly isLinkBusy: (link: AgentLink) => boolean
@@ -168,17 +162,16 @@ export class RoundOrchestrator {
     const priorHistory = options.purpose === undefined && hasPriorConversation(options.messages)
     const priorProviderHistory =
       options.purpose === undefined && hasPriorProviderConversation(options.messages, options.provider)
-    const isSeededSession =
+    const header =
       options.purpose === undefined && options.sessionId !== undefined
-        ? this.#deps.isSeededSession?.(String(options.sessionId)) === true
-        : false
-    const parentSessionId =
-      isSeededSession && options.sessionId !== undefined
-        ? this.#deps.resolveParentSessionId?.(String(options.sessionId))
+        ? this.#deps.resolveSessionHeader?.(options.sessionId)
         : undefined
-    const parentKey = parentSessionId
-      ? reusableSessionKey({ sessionId: parentSessionId as GenerateOptions['sessionId'], purpose: undefined })
-      : undefined
+    // parentSession 只表明来源；仅继承了事件前缀的会话才有资格尝试 ACP 分叉。
+    const isSeededSession = header?.isSeeded === true
+    const parentKey =
+      isSeededSession && header.parentSession
+        ? reusableSessionKey({ sessionId: header.parentSession, purpose: undefined })
+        : undefined
 
     // 若该对话上一轮刚取消且 agent 尚未确认停止，先等宽限期收尾，
     // 绝不抢在确认前向同一 sessionId 发新 prompt（实测 agent 会直接拒成 wait for it to finish）。
@@ -818,7 +811,7 @@ export class RoundOrchestrator {
             text: mergedText,
             content: mergedContent,
           }
-          const kinds = midTurnHostMessages.map((m) => `${m.role}:${messageSourceKind(m) ?? 'none'}`).join(',')
+          const kinds = midTurnHostMessages.map((m) => `${m.role}:${m.source?.kind ?? 'none'}`).join(',')
           this.#deps.log?.info(
             `antigravity-acp: 工具续轮透传步间宿主消息 count=${midTurnHostMessages.length} [${kinds}] → callId=${target.callId}`,
           )
@@ -914,8 +907,7 @@ export class RoundOrchestrator {
   }
 
   #resolveSessionCwd(sessionId: GenerateOptions['sessionId'] | undefined): string {
-    const id = sessionId === undefined ? undefined : String(sessionId)
-    const resolved = this.#deps.resolveCwd?.(id)?.trim()
+    const resolved = this.#deps.resolveCwd?.(sessionId)?.trim()
     return resolved && resolved.length > 0 ? resolved : this.#deps.cwd
   }
 }

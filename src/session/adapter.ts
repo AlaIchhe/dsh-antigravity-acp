@@ -25,7 +25,7 @@ import { toLlmError } from '../core/errors.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import type { CatalogStore } from './catalog-store.js'
-import { classifyTurnOutcome, RoundOrchestrator } from './round-orchestrator.js'
+import { classifyTurnOutcome, RoundOrchestrator, type RoundOrchestratorDeps } from './round-orchestrator.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { LifecycleAccountRef, LifecycleLog } from './session-lifecycle.js'
 import {
@@ -62,14 +62,9 @@ export interface AntigravityAdapterOptions {
   resolveAccount?: () => AdapterAccountRef | undefined
   /** 在新回合、目录发现及冷探测读取账号前同步；不打断同一 prompt 的工具续轮。 */
   beforeResolveAccount?: () => Promise<void>
-  /** 兼容仅在 `listModels` 前同步的旧调用方。 */
-  beforeListModels?: () => Promise<void>
-  /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
-  isSeededSession?: (dshSessionId: string) => boolean
-  /** 查询分叉/种子会话的父会话 ID（`session.header.parentSession`），用于首轮尝试标准 ACP `session/fork` 免冷重放。 */
-  resolveParentSessionId?: (dshSessionId: string) => string | undefined
+  resolveSessionHeader?: RoundOrchestratorDeps['resolveSessionHeader']
   /** 动态解析指定 DSH 会话当前权威工作区目录（`workingDirectory.get(session) ?? session.header.cwd`），避免误用宿主 `process.cwd()`（Issue #29）。 */
-  resolveSessionCwd?: (dshSessionId: string | undefined) => string | undefined
+  resolveSessionCwd?: (dshSessionId: GenerateOptions['sessionId']) => string | undefined
   /** 一次性辅助会话（`purpose !== undefined`）关闭后的磁盘清理回调（异步执行 `agy conversations clean --yes <id>`）。 */
   onEphemeralSessionClosed?: (sessionId: string, account?: AdapterAccountRef) => void
   /** 从 `session/new` 响应的 `_meta.antigravity.tier.name` 观察到当前账号订阅套餐名时的回调。 */
@@ -175,8 +170,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       readSettings: options.readSettings,
       beforeResolveAccount: options.beforeResolveAccount ? (signal) => this.#syncAccount(signal) : undefined,
       resolveAccount: options.resolveAccount,
-      isSeededSession: options.isSeededSession,
-      resolveParentSessionId: options.resolveParentSessionId,
+      resolveSessionHeader: options.resolveSessionHeader,
       imageOptions: (signal) => this.#imageOptions(signal),
       isDisposed: () => this.#disposed,
       isLinkBusy: (link) => this.isLinkBusy(link),
@@ -216,11 +210,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    if (this.#options.beforeResolveAccount) {
-      await this.#syncAccount()
-    } else if (this.#options.beforeListModels) {
-      await this.#options.beforeListModels().catch(() => undefined)
-    }
+    await this.#syncAccount()
     if (this.#options.resolveAccount && !this.#options.resolveAccount()) {
       throw LlmError.fromFailure({
         message: '尚未配置 Antigravity 账号，请前往「设置 → Antigravity ACP → 账号」登录、导入 RT 或导入网关配置',
@@ -459,7 +449,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     this.#catalog.setImageSupported(imageSupported)
   }
 
-  #resolveCwd(dshSessionId?: string): string {
+  #resolveCwd(dshSessionId: GenerateOptions['sessionId']): string {
     const resolved = this.#options.resolveSessionCwd?.(dshSessionId)?.trim()
     return resolved && resolved.length > 0 ? resolved : this.#cwd
   }

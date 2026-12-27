@@ -163,7 +163,7 @@ describe('transcript & prompt-blocks', () => {
     expect(toolContent.some((b) => b.type === 'image')).toBe(true)
     expect(toolContent.at(-1)).toEqual({ type: 'text', text: OFFLOADED_MEDIA_HINT_TEXT })
 
-    // DSH 0.4.0-alpha.2 coordinateSpace：逻辑坐标与编码尺寸不同时注入 <image_resize_notice>，相等时省略
+    // DSH coordinateSpace：逻辑坐标与编码尺寸不同时注入 <image_resize_notice>，相等时省略
     const scaledToolContent = await buildToolResultContent(
       [
         {
@@ -215,94 +215,11 @@ describe('transcript & prompt-blocks', () => {
     expect((midTurn[0] as { type: 'text'; text: string }).text).toContain('worker finished')
   })
 
-  it('progressively compacts oversized PTC SDK JSDocs inside system messages without mutating inputs', async () => {
-    const longDoc = `Tool summary line. ${'verbose '.repeat(30)}`
-    const paramDoc = `Parameter detail. ${'detail '.repeat(30)}`
-    const outDoc = `Output detail. ${'field '.repeat(30)}`
-    const systemText = [
-      'You are an AI agent powered by DeepSeek Harness.',
-      '```ts',
-      'interface ToolArgsMap {',
-      `  /** ${longDoc} */`,
-      '  bash: {',
-      `    /** ${paramDoc} */`,
-      '    command: string',
-      '  }',
-      '}',
-      'interface ToolOutputMap {',
-      `  /** ${outDoc} */`,
-      '  bash: { stdout: string }',
-      '}',
-      '```',
-    ].join('\n')
-    const sysMsg = {
-      role: 'system',
-      content: [{ type: 'text', text: systemText }],
-    } as unknown as RequestMessage
-    const userMsg = {
-      role: 'user',
-      content: [{ type: 'text', text: 'first message' }],
-      source: { kind: 'user' },
-    } as unknown as RequestMessage
-
-    const byteLen = (blocks: Awaited<ReturnType<typeof buildFullPrompt>>) =>
-      blocks.reduce((sum, b) => sum + (b.type === 'text' ? Buffer.byteLength(b.text, 'utf8') : 0), 0)
-
-    // 1. 预算充足时保持原文
-    const untouched = await buildFullPrompt(undefined, [sysMsg, userMsg], [], {
-      supported: false,
-      byteBudget: Number.POSITIVE_INFINITY,
-    })
-    const fullBytes = byteLen(untouched)
-    const untouchedText = untouched
-      .filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('\n')
-    expect(untouchedText).toContain(paramDoc)
-    expect(untouchedText).toContain(outDoc)
-
-    // 2. 超预算先进入 summary 档：保留工具级单行摘要与结构，去掉参数/输出 JSDoc
-    const summarized = await buildFullPrompt(undefined, [sysMsg, userMsg], [], {
-      supported: false,
-      byteBudget: fullBytes - 1,
-    })
-    const summaryBytes = byteLen(summarized)
-    const summarizedText = summarized
-      .filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('\n')
-    expect(summaryBytes).toBeLessThan(fullBytes)
-    expect(summarizedText).toContain('You are an AI agent powered by DeepSeek Harness.')
-    expect(summarizedText).toContain('/** Tool summary line.')
-    expect(summarizedText).toContain('… */')
-    expect(summarizedText).not.toContain(paramDoc)
-    expect(summarizedText).not.toContain(outDoc)
-    expect(summarizedText).toContain('command: string')
-    expect(summarizedText).toContain('stdout: string')
-    expect(summarizedText).toContain('first message')
-    // 不原地修改输入消息
-    expect((sysMsg.content[0] as { type: 'text'; text: string }).text).toBe(systemText)
-
-    // 3. 更紧预算升级为 strip 档：移除两段 SDK 接口内全部独立行 JSDoc
-    const stripped = await buildFullPrompt(undefined, [sysMsg, userMsg], [], {
-      supported: false,
-      byteBudget: summaryBytes - 1,
-    })
-    const strippedText = stripped
-      .filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('\n')
-    expect(strippedText).not.toContain('Tool summary line.')
-    expect(strippedText).toContain('command: string')
-    expect(strippedText).toContain('stdout: string')
-    expect(strippedText).toContain('first message')
-  })
-
-  it('compacts DSH 0.4.x per-tool PTC SDK sections, survives inline backticks in 0.3.x docs, and reports budget telemetry', async () => {
+  it('compacts per-tool PTC sections with inline fences and reports budget telemetry', async () => {
     const descLong = `Execute a shell command inside sandbox. ${'usage '.repeat(30)}`
-    const argDoc = `Command string to run. ${'argdoc '.repeat(25)}`
+    const argDoc = `Command string to run. \`\`\`json {}\`\`\` ${'argdoc '.repeat(25)}`
     const outDoc = `Captured stdout text. ${'outdoc '.repeat(25)}`
-    const v04SystemText = [
+    const systemText = [
       'You are an AI agent powered by DeepSeek Harness.',
       '## Writing code for run_code',
       'Program-only SDK bindings:',
@@ -336,11 +253,11 @@ describe('transcript & prompt-blocks', () => {
 
     const sysMsg = {
       role: 'system',
-      content: [{ type: 'text', text: v04SystemText }],
+      content: [{ type: 'text', text: systemText }],
     } as unknown as RequestMessage
     const userMsg = {
       role: 'user',
-      content: [{ type: 'text', text: 'first v0.4 ptc message' }],
+      content: [{ type: 'text', text: 'first ptc message' }],
       source: { kind: 'user' },
     } as unknown as RequestMessage
 
@@ -379,8 +296,8 @@ describe('transcript & prompt-blocks', () => {
     expect(summarizedText).toContain('command: string;')
     expect(summarizedText).toContain('stdout: string;')
     expect(summarizedText).toContain('tools["my-tool"]: (args: {')
-    expect(summarizedText).toContain('first v0.4 ptc message')
-    expect((sysMsg.content[0] as { type: 'text'; text: string }).text).toBe(v04SystemText)
+    expect(summarizedText).toContain('first ptc message')
+    expect((sysMsg.content[0] as { type: 'text'; text: string }).text).toBe(systemText)
 
     // 2. strip 档：移除工具描述段，保留标题与全部 TS 签名
     let stripReport: { compactedSystemMode?: string; compactedSystemSavedBytes?: number } | undefined
@@ -401,38 +318,7 @@ describe('transcript & prompt-blocks', () => {
     expect(strippedText).toContain('Available `run_code` tool `bash`:')
     expect(strippedText).toContain('tools.bash: (args: {')
     expect(strippedText).toContain('tools["my-tool"]: (args: {')
-    expect(strippedText).toContain('first v0.4 ptc message')
-
-    // 3. 0.3.x 旧格式中若参数注释内嵌反引号（```json），不应提前截断导致 ToolOutputMap 漏压
-    const legacyWithInlineFence = [
-      '```ts',
-      'interface ToolArgsMap {',
-      '  /** Tool desc */',
-      '  demo: {',
-      '    /** Example: ```json {"a":1}``` */',
-      '    payload: string',
-      '  }',
-      '}',
-      'interface ToolOutputMap {',
-      `  /** ${outDoc} */`,
-      '  demo: { ok: boolean }',
-      '}',
-      '```',
-    ].join('\n')
-    const legacySys = {
-      role: 'system',
-      content: [{ type: 'text', text: legacyWithInlineFence }],
-    } as unknown as RequestMessage
-    const legacyCompact = await buildFullPrompt(undefined, [legacySys, userMsg], [], {
-      supported: false,
-      byteBudget: 500,
-    })
-    const legacyText = legacyCompact
-      .filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('\n')
-    expect(legacyText).not.toContain(outDoc)
-    expect(legacyText).toContain('demo: { ok: boolean }')
+    expect(strippedText).toContain('first ptc message')
   })
 
   it('deduplicates oversized current user request in cold replay history before stripping SDK docs or dropping earlier turns', async () => {

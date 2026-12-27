@@ -522,6 +522,47 @@ describe('session continuity, persistence, fork & compaction', () => {
     await sessionStore.close()
   })
 
+  it('only forks a seeded child from an idle parent whose delivered turn is in the inherited prefix', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-fork-prefix-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const coord = new SessionCoordinator('/work', store)
+    const route = { provider: 'antigravity-acp', model: 'gemini-4-neon' }
+    const first = createUserMessage({ content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } })
+    const reply = createAssistantMessage({ content: [{ type: 'text', text: 'delivered' }], source: route })
+    const next = createUserMessage({ content: [{ type: 'text', text: 'child' }], source: { kind: 'user' } })
+    const parentKey = 'parent::chat'
+    store.set(parentKey, {
+      sessionId: 'acp-parent',
+      cwd: '/work',
+      sentCount: 1,
+      sentHash: prefixHash([first]),
+      outputHash: outputHash(reply.content),
+      route: routeFingerprint(route),
+      routeVersion: ROUTE_FINGERPRINT_VERSION,
+      updatedAt: Date.now(),
+    })
+    const decide = (messages: GenerateOptions['messages'], busy: boolean) =>
+      coord.decide({
+        key: 'child::chat',
+        parentKey,
+        isSeededSession: true,
+        options: { ...route, messages },
+        hasPriorHistory: hasPriorProviderConversation(messages, route.provider),
+        resumeEnabled: true,
+        hasValidBridgeScope: () => true,
+        isParentBusy: (key) => key === parentKey && busy,
+      })
+    try {
+      // 首步前继承排队输入并不表示子会话见过父级最终回复，也不能分叉仍在执行工具的父级。
+      expect(await decide([first, next], false)).toMatchObject({ kind: 'reset-fresh' })
+      expect(await decide([first, reply, next], true)).toMatchObject({ kind: 'reset-fresh' })
+      expect(await decide([first, reply, next], false)).toMatchObject({ kind: 'fork', parentKey })
+    } finally {
+      await store.close()
+    }
+  })
+
   it('handles cross-provider switch, seeded/forked sessions, inFlight crash recovery, SessionStore pre-load delete, and prepareCall idle timer', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-audit-fixes-'))
     dirs.push(dir)
@@ -1034,8 +1075,7 @@ describe('session continuity, persistence, fork & compaction', () => {
       },
       recycleLink: async () => {},
       sessionStore: store,
-      isSeededSession: (id) => seededSet.has(id),
-      resolveParentSessionId: (id) => (seededSet.has(id) ? String(parentSid) : undefined),
+      resolveSessionHeader: (id) => (seededSet.has(id) ? { isSeeded: true, parentSession: parentSid } : undefined),
       readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
     })
 

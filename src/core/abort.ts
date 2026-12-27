@@ -4,7 +4,7 @@
  */
 import { LlmError } from '@deepseek-ai/dsh-llm'
 
-/** 对齐 DSH 0.3.0 内置 `ABORTED` 故障码，使 `dsh-llm` 统一按取消态收尾。 */
+/** 使用 `dsh-llm` 内置的 `ABORTED` 故障码，统一按取消态收尾。 */
 export const AGY_ABORTED_CODE = 'ABORTED' as const
 
 export type AbortErrorFactory = (signal: AbortSignal, message: string) => Error

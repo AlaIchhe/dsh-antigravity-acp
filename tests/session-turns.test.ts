@@ -1945,8 +1945,7 @@ describe('session turns, tool continuation, cancellation & permissions', () => {
       cwd: '/work',
       catalog,
       sessionStore: store,
-      isSeededSession: (id) => id === String(childSid),
-      resolveParentSessionId: (id) => (id === String(childSid) ? String(parentSid) : undefined),
+      resolveSessionHeader: (id) => (id === childSid ? { isSeeded: true, parentSession: parentSid } : undefined),
       getLink: async (h) => {
         handlersRef = h
         return makeLink() as unknown as AgentLink

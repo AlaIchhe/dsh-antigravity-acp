@@ -47,6 +47,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const ctx = {
       subprocess: { spawn: vi.fn() },
       llm: { registerAdapter },
+      settings: { configure: vi.fn(() => () => {}) },
       logger: { info: vi.fn(), warn: vi.fn() },
       emit,
       get: (name: string) =>
@@ -57,9 +58,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
                 return () => {}
               },
             }
-          : name === 'settings'
-            ? { configure: vi.fn(() => () => {}) }
-            : undefined,
+          : undefined,
       on: (event: string, fn: (...args: unknown[]) => void) => {
         const list = listeners.get(event) ?? []
         list.push(fn)
@@ -87,6 +86,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
 
     const parsed = Config({ hiddenModels: [] })
     apply(ctx, parsed)
+    expect(ctx.settings.configure).toHaveBeenCalledWith({ auto: false }, ctx.fiber)
     expect(registerAdapter).toHaveBeenCalledWith(['antigravity-acp'], expect.anything())
 
     for (const fn of listeners.get('loader/volatile-update') ?? []) {
@@ -261,19 +261,14 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         llm: { registerAdapter: vi.fn(() => vi.fn()) },
         logger: { info: vi.fn(), warn: vi.fn() },
         emit: vi.fn(),
-        get: (name: string) =>
-          name === 'typert'
-            ? { register: () => () => {} }
-            : name === 'settings'
-              ? { configure: vi.fn(() => () => {}) }
-              : undefined,
+        get: (name: string) => (name === 'typert' ? { register: () => () => {} } : undefined),
         on: (event: string, fn: (...args: unknown[]) => void) => {
           const list = listeners.get(event) ?? []
           list.push(fn)
           listeners.set(event, list)
         },
         inject: (_deps: string[], fn: (scope: unknown) => void) => {
-          if (_deps.includes('typert') || _deps.includes('settings')) fn(ctx)
+          if (_deps.includes('typert')) fn(ctx)
         },
         plugin: vi.fn(),
         fiber: {},
