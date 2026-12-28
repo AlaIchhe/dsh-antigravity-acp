@@ -10,7 +10,7 @@
  * - 对外摘要（`GatewayConfigSummary`）绝不包含 `apiKey`、`headers` 值或 URL 凭据/查询串。
  */
 import { createHash } from 'node:crypto'
-import { lstatSync, readFileSync, type Stats, statSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type Stats, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isRecord } from '../core/guards.js'
 import { userConfigPathOf } from '../runtime/agy-paths.js'
@@ -232,18 +232,39 @@ export function buildManualGatewayConfig(input: ManualGatewayConfigInput): Parse
   return parseAndValidateGatewayConfig(raw)
 }
 
-/**
- * 严格校验隔离账号目录下的 `<accountDir>/.gemini/config/config.json` 是否包含有效网关配置。
- * - 使用 `lstatSync` 拒绝符号链接与超大文件；
- * - 对官方 `agy` 自动写入的插件迁移 `config.json`（无 `gateway.enabled === true`）返回 `undefined`。
- */
-export function readVerifiedGatewayConfig(accountDir: string): GatewayConfigSummary | undefined {
-  const filePath = userConfigPathOf(accountDir)
+/** 只从已校验的描述符限长读取。宿主允许链接，隔离账号禁止跟随配置文件链接。 */
+function readGatewaySnapshot(configPath: string, isolated: boolean): HostGatewayConfigSnapshot | undefined {
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (isolated ? (constants.O_NOFOLLOW ?? 0) : 0)
+  const fd = openSync(configPath, flags)
   try {
-    const stat = lstatSync(filePath)
+    const stat = fstatSync(fd)
     if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CONFIG_FILE_BYTES) return undefined
-    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
-    return parseAndValidateGatewayConfig(raw).summary
+    const statSig = statSignature(stat)
+    const matchesPath = () => {
+      const current = isolated ? lstatSync(configPath) : statSync(configPath)
+      return current.isFile() && statSignature(current) === statSig
+    }
+    // Windows 等不提供 O_NOFOLLOW 的平台在读取前核对链接和文件身份。
+    if (isolated && !constants.O_NOFOLLOW && !matchesPath()) return undefined
+    const bytes = Buffer.alloc(stat.size)
+    let offset = 0
+    while (offset < bytes.length) {
+      const n = readSync(fd, bytes, offset, bytes.length - offset, offset)
+      if (n === 0) return undefined
+      offset += n
+    }
+    if (statSignature(fstatSync(fd)) !== statSig || !matchesPath()) return undefined
+    const parsed = parseAndValidateGatewayConfig(JSON.parse(bytes.toString('utf8')))
+    return { ...parsed, configPath, statSig }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** 普通账号的插件迁移配置不含启用的网关，不能据此认定已登录。 */
+export function readVerifiedGatewayConfig(accountDir: string): GatewayConfigSummary | undefined {
+  try {
+    return readGatewaySnapshot(userConfigPathOf(accountDir), true)?.summary
   } catch {
     return undefined
   }
@@ -277,13 +298,7 @@ export function readHostGatewayConfigStatSig(hostHomeDir?: string): string {
 export function readHostGatewayConfig(hostHomeDir?: string): HostGatewayConfigSnapshot | undefined {
   const configPath = hostUserConfigPath(hostHomeDir)
   try {
-    const stat = statSync(configPath)
-    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CONFIG_FILE_BYTES) return undefined
-    const statSig = statSignature(stat)
-    const raw = JSON.parse(readFileSync(configPath, 'utf8')) as unknown
-    if (readHostGatewayConfigStatSig(hostHomeDir) !== statSig) return undefined
-    const parsed = parseAndValidateGatewayConfig(raw)
-    return { ...parsed, configPath, statSig }
+    return readGatewaySnapshot(configPath, false)
   } catch {
     return undefined
   }

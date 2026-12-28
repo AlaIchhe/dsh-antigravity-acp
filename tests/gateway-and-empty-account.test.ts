@@ -93,6 +93,18 @@ function makeStubAuthDriver(impl?: Partial<AgyAuthDriver>): AgyAuthDriver {
 }
 
 describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-account catalog', () => {
+  it('bounds both gateway readers by byte size, including valid JSON with trailing padding', () => {
+    const home = makeTempDir('dsh-gw-limit-')
+    const json = JSON.stringify({ gateway: { enabled: true, url: 'https://gw.example.com' } })
+    const limit = 256 * 1024
+    writeHostConfig(home, json.padEnd(limit))
+    expect(readHostGatewayConfig(home)?.summary.host).toBe('gw.example.com')
+    expect(readVerifiedGatewayConfig(home)?.host).toBe('gw.example.com')
+    writeHostConfig(home, json.padEnd(limit + 1))
+    expect(readHostGatewayConfig(home)).toBeUndefined()
+    expect(readVerifiedGatewayConfig(home)).toBeUndefined()
+  })
+
   it('ignores agy plugin-migration config.json and strictly validates gateway.enabled + http(s) url', async () => {
     const accDir = makeTempDir('dsh-gw-iso-')
     ensureAccountSubdirs(accDir)
@@ -156,6 +168,7 @@ describe('Enterprise LLM Gateway isolation, sync, quota degradation & empty-acco
     mkdirSync(join(symAccDir, '.gemini', 'config'), { recursive: true })
     symlinkSync(outsideTarget, userConfigPathOf(symAccDir))
     expect(readVerifiedGatewayConfig(symAccDir)).toBeUndefined()
+    expect(readHostGatewayConfig(symAccDir)?.summary.digest).toBe(parsed.summary.digest)
   })
 
   it('AgyAuthDriver.probeAccountStatus parses Enterprise LLM Gateway status output', async () => {
