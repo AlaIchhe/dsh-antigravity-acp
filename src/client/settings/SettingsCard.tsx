@@ -15,7 +15,7 @@ import {
   useClientLocaleTag,
   useClientTranslator,
 } from '../i18n.js'
-import type { AntigravityClientApi, ClientContextLike } from '../remote.js'
+import type { AntigravityClientApi, SettingsRemote } from '../remote.js'
 import { AccountsTab } from './AccountsTab.js'
 import { AdvancedTab } from './AdvancedTab.js'
 import { ModelsTab } from './ModelsTab.js'
@@ -26,7 +26,7 @@ export function AntigravitySettingsCard({
   api,
   locale,
 }: {
-  remote: ClientContextLike['remote']
+  remote: SettingsRemote | undefined
   form?: DshConfigPageForm<Record<string, unknown>>
   api: AntigravityClientApi
   locale?: ClientLocaleServiceLike

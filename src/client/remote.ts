@@ -1,10 +1,12 @@
-import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
+import type { ClientRemote } from '@deepseek-ai/dsh-api-remotes/client'
+import type {} from '@deepseek-ai/dsh-api-settings-controller/remote'
+import type { SettingsPathOpView } from '@deepseek-ai/dsh-settings/types'
+import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 /**
  * Web Client 侧 `remote:antigravity` 挂载、一元 RPC 调用与 `watchEvents` 实时事件流封装。
  *
  * 复用 `src/shared/rpc-contract.ts` 的唯一契约；绝不把 `remote:antigravity` 写进插件 `inject`。
  */
-import { isRecord } from '../shared/guards.js'
 import {
   type AccountsResult,
   ANTIGRAVITY_REMOTE_INVOCATIONS,
@@ -17,26 +19,21 @@ import {
   PACKAGE_NAME,
   parseAntigravityEvent,
   type QuotaSnapshot,
-  REMOTE_SERVICE_NAME,
   type ReadQuotaRequest,
   type StartLoginRequest,
   type StorageMaintenanceAction,
   type StorageStatsResult,
 } from '../shared/rpc-contract.js'
 
-export interface RemoteEnvelope<T> {
-  ok: boolean
-  value?: T
-  error?: { message?: string }
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface TypertRemoteNamespaceMap {
+    antigravity: AntigravityRawRemoteFace
+  }
 }
 
-export function unwrapEnvelope<T>(result: T | RemoteEnvelope<T>): T {
-  if (isRecord(result) && typeof result.ok === 'boolean') {
-    const env = result as unknown as RemoteEnvelope<T>
-    if (env.ok) return env.value as T
-    throw new Error(env.error?.message || 'Unknown error')
-  }
-  return result as T
+export function unwrapEnvelope<T>(result: RemoteResult<T>): T {
+  if (!result.ok) throw new Error(result.error.message)
+  return result.value
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -51,23 +48,14 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   })
 }
 
-export type SettingsMutationOp =
-  | { readonly op: 'set'; readonly path: string[]; readonly value: unknown }
-  | { readonly op: 'unset'; readonly path: string[] }
+export type SettingsMutationOp = SettingsPathOpView
 
 export interface ClientMountContext {
   remote: Pick<TypertClientRemote, '$mount'>
 }
 
-export interface ClientContextLike {
-  get(name: string): unknown
-  remote?: {
-    $on?(event: string, listener: (ns?: string) => void): () => void
-    settings?: {
-      describe(): Promise<unknown>
-      mutate(entryId: string, ops: readonly SettingsMutationOp[], revision: number): Promise<unknown>
-    }
-  }
+export type SettingsRemote = Pick<ClientRemote, '$on'> & {
+  settings: Pick<ClientRemote['settings'], 'describe' | 'mutate'>
 }
 
 export interface AntigravityClientApi {
@@ -131,9 +119,7 @@ export function mountAntigravityRemote(ctx: ClientMountContext): Promise<() => v
   })
 }
 
-export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityClientApi {
-  // 调用方已在子作用域注入完整命名空间，Cordis 撤销服务时同步卸载该作用域。
-  const face = ctx.get(`remote:${REMOTE_SERVICE_NAME}`) as AntigravityRawRemoteFace
+export function createAntigravityClientApi(face: AntigravityRawRemoteFace): AntigravityClientApi {
   const quotaListeners = new Set<(snapshot: QuotaSnapshot) => void>()
   const accountQuotaListeners = new Map<string, Set<(snapshot: QuotaSnapshot) => void>>()
   const accountListeners = new Set<() => void>()
@@ -233,18 +219,16 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   }
 
   const call = async <T>(
-    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown>,
+    invoke: (face: AntigravityRawRemoteFace) => Promise<RemoteResult<T>>,
     timeoutMs = CALL_TIMEOUT_MS,
   ): Promise<T> => {
     const raw = invoke(face)
-    return unwrapEnvelope<T>(
-      (await withTimeout(raw, timeoutMs, 'Host request timed out; please retry')) as T | RemoteEnvelope<T>,
-    )
+    return unwrapEnvelope(await withTimeout(raw, timeoutMs, 'Host request timed out; please retry'))
   }
 
   /** 幂等读操作专用：遭遇 HTTP 502/503/504 等瞬态传输抖动时短退避自动重试，平滑吸收宿主重启或代理闪断。 */
   const callRead = async <T>(
-    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown>,
+    invoke: (face: AntigravityRawRemoteFace) => Promise<RemoteResult<T>>,
     timeoutMs = CALL_TIMEOUT_MS,
   ): Promise<T> => {
     let attempt = 0
@@ -307,7 +291,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   }
 
   const mutateAccounts = (
-    invoke: (face: AntigravityRawRemoteFace) => Promise<unknown>,
+    invoke: (face: AntigravityRawRemoteFace) => Promise<RemoteResult<AccountsResult>>,
     options?: { forceSwitch?: boolean; before?: () => void; after?: () => void },
   ): Promise<AccountsResult> => {
     const startMutationEpoch = ++mutationEpoch
@@ -433,8 +417,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
         while (!stopped) {
           try {
             controller = new AbortController()
-            const iterable = await face.watchEvents(controller.signal)
-            if (stopped) return
+            const iterable = face.watchEvents(controller.signal)
             streamConnected = true
             if (hadDisconnect) {
               hadDisconnect = false

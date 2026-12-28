@@ -275,14 +275,19 @@ describe('dist/client.js bundle contract & dsh-provider-ui v2 smoke', () => {
         $on: () => () => undefined,
         settings: {
           describe: async () => ({
-            writable: true,
-            namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 1, value: { showComposerQuota: true } }],
+            ok: true,
+            value: {
+              writable: true,
+              namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 1, value: { showComposerQuota: true } }],
+            },
           }),
-          mutate: async () => ({ ok: true }),
+          mutate: async () => ({ ok: true, value: { revision: 2 } }),
         },
       },
+      'remote:antigravity': Object.fromEntries(
+        Object.entries(remoteFace).map(([key, invoke]) => [key, async () => ({ ok: true, value: await invoke() })]),
+      ),
       get(name: string) {
-        if (name === 'remote:antigravity') return remoteFace
         return services.get(name)
       },
       effect(fn: () => (() => void | Promise<void>) | void) {

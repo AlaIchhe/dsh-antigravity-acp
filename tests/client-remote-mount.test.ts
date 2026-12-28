@@ -71,26 +71,21 @@ describe('mountAntigravityRemote', () => {
     await root.fiber.dispose()
   })
 
-  it('uses the injected namespace once and stops the event stream on scope disposal', async () => {
-    const calls: string[] = []
+  it('unwraps Gateway results and stops the event stream on scope disposal', async () => {
     let signal: AbortSignal | undefined
     const api = createAntigravityClientApi({
-      get(name) {
-        calls.push(name)
-        return {
-          async *watchEvents(s: AbortSignal) {
-            signal = s
-            await new Promise((resolve) => s.addEventListener('abort', resolve, { once: true }))
-          },
-          readQuota: async () => ({ status: 'ok', groups: [] }),
-        }
+      async *watchEvents(s: AbortSignal) {
+        signal = s
+        await new Promise((resolve) => s.addEventListener('abort', resolve, { once: true }))
       },
-    })
+      readQuota: async () => ({ ok: true, value: { status: 'ok', groups: [] } }),
+      listModels: async () => ({ ok: false, error: { message: 'catalog unavailable' } }),
+    } as unknown as Parameters<typeof createAntigravityClientApi>[0])
     const dispose = api.startEventStream()
     expect((await api.readCurrentQuota()).status).toBe('ok')
+    await expect(api.listModels()).rejects.toThrow('catalog unavailable')
     expect(signal?.aborted).toBe(false)
     dispose()
     expect(signal?.aborted).toBe(true)
-    expect(calls).toEqual(['remote:antigravity'])
   })
 })

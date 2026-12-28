@@ -1,13 +1,13 @@
 /**
  * `remote:antigravity` 宿主 Typert RPC 服务。
  *
- * - 复用 `src/shared/rpc-contract.ts` 单一声明式契约（12 个一元方法 + `watchEvents` 实时事件流）；
+ * - 复用 `src/shared/rpc-contract.ts` 单一声明式契约（15 个一元方法 + `watchEvents` 实时事件流）；
  * - 复用 `src/shared/retry.ts` 的 HMR 冲突重试与 `src/storage/dir-lock.ts` 的按目录存储锁；
  * - 注意：Cordis Service 方法经 Proxy 调度，实例字段必须使用 TS `private` 而非 ES `#private`。
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import type {} from '@deepseek-ai/dsh-typert-registry'
 import type { AccountsManager } from '../accounts/manager.js'
 import { errorMessage } from '../core/guards.js'
 import { type CliRun, fetchAgyConversationsSummary, maintainAgyConversations } from '../runtime/agy-cli.js'
@@ -52,26 +52,6 @@ import { QuotaStore } from './quota-store.js'
 
 export { createStorageDirLock, type StorageDirLock, withStorageDirLock }
 
-interface TypertContribution {
-  readonly package: string
-  readonly face: 'host' | 'client'
-  readonly schemas: readonly unknown[]
-  readonly model: {
-    readonly services: readonly unknown[]
-    readonly events: readonly unknown[]
-    readonly objects: readonly unknown[]
-  }
-  readonly invocations: readonly InvocationDescriptor[]
-}
-
-interface HostTypertRegistrar {
-  register(contribution: TypertContribution): () => void | Promise<void>
-}
-
-function isRegistrar(value: unknown): value is HostTypertRegistrar {
-  return typeof value === 'object' && value !== null && typeof (value as { register?: unknown }).register === 'function'
-}
-
 const REGISTER_RETRY_MS = 100
 const REGISTER_RETRY_LIMIT = 300
 const EVENT_QUEUE_MAX_BUFFERED = 64
@@ -79,18 +59,12 @@ const EVENT_QUEUE_MAX_BUFFERED = 64
 export function registerAntigravityRemote(ctx: Context): void {
   ctx.inject(['typert'], (scope) => {
     scope.effect(() => {
-      const candidate: unknown = scope.get('typert')
-      if (!isRegistrar(candidate)) {
-        ctx.logger?.warn?.('antigravity-acp: typert 服务不可用，remote:antigravity 未注册')
-        return () => undefined
-      }
-      const registrar = candidate
       return startConflictRetry({
         intervalMs: REGISTER_RETRY_MS,
         maxAttempts: REGISTER_RETRY_LIMIT,
         unrefTimer: true,
         attempt: () => {
-          const dispose = registrar.register({
+          const dispose = scope.typert.register({
             package: PACKAGE_NAME,
             face: 'host',
             schemas: [],

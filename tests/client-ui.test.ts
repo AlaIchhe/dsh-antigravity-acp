@@ -1,3 +1,7 @@
+import type { Events } from '@deepseek-ai/cordis'
+import type { ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { SettingsNamespace, SettingsNamespaceView } from '@deepseek-ai/dsh-settings/types'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 /**
  * Web Client 源码级 UI 行为测试（`happy-dom` + `react-dom/client` + `dsh-provider-ui`）。
  *
@@ -11,10 +15,10 @@ import { CLIENT_LOCALE_EN, CLIENT_LOCALE_ZH, createStaticTranslator } from '../s
 import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from '../src/client/model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from '../src/client/quota-view.js'
 import {
-  type ClientContextLike,
   createAntigravityClientApi,
   INSTALL_CLI_TIMEOUT_MS,
   type SettingsMutationOp,
+  type SettingsRemote,
 } from '../src/client/remote.js'
 import { AccountsTab } from '../src/client/settings/AccountsTab.js'
 import { AntigravitySettingsCard } from '../src/client/settings/SettingsCard.js'
@@ -22,16 +26,28 @@ import { AGY_CLI_DOWNLOAD_TIMEOUT_MS, AGY_CLI_INSTALL_TIMEOUT_MS } from '../src/
 import {
   type AccountsResult,
   type AntigravityEvent,
+  type AntigravityRawRemoteFace,
   PROVIDER_ID,
   type QuotaSnapshot,
   SETTINGS_ENTRY_ID,
 } from '../src/shared/rpc-contract.js'
 import { blurElement, clickElement, mountInDom, pressKey, setInputValue } from './helpers/dom-env.js'
 
-function createModelStore(initial: { provider?: string; model?: string }) {
+// Fake only the Gateway boundary: unary methods yield RemoteResult, streams remain iterable.
+function clientForHost(host: object) {
+  const face = Object.fromEntries(
+    Object.entries(host).map(([key, invoke]) => [
+      key,
+      key === 'watchEvents' ? invoke : async (...args: unknown[]) => ({ ok: true, value: await invoke(...args) }),
+    ]),
+  )
+  return createAntigravityClientApi(face as AntigravityRawRemoteFace)
+}
+
+function createModelStore(initial: ModelSelection) {
   let state = { current: initial }
   const listeners = new Set<() => void>()
-  const store: ModelDirectoryStoreLike & { set(next: { provider?: string; model?: string }): void } = {
+  const store: ModelDirectoryStoreLike & { set(next: ModelSelection): void } = {
     getSnapshot: () => state,
     subscribe: (fn) => {
       listeners.add(fn)
@@ -47,54 +63,73 @@ function createModelStore(initial: { provider?: string; model?: string }) {
   return store
 }
 
-function createFakeSettingsRemote(initialValue: Record<string, unknown> = {}) {
+type SettingsValues = Record<string, SettingsNamespaceView['value']>
+function settingsView(revision: number, value: SettingsValues): SettingsNamespaceView {
+  return {
+    ns: SETTINGS_ENTRY_ID,
+    revision,
+    value: { ...value },
+    autoGenerate: false,
+    schema: {},
+    applies: 'live',
+    secrets: [],
+  }
+}
+function settingsDocument(revision: number, value: SettingsValues) {
+  return {
+    ok: true as const,
+    value: { writable: true, hasDocument: true, namespaces: [settingsView(revision, value)] },
+  }
+}
+function createFakeSettingsRemote(initialValue: SettingsValues = {}) {
   let revision = 1
   let value = { ...initialValue }
-  const listeners = new Map<string, Set<(ns?: string) => void>>()
+  const listeners = new Set<() => void>()
   const mutations: Array<{ ns: string; ops: readonly SettingsMutationOp[]; revision: number }> = []
-  let customDescribe: (() => Promise<unknown>) | undefined
+  let customDescribe: (() => Promise<ReturnType<typeof settingsDocument>>) | undefined
   let mutateFailureRemaining = 0
   let mutateFailureMessage = 'Persist failed'
 
-  const emitUpdated = (ns = SETTINGS_ENTRY_ID) => {
-    for (const fn of listeners.get('settings/document-updated') ?? []) fn(ns)
+  const emitUpdated = () => {
+    for (const fn of listeners) fn()
   }
 
-  const remote: NonNullable<ClientContextLike['remote']> = {
+  const remote: SettingsRemote = {
     $on(event, listener) {
-      let set = listeners.get(event)
-      if (!set) {
-        set = new Set()
-        listeners.set(event, set)
-      }
-      set.add(listener)
+      if (event !== 'settings/document-updated') throw new Error(`Unexpected event ${event}`)
+      const notify = () =>
+        (listener as Events['settings/document-updated'])(SETTINGS_ENTRY_ID as SettingsNamespace, revision)
+      listeners.add(notify)
       return () => {
-        set?.delete(listener)
+        listeners.delete(notify)
       }
     },
     settings: {
       async describe() {
         if (customDescribe) return customDescribe()
-        return {
-          writable: true,
-          namespaces: [{ ns: SETTINGS_ENTRY_ID, revision, value: { ...value } }],
-        }
+        return settingsDocument(revision, value)
       },
       async mutate(ns, ops, rev) {
+        if (rev === undefined) throw new Error('Missing expected revision')
         mutations.push({ ns, ops, revision: rev })
         if (mutateFailureRemaining > 0) {
           mutateFailureRemaining -= 1
-          throw new Error(mutateFailureMessage)
+          return { ok: false, error: new RemoteError('settings/rejected', mutateFailureMessage, { ns }) }
         }
-        if (rev !== revision) throw new Error('Revision conflict')
+        if (rev !== revision) {
+          return {
+            ok: false,
+            error: new RemoteError('settings/conflict', '设置已更新', { ns, expected: rev, actual: revision }),
+          }
+        }
         for (const op of ops) {
           if (op.op === 'set' && op.path.length === 1) {
             value[op.path[0]!] = op.value
           }
         }
         revision += 1
-        emitUpdated(ns)
-        return { ok: true }
+        emitUpdated()
+        return { ok: true, value: settingsView(revision, value) }
       },
     },
   }
@@ -102,14 +137,17 @@ function createFakeSettingsRemote(initialValue: Record<string, unknown> = {}) {
   return {
     remote,
     mutations,
-    setDescribe(fn: (() => Promise<unknown>) | undefined) {
+    advanceRevisionSilently() {
+      revision += 1
+    },
+    setDescribe(fn: typeof customDescribe) {
       customDescribe = fn
     },
     failNextMutates(count: number, message = 'Persist failed') {
       mutateFailureRemaining = count
       mutateFailureMessage = message
     },
-    setValue(next: Record<string, unknown>) {
+    setValue(next: SettingsValues) {
       value = { ...next }
       revision += 1
       emitUpdated()
@@ -177,19 +215,12 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       ],
     })
 
-    const ctx: ClientContextLike = {
-      remote: settings.remote,
-      get: (name) =>
-        name === 'remote:antigravity'
-          ? {
-              readQuota: async () => {
-                quotaCalls += 1
-                return currentQuota
-              },
-            }
-          : undefined,
-    }
-    const api = createAntigravityClientApi(ctx)
+    const api = clientForHost({
+      readQuota: async () => {
+        quotaCalls += 1
+        return currentQuota
+      },
+    })
 
     const mounted = await mountInDom(
       React.createElement(UiProvider, null, React.createElement(AgYQuotaPill, { store, api, remote: settings.remote })),
@@ -200,7 +231,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       expect(quotaCalls).toBe(1)
 
       // Out-of-order settings.describe: slow stale true response must NOT overwrite newer false response
-      let resolveSlow!: (v: unknown) => void
+      let resolveSlow!: (v: ReturnType<typeof settingsDocument>) => void
       let describeCount = 0
       settings.setDescribe(async () => {
         describeCount += 1
@@ -209,10 +240,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
             resolveSlow = resolve
           })
         }
-        return {
-          writable: true,
-          namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 3, value: { showComposerQuota: false } }],
-        }
+        return settingsDocument(3, { showComposerQuota: false })
       })
 
       settings.setValue({ showComposerQuota: true }) // triggers describe #1 (slow)
@@ -220,10 +248,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       await mounted.flush(30)
       expect(mounted.container.querySelector('.antigravity-usage-pill')).toBeNull()
 
-      resolveSlow({
-        writable: true,
-        namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 2, value: { showComposerQuota: true } }],
-      })
+      resolveSlow(settingsDocument(2, { showComposerQuota: true }))
       await mounted.flush(30)
       expect(mounted.container.querySelector('.antigravity-usage-pill')).toBeNull()
 
@@ -286,7 +311,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
         return makeAccounts({ accounts: accounts.accounts.filter((row) => row.id !== id) })
       },
     }
-    const api = createAntigravityClientApi({ get: (name) => (name === 'remote:antigravity' ? face : undefined) })
+    const api = clientForHost(face)
     const mounted = await mountInDom(React.createElement(UiProvider, null, React.createElement(AccountsTab, { api })))
     try {
       await mounted.flush(40)
@@ -380,11 +405,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       },
     }
 
-    const ctx: ClientContextLike = {
-      remote: settings.remote,
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    }
-    const api = createAntigravityClientApi(ctx)
+    const api = clientForHost(face)
     const stopStream = api.startEventStream()
 
     const mounted = await mountInDom(
@@ -524,10 +545,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
         return currentAccounts
       },
     }
-    const api = createAntigravityClientApi({
-      remote: settings.remote,
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
 
     const mounted = await mountInDom(
       React.createElement(
@@ -579,10 +597,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       listAccounts: async () => makeAccounts(),
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     }
-    const api = createAntigravityClientApi({
-      remote: settings.remote,
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
 
     const pillMounted = await mountInDom(
       React.createElement(UiProvider, null, React.createElement(AgYQuotaPill, { store, api, remote: settings.remote })),
@@ -657,10 +672,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       listAccounts: async () => makeAccounts(),
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     }
-    const api = createAntigravityClientApi({
-      remote: settings.remote,
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
 
     const mounted = await mountInDom(
       React.createElement(UiProvider, null, React.createElement(AgYQuotaPill, { store, api, remote: settings.remote })),
@@ -711,10 +723,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
         groups: [],
         error: { code: 'request-failed', message: 'offline' },
       }
-      const unavailableApi = createAntigravityClientApi({
-        remote: settings.remote,
-        get: (name) => (name === 'remote:antigravity' ? face : undefined),
-      })
+      const unavailableApi = clientForHost(face)
       const unavailableMounted = await mountInDom(
         React.createElement(
           UiProvider,
@@ -777,10 +786,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     }
 
-    const api = createAntigravityClientApi({
-      remote: settings.remote,
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
     const stopStream = api.startEventStream()
 
     const mounted = await mountInDom(
@@ -853,9 +859,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       },
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     }
-    const api = createAntigravityClientApi({
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
 
     const mounted = await mountInDom(
       React.createElement(
@@ -952,9 +956,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       },
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     }
-    const api = createAntigravityClientApi({
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
 
     const mounted = await mountInDom(
       React.createElement(
@@ -1053,10 +1055,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       listAccounts: async () => makeAccounts({ message: '已刷新账号列表' }),
       getStorageStats: async () => ({ status: 'ok' as const, count: 1, totalSize: '100 KB' }),
     }
-    const api = createAntigravityClientApi({
-      remote: settings.remote,
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
 
     const mounted = await mountInDom(
       React.createElement(
@@ -1109,7 +1108,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       await clickElement(tabs.find((el) => el.textContent?.includes('连接与高级')) ?? null)
       await mounted.flush(30)
       const mutationsBeforeFail = settings.mutations.length
-      settings.failNextMutates(1, 'Disk read-only')
+      settings.failNextMutates(1, 'Disk read-only: expected revision unavailable')
       const resumeSwitch = mounted.container.querySelector<HTMLButtonElement>(
         '[role="switch"][aria-label*="resumeSessions"]',
       )
@@ -1122,8 +1121,11 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       expect(rowAlert?.textContent).toContain('Disk read-only')
       const retryBtn = rowAlert?.querySelector<HTMLButtonElement>('.dp2-settings-row-retry') ?? null
       expect(retryBtn).not.toBeNull()
+      settings.advanceRevisionSilently()
       await clickElement(retryBtn)
       await mounted.flush(50)
+      const stale = settings.mutations[mutationsBeforeFail]!.revision
+      expect(settings.mutations.slice(mutationsBeforeFail + 1).map((m) => m.revision)).toEqual([stale, stale + 1])
       expect(resumeSwitch?.getAttribute('aria-checked')).toBe('false')
       expect(mounted.container.querySelector('.dp2-settings-row-error')).toBeNull()
     } finally {
@@ -1135,21 +1137,15 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
     // while post-load notices remain dismissible.
     const emptySettings = createFakeSettingsRemote({ hiddenModels: [] })
     let failInitialAccounts = true
-    const skeletonApi = createAntigravityClientApi({
-      remote: emptySettings.remote,
-      get: (name) =>
-        name === 'remote:antigravity'
-          ? {
-              readQuota: async () => makeQuota(),
-              listModels: () => new Promise(() => {}),
-              listAccounts: async () => {
-                if (failInitialAccounts) throw new Error('temporary list failure')
-                return makeAccounts()
-              },
-              activateAccount: async () => makeAccounts({ message: '已切换账号' }),
-              getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
-            }
-          : undefined,
+    const skeletonApi = clientForHost({
+      readQuota: async () => makeQuota(),
+      listModels: () => new Promise(() => {}),
+      listAccounts: async () => {
+        if (failInitialAccounts) throw new Error('temporary list failure')
+        return makeAccounts()
+      },
+      activateAccount: async () => makeAccounts({ message: '已切换账号' }),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     })
     const skeletonMount = await mountInDom(
       React.createElement(
@@ -1193,33 +1189,23 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
     // 3. Idempotent mutate returning unchanged revision preserves exact server revision on next write,
     // and DshConfigPageForm rejection surfaces localized error instead of hardcoded English.
     const seenRevisions: number[] = []
-    const idempotentRemote: NonNullable<ClientContextLike['remote']> = {
+    const idempotentRemote: SettingsRemote = {
       $on: () => () => undefined,
       settings: {
-        describe: async () => ({
-          writable: true,
-          namespaces: [
-            { ns: SETTINGS_ENTRY_ID, revision: 7, value: { resumeSessions: true, showComposerQuota: true } },
-          ],
-        }),
+        describe: async () => settingsDocument(7, { resumeSessions: true, showComposerQuota: true }),
         mutate: async (_ns, _ops, rev) => {
+          if (rev === undefined) throw new Error('Missing expected revision')
           seenRevisions.push(rev)
           // Host reports unchanged revision (7) for first write, then 8 for second write
-          return { ok: true, value: { revision: seenRevisions.length === 1 ? 7 : 8 } }
+          return { ok: true, value: settingsView(seenRevisions.length === 1 ? 7 : 8, {}) }
         },
       },
     }
-    const idempotentApi = createAntigravityClientApi({
-      remote: idempotentRemote,
-      get: (name) =>
-        name === 'remote:antigravity'
-          ? {
-              readQuota: async () => makeQuota(),
-              listModels: async () => ({ status: 'ok', models: [] }),
-              listAccounts: async () => makeAccounts(),
-              getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
-            }
-          : undefined,
+    const idempotentApi = clientForHost({
+      readQuota: async () => makeQuota(),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      listAccounts: async () => makeAccounts(),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     })
     const idempotentMount = await mountInDom(
       React.createElement(
@@ -1295,20 +1281,14 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
     const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
     const pillSettings = createFakeSettingsRemote({ showComposerQuota: true })
     let pausedQuotaReads = 0
-    const pillApi = createAntigravityClientApi({
-      remote: pillSettings.remote,
-      get: (name) =>
-        name === 'remote:antigravity'
-          ? {
-              readQuota: async () => {
-                pausedQuotaReads += 1
-                return makeQuota()
-              },
-              listModels: async () => ({ status: 'ok', models: [] }),
-              listAccounts: async () => makeAccounts(),
-              getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
-            }
-          : undefined,
+    const pillApi = clientForHost({
+      readQuota: async () => {
+        pausedQuotaReads += 1
+        return makeQuota()
+      },
+      listModels: async () => ({ status: 'ok', models: [] }),
+      listAccounts: async () => makeAccounts(),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     })
     const pausedPillMount = await mountInDom(
       React.createElement(
@@ -1401,9 +1381,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
         messageKey: 'rpc.storage.accountMissing',
       }),
     }
-    const api = createAntigravityClientApi({
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
 
     // 1. AccountsTab 使用 EmptyState 与 Row 原生弹性输入，并支持 Enter 直接提交登录
     const accountsMount = await mountInDom(React.createElement(AccountsTab, { api }))
@@ -1498,10 +1476,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       listAccounts: async () => makeAccounts(),
       getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
     }
-    const api = createAntigravityClientApi({
-      remote: settings.remote,
-      get: (name) => (name === 'remote:antigravity' ? face : undefined),
-    })
+    const api = clientForHost(face)
     const mounted = await mountInDom(
       React.createElement(
         UiProvider,
@@ -1540,7 +1515,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
     let revision = 1
     const localeListeners = new Set<() => void>()
     const fakeLocale = {
-      getSnapshot: () => ({ active: activeLocale, revision }),
+      getSnapshot: () => ({ active: activeLocale, revision, locales: [] }),
       subscribe(fn: () => void) {
         localeListeners.add(fn)
         return () => {

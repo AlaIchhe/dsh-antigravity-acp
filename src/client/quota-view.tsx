@@ -1,3 +1,5 @@
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
 /**
  * 账号卡片、模型菜单、输入框额度药丸共享的额度展示。
  *
@@ -39,7 +41,7 @@ import {
   useClientLocaleTag,
   useClientTranslator,
 } from './i18n.js'
-import type { AntigravityClientApi, ClientContextLike } from './remote.js'
+import type { AntigravityClientApi, SettingsRemote } from './remote.js'
 
 const POLL_INTERVAL_MS = 300_000
 const DEFAULT_T = createStaticTranslator('zh')
@@ -201,18 +203,9 @@ export function QuotaDetails({ data, t = DEFAULT_T }: { data: QuotaSnapshot | nu
   )
 }
 
-/** 对齐 DSH `dsh-client-ui-model-selection` 的 `SnapshotStore<ModelDirectoryState>` 契约。 */
-export interface ModelDirectorySnapshotLike {
-  readonly current?: { readonly provider?: string; readonly model?: string } | null
-}
-
-export interface ModelDirectoryStoreLike {
-  getSnapshot(): ModelDirectorySnapshotLike | undefined
-  subscribe(listener: () => void): () => void
-}
+export type ModelDirectoryStoreLike = ObservableSnapshot<Pick<ModelDirectoryState, 'current'>>
 
 const NOOP_SUBSCRIBE = () => () => undefined
-const EMPTY_DIRECTORY_SNAPSHOT: ModelDirectorySnapshotLike | undefined = undefined
 
 export function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: string; model?: string } {
   const subscribe = React.useCallback(
@@ -220,7 +213,7 @@ export function useSelectedModel(store?: ModelDirectoryStoreLike): { provider?: 
     [store],
   )
   const getSelectionKey = React.useCallback(() => {
-    const current = store ? store.getSnapshot()?.current : EMPTY_DIRECTORY_SNAPSHOT?.current
+    const current = store?.getSnapshot().current
     return `${current?.provider ?? ''}\0${current?.model ?? ''}`
   }, [store])
   const selectionKey = React.useSyncExternalStore(subscribe, getSelectionKey, getSelectionKey)
@@ -326,7 +319,7 @@ export function AgYQuotaPill({
 }: {
   store?: ModelDirectoryStoreLike
   api: AntigravityClientApi
-  remote?: ClientContextLike['remote']
+  remote?: SettingsRemote
   locale?: ClientLocaleServiceLike
   onOpenSettings?: () => void
   paused?: boolean

@@ -50,15 +50,13 @@ describe('AntigravityRemoteService & plugin composition root', () => {
       settings: { configure: vi.fn(() => () => {}) },
       logger: { info: vi.fn(), warn: vi.fn() },
       emit,
-      get: (name: string) =>
-        name === 'typert'
-          ? {
-              register: (c: unknown) => {
-                registeredContributions.push(c)
-                return () => {}
-              },
-            }
-          : undefined,
+      typert: {
+        register: (c: unknown) => {
+          registeredContributions.push(c)
+          return () => {}
+        },
+      },
+      get: () => undefined,
       on: (event: string, fn: (...args: unknown[]) => void) => {
         const list = listeners.get(event) ?? []
         list.push(fn)
@@ -114,21 +112,19 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const ctx = {
       subprocess: { spawn: vi.fn() },
       logger: { info, warn },
-      get: (name: string) =>
-        name === 'typert'
-          ? {
-              register: (_c: unknown) => {
-                attempt += 1
-                // 前两次模拟「旧实例仍持有注册」
-                if (attempt <= 2)
-                  throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
-                activeDisposers += 1
-                return () => {
-                  activeDisposers -= 1
-                }
-              },
-            }
-          : undefined,
+      typert: {
+        register: (_c: unknown) => {
+          attempt += 1
+          // 前两次模拟「旧实例仍持有注册」
+          if (attempt <= 2)
+            throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
+          activeDisposers += 1
+          return () => {
+            activeDisposers -= 1
+          }
+        },
+      },
+      get: () => undefined,
       inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
       effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
         const res = cb()
@@ -159,15 +155,13 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const ctx = {
       subprocess: { spawn: vi.fn() },
       logger: { info, warn },
-      get: (name: string) =>
-        name === 'typert'
-          ? {
-              register: () => {
-                attempts += 1
-                throw new Error('typert: invocation "antigravity/broken" strict codec has no create() factory')
-              },
-            }
-          : undefined,
+      typert: {
+        register: () => {
+          attempts += 1
+          throw new Error('typert: invocation "antigravity/broken" strict codec has no create() factory')
+        },
+      },
+      get: () => undefined,
       inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
       effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
         cb()
@@ -193,18 +187,16 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const ctx = {
       subprocess: { spawn: vi.fn() },
       logger: { info, warn },
-      get: (name: string) =>
-        name === 'typert'
-          ? {
-              register: () => {
-                attempts += 1
-                if (attempts === 1) {
-                  throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
-                }
-                throw new Error('typert: host fiber inactive')
-              },
-            }
-          : undefined,
+      typert: {
+        register: () => {
+          attempts += 1
+          if (attempts === 1) {
+            throw new Error('typert: package face "dsh-bundle-antigravity-acp#host" is already registered')
+          }
+          throw new Error('typert: host fiber inactive')
+        },
+      },
+      get: () => undefined,
       inject: (_deps: string[], fn: (scope: unknown) => void) => fn(ctx),
       effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
         const res = cb()
@@ -261,7 +253,8 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         llm: { registerAdapter: vi.fn(() => vi.fn()) },
         logger: { info: vi.fn(), warn: vi.fn() },
         emit: vi.fn(),
-        get: (name: string) => (name === 'typert' ? { register: () => () => {} } : undefined),
+        typert: { register: () => () => {} },
+        get: () => undefined,
         on: (event: string, fn: (...args: unknown[]) => void) => {
           const list = listeners.get(event) ?? []
           list.push(fn)

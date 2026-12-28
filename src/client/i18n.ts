@@ -1,3 +1,4 @@
+import type { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 /**
  * Web Client 国际化支持：直接以 `locale/zh.json` 与 `locale/en.json` 为唯一词典来源，
  * 接入宿主 `ctx.get('locale')` 服务；宿主未提供 locale 服务时默认回退中文。
@@ -10,12 +11,7 @@ import type { LocalizedMessageFields } from '../shared/rpc-contract.js'
 
 export const CLIENT_LOCALE_NS = 'dsh-bundle-antigravity-acp'
 
-export interface ClientLocaleServiceLike {
-  getSnapshot(): { active: string; revision: number }
-  subscribe(fn: () => void): () => void
-  register(ns: string, locale: string, dict: Record<string, string>): () => void
-  bind(ns: string): (key: string, params?: Record<string, string | number>) => string
-}
+export type ClientLocaleServiceLike = Pick<LocaleRuntime, 'bind' | 'subscribe' | 'getSnapshot' | 'register'>
 
 export const CLIENT_LOCALE_ZH: Record<string, string> = zhLocale.ui
 export const CLIENT_LOCALE_EN: Record<string, string> = enLocale.ui
