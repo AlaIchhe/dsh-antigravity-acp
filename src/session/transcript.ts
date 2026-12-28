@@ -6,6 +6,7 @@ import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type { AssistantMessage, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
 import { appendMessageContent, encodeMessage, type ImageContentOptions, textBlock, utf8Bytes } from './prompt-blocks.js'
+import { formatPromptSpillInstruction, type PromptSpillWriter } from './prompt-spill.js'
 
 export {
   buildMidTurnHostContent,
@@ -19,6 +20,17 @@ export {
   MID_TURN_EVENTS_OPEN,
   OFFLOADED_MEDIA_HINT_TEXT,
 } from './prompt-blocks.js'
+export {
+  createTempPromptSpillWriter,
+  detectPromptReadToolHint,
+  formatPromptSpillInstruction,
+  type PromptReadToolHint,
+  type PromptSpillEntry,
+  type PromptSpillKind,
+  type PromptSpillWriter,
+  sweepExpiredPromptSpills,
+  type TempPromptSpillWriterOptions,
+} from './prompt-spill.js'
 
 const SYSTEM_OPEN = '<dsh-system>'
 const SYSTEM_CLOSE = '</dsh-system>'
@@ -193,17 +205,89 @@ function buildHeaderBlocks(
  */
 export const FULL_PROMPT_BYTE_BUDGET = 140_000
 
+/** 正常长度的单条用户消息优先内联直达；仅当单条消息自身超过该上限且整包超预算时外置到临时文件。 */
+const MAX_INLINE_USER_MESSAGE_BYTES = 64_000
+/** 超长用户消息外置到临时文件时，在内联正文中保留的开头预览字节上限。 */
+const USER_SPILL_PREVIEW_BYTES = 4_096
+/** MCP On-demand 目录 `summary` 档的单条描述字符上限与 UTF-8 字节上限。 */
+const MCP_CATALOG_SUMMARY_MAX_CHARS = 48
+const MCP_CATALOG_SUMMARY_MAX_BYTES = 64
+/** 系统提示词段落溢出外置/兜底截断时，至少保留的可读最小长度（防止过短块越截越大）。 */
+const MIN_SYSTEM_BLOCK_KEEP_BYTES = 256
+
 const SDK_JSDOC_LINE_RE = /^([ \t]*)\/\*\*([\s\S]*?)\*\/[ \t]*\r?\n?/gm
 const STANDALONE_FENCE_CLOSE_RE = /^```[ \t]*$/m
 const PTC_TOOL_HEADING_RE = /^Available `run_code` tool `[^\n]+`:[ \t]*$/gm
+const MCP_ONDEMAND_HEADING_MARKER = '### On-demand tools from MCP server '
+const MCP_ONDEMAND_HEADING_LINE_RE = /^### On-demand tools from MCP server [^\n]+$/
+const MARKDOWN_HEADING_LINE_RE = /^#{1,6}\s/
+const MCP_ONDEMAND_ITEM_LINE_RE = /^- ([A-Za-z0-9_./@-]+)(?::\s*(.*))?$/
 
-function clipSingleLineSummary(raw: string, maxChars = 100): string {
+function adjustSurrogateBoundary(text: string, end: number): number {
+  if (end <= 0 || end >= text.length) return Math.max(0, Math.min(end, text.length))
+  const code = text.charCodeAt(end - 1)
+  if (code >= 0xd800 && code <= 0xdbff) return end - 1
+  return end
+}
+
+/**
+ * 在不破坏 UTF-16 代理对的前提下，截取不超过 `maxBytes` UTF-8 字节与 `maxChars` 字符的前缀。
+ * 可选 `preferLineBoundary`：当截断点前 25% 范围内存在换行符时优先回退到行尾。
+ */
+function sliceUtf8Prefix(
+  text: string,
+  maxBytes: number,
+  options?: { maxChars?: number; preferLineBoundary?: boolean },
+): string {
+  const maxChars = options?.maxChars ?? Number.POSITIVE_INFINITY
+  if (maxBytes <= 0 || maxChars <= 0 || text.length === 0) return ''
+  if (text.length <= maxChars && utf8Bytes(text) <= maxBytes) return text
+  let low = 0
+  let high = Math.min(text.length, Number.isFinite(maxChars) ? Math.floor(maxChars) : text.length)
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    const safeMid = adjustSurrogateBoundary(text, mid)
+    if (safeMid === low) {
+      // 下一个字符是代理对，检查包含完整代理对的 mid + 1 是否超限
+      const pairEnd = Math.min(text.length, low + 2)
+      if (pairEnd <= high && utf8Bytes(text.slice(0, pairEnd)) <= maxBytes) {
+        low = pairEnd
+      }
+      break
+    }
+    if (utf8Bytes(text.slice(0, safeMid)) <= maxBytes) {
+      low = safeMid
+    } else {
+      high = safeMid - 1
+    }
+  }
+  let end = adjustSurrogateBoundary(text, low)
+  if (options?.preferLineBoundary && end > 0 && end < text.length) {
+    const minLinePos = Math.floor(end * 0.75)
+    const lastNl = text.lastIndexOf('\n', end - 1)
+    if (lastNl >= minLinePos) {
+      end = lastNl + 1
+    }
+  }
+  return text.slice(0, end)
+}
+
+function clipSingleLineSummary(raw: string, maxChars = 100, maxBytes?: number): string {
   const clean = raw
     .replace(/^\s*\*\s?/gm, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   if (!clean) return ''
-  return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 1).trimEnd()}…`
+  const overChars = clean.length > maxChars
+  const overBytes = maxBytes !== undefined && utf8Bytes(clean) > maxBytes
+  if (!overChars && !overBytes) return clean
+  const ellipsisBytes = utf8Bytes('…')
+  const prefix =
+    maxBytes !== undefined
+      ? sliceUtf8Prefix(clean, Math.max(0, maxBytes - ellipsisBytes), { maxChars: Math.max(0, maxChars - 1) })
+      : clean.slice(0, adjustSurrogateBoundary(clean, Math.max(0, maxChars - 1)))
+  const trimmed = prefix.trimEnd()
+  return trimmed ? `${trimmed}…` : ''
 }
 
 /** 在 `fromIndex` 之后查找首个独占一行的关闭围栏（` ``` `），避免误中注释内嵌反引号。 */
@@ -214,11 +298,61 @@ function findStandaloneClosingFence(text: string, fromIndex: number): number {
 }
 
 /**
+ * 对 TypeScript 签名代码块做字符串字面量安全的空白折叠：
+ * 仅压缩单引号/双引号/模板字面量之外的换行与多余缩进空白，完整保留全部标识符、类型与字面量值。
+ */
+function minifyTypeScriptSignature(code: string): string {
+  let out = ''
+  let quote: '' | "'" | '"' | '`' = ''
+  let escaped = false
+  let pendingSpace = false
+  const NO_SPACE_AFTER = new Set(['{', '(', '[', ';', ',', ':'])
+  const NO_SPACE_BEFORE = new Set(['}', ')', ']', ';', ','])
+  for (let i = 0; i < code.length; i += 1) {
+    const ch = code[i]!
+    if (quote !== '') {
+      out += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === quote) {
+        quote = ''
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      if (pendingSpace && out.length > 0 && !NO_SPACE_AFTER.has(out[out.length - 1]!)) {
+        out += ' '
+      }
+      pendingSpace = false
+      quote = ch
+      out += ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (out.length > 0) pendingSpace = true
+      continue
+    }
+    if (pendingSpace) {
+      const prev = out[out.length - 1]!
+      if (!NO_SPACE_AFTER.has(prev) && !NO_SPACE_BEFORE.has(ch)) {
+        out += ' '
+      }
+      pendingSpace = false
+    }
+    out += ch
+  }
+  return out.length > 0 ? `${out}\n` : ''
+}
+
+/**
  * 压缩 DSH PTC 模式逐工具渲染的 `Available \`run_code\` tool \`<name>\`:` 分节：
  * - `summary`：保留标题行、工具描述的单行摘要（≤100 字符）与完整 TS 签名，移除代码块内全部独立行 JSDoc；
- * - `strip`：移除标题与代码块之间的描述段以及代码块内全部独立行 JSDoc，完整保留标题与 TS 签名。
+ * - `strip`：移除标题与代码块之间的描述段以及代码块内全部独立行 JSDoc，完整保留标题与 TS 签名；
+ * - `minify`：在 `strip` 基础上折叠 TS 代码块内的换行与缩进空白（保护字面量不变）。
  */
-function compactPtcToolSections(text: string, mode: 'summary' | 'strip'): string {
+function compactPtcToolSections(text: string, mode: 'summary' | 'strip' | 'minify'): string {
   if (!text.includes('Available `run_code` tool `')) return text
   PTC_TOOL_HEADING_RE.lastIndex = 0
   const chunks: string[] = []
@@ -239,7 +373,8 @@ function compactPtcToolSections(text: string, mode: 'summary' | 'strip'): string
     const trimmedCode = codeBody.trimStart()
     if (!trimmedCode.startsWith('tools.') && !trimmedCode.startsWith('tools[')) continue
 
-    const compactedCode = codeBody.replace(SDK_JSDOC_LINE_RE, '')
+    const withoutJsdoc = codeBody.replace(SDK_JSDOC_LINE_RE, '')
+    const compactedCode = mode === 'minify' ? minifyTypeScriptSignature(withoutJsdoc) : withoutJsdoc
     const rawDesc = between.trim()
     let descPart = ''
     if (mode === 'summary' && rawDesc.length > 0) {
@@ -256,7 +391,67 @@ function compactPtcToolSections(text: string, mode: 'summary' | 'strip'): string
   return chunks.join('')
 }
 
-export type SystemBudgetCompactionMode = 'summary' | 'strip'
+/**
+ * 压缩 DSH `@deepseek-ai/dsh-mcp-client` 渲染的 `### On-demand tools from MCP server <name>` 目录节：
+ * - `summary`：保留标题、加载器说明与全部精确工具名，将每条工具描述收紧至 ≤48 字符 / ≤64 UTF-8 字节；
+ * - `strip`：保留标题、加载器说明与全部精确工具名（紧凑列表），省去冗长描述，工具仍可按原名调用 `load_tools`。
+ */
+function compactMcpOnDemandSections(text: string, mode: 'summary' | 'strip'): string {
+  if (!text.includes(MCP_ONDEMAND_HEADING_MARKER)) return text
+  const srcLines = text.split(/\r?\n/)
+  const out: string[] = []
+  let inCatalog = false
+  let changed = false
+  let strippedNames: string[] = []
+
+  const flushStripped = (): void => {
+    if (strippedNames.length === 0) return
+    out.push(`[Tool descriptions omitted for prompt budget; load by exact name: ${strippedNames.join(', ')}]`)
+    strippedNames = []
+  }
+
+  for (const line of srcLines) {
+    if (MCP_ONDEMAND_HEADING_LINE_RE.test(line)) {
+      flushStripped()
+      inCatalog = true
+      out.push(line)
+      continue
+    }
+    if (inCatalog && MARKDOWN_HEADING_LINE_RE.test(line)) {
+      flushStripped()
+      inCatalog = false
+      out.push(line)
+      continue
+    }
+    if (inCatalog) {
+      const item = MCP_ONDEMAND_ITEM_LINE_RE.exec(line)
+      if (item) {
+        const toolName = item[1]!
+        const desc = (item[2] ?? '').trim()
+        if (mode === 'summary') {
+          const shortDesc = clipSingleLineSummary(desc, MCP_CATALOG_SUMMARY_MAX_CHARS, MCP_CATALOG_SUMMARY_MAX_BYTES)
+          const nextLine = shortDesc ? `- ${toolName}: ${shortDesc}` : `- ${toolName}`
+          if (nextLine !== line) changed = true
+          out.push(nextLine)
+        } else {
+          changed = true
+          strippedNames.push(toolName)
+        }
+        continue
+      }
+      if (line.trim().length > 0) {
+        flushStripped()
+      }
+      if (strippedNames.length === 0) out.push(line)
+      continue
+    }
+    out.push(line)
+  }
+  flushStripped()
+  return changed ? out.join('\n') : text
+}
+
+export type SystemBudgetCompactionMode = 'summary' | 'strip' | 'minify'
 
 interface SystemBudgetCompactionResult {
   readonly messages: readonly RequestMessage[]
@@ -266,8 +461,10 @@ interface SystemBudgetCompactionResult {
 }
 
 /**
- * 当首条或冷重放消息总量超出 `budget` 时，优先渐进压缩 `role === 'system'` 中的 PTC SDK JSDoc 注释，
- * 避免 `system` 消息自身突破 `agy acp` 单次 `USER_INPUT` 上限导致末尾用户请求被截断。
+ * 当首条或冷重放消息总量超出 `budget` 时，渐进压缩 `role === 'system'` 中的 PTC SDK 声明与 MCP On-demand 工具目录：
+ * 1. `summary`：PTC 单行摘要 + 去 JSDoc，MCP On-demand 描述收紧至 ≤48 字 / ≤64B；
+ * 2. `strip`：PTC 剥离描述与 JSDoc，MCP On-demand 折叠为精确工具名清单；
+ * 3. `minify`：在 `strip` 基础上折叠 PTC TS 签名代码块内的换行与缩进空白。
  * 始终返回新对象，绝不原地修改调用方的 `messages`。
  */
 function compactSystemMessagesForBudget(
@@ -287,7 +484,8 @@ function compactSystemMessagesForBudget(
       let changed = false
       const content = message.content.map((block) => {
         if (block.type !== 'text') return block
-        const compacted = compactPtcToolSections(block.text, mode)
+        const mcpMode = mode === 'summary' ? 'summary' : 'strip'
+        const compacted = compactMcpOnDemandSections(compactPtcToolSections(block.text, mode), mcpMode)
         if (compacted !== block.text) {
           changed = true
           return { ...block, text: compacted }
@@ -296,19 +494,22 @@ function compactSystemMessagesForBudget(
       })
       return changed ? ({ ...message, content } as RequestMessage) : message
     })
-  const summarized = applyMode('summary')
-  const summarizedBytes = totalBytes(summarized)
-  if (summarizedBytes <= budget) {
-    const savedBytes = Math.max(0, originalBytes - summarizedBytes)
-    return savedBytes > 0
-      ? { messages: summarized, originalBytes, mode: 'summary', savedBytes }
-      : { messages, originalBytes, savedBytes: 0 }
+  let bestMessages: readonly RequestMessage[] = messages
+  let bestBytes = originalBytes
+  let bestMode: SystemBudgetCompactionMode | undefined
+  for (const mode of ['summary', 'strip', 'minify'] as const) {
+    const candidate = applyMode(mode)
+    const candidateBytes = totalBytes(candidate)
+    if (candidateBytes < bestBytes) {
+      bestMessages = candidate
+      bestBytes = candidateBytes
+      bestMode = mode
+    }
+    if (bestBytes <= budget) break
   }
-  const stripped = applyMode('strip')
-  const strippedBytes = totalBytes(stripped)
-  const savedBytes = Math.max(0, originalBytes - strippedBytes)
-  if (savedBytes > 0) {
-    return { messages: stripped, originalBytes, mode: 'strip', savedBytes }
+  const savedBytes = Math.max(0, originalBytes - bestBytes)
+  if (bestMode && savedBytes > 0) {
+    return { messages: bestMessages, originalBytes, mode: bestMode, savedBytes }
   }
   return { messages, originalBytes, savedBytes: 0 }
 }
@@ -374,10 +575,28 @@ export interface FullPromptBudgetReport {
   droppedNotices: number
   /** 通过历史段当前请求去重节省的 UTF-8 字节数（正文仍在末尾 `<dsh-current-request>` 完整保留）。 */
   dedupedCurrentRequestSavedBytes?: number
-  /** 若触发了 PTC SDK system 注释渐进压缩，记录最终档位。 */
+  /** 若触发了 system（PTC SDK / MCP On-demand 目录）渐进压缩，记录最终档位。 */
   compactedSystemMode?: SystemBudgetCompactionMode
-  /** 通过 PTC SDK system 注释压缩节省的 UTF-8 字节数。 */
+  /** 通过 system 渐进压缩节省的 UTF-8 字节数。 */
   compactedSystemSavedBytes?: number
+  /** 极端超限时外置到临时文件的系统提示词段落数。 */
+  spilledSystemBlocks?: number
+  /** 系统提示词外置到临时文件节省的 UTF-8 字节数。 */
+  spilledSystemSavedBytes?: number
+  /** 系统提示词外置落盘的临时文件路径列表。 */
+  spilledSystemPaths?: readonly string[]
+  /** 因单条正文过长而外置到临时文件的用户消息数。 */
+  spilledUserMessages?: number
+  /** 超长用户消息外置到临时文件节省的 UTF-8 字节数。 */
+  spilledUserSavedBytes?: number
+  /** 超长用户消息外置落盘的临时文件路径列表。 */
+  spilledUserPaths?: readonly string[]
+  /** 无可用只读文件工具时，触发兜底截断的系统提示词段落数。 */
+  truncatedSystemBlocks?: number
+  /** 兜底截断系统提示词节省的 UTF-8 字节数。 */
+  truncatedSystemSavedBytes?: number
+  /** 无可用只读文件工具时，单条超长用户消息触发兜底截断节省的 UTF-8 字节数。 */
+  truncatedUserSavedBytes?: number
 }
 
 export interface FullPromptOptions extends ImageContentOptions {
@@ -386,7 +605,34 @@ export interface FullPromptOptions extends ImageContentOptions {
   byteBudget?: number
   /** 是否已开启 `agy` 原生 Nano Banana（`generate_image`）生图能力。 */
   enableNativeImageGeneration?: boolean
+  /** 超限系统指令或超长用户消息的私有临时文件外置写入器；未提供或无读工具时优雅回退。 */
+  promptSpill?: PromptSpillWriter
   onBudget?: (report: FullPromptBudgetReport) => void
+}
+
+export interface DeltaPromptBudgetReport {
+  /** 处理前增量文本总字节数。 */
+  originalBytes: number
+  /** 处理后增量文本总字节数。 */
+  finalBytes: number
+  /** 外置到临时文件的超长消息条数。 */
+  spilledMessages: number
+  /** 外置节省的 UTF-8 字节数。 */
+  spilledSavedBytes: number
+  /** 外置生成的临时文件路径列表。 */
+  spilledPaths: readonly string[]
+  /** 无可用只读工具时兜底截断的消息条数。 */
+  truncatedMessages: number
+  /** 兜底截断节省的 UTF-8 字节数。 */
+  truncatedSavedBytes: number
+}
+
+export interface DeltaPromptOptions extends ImageContentOptions {
+  /** 增量单次发送字节预算；未传入或 `Infinity` 时不做额外裁剪。 */
+  byteBudget?: number
+  /** 超长增量消息的私有临时文件外置写入器。 */
+  promptSpill?: PromptSpillWriter
+  onBudget?: (report: DeltaPromptBudgetReport) => void
 }
 
 function elidedToolMessage(message: RequestMessage, originalBytes: number): RequestMessage {
@@ -616,6 +862,251 @@ export function fitMessagesToBudget(
   return { messages: result, report }
 }
 
+function canSpillToTempFile(writer: PromptSpillWriter | undefined): writer is PromptSpillWriter {
+  return writer !== undefined && writer.readToolHint !== 'none'
+}
+
+function extractPlainTextBody(message: RequestMessage): string {
+  const parts: string[] = []
+  for (const block of message.content) {
+    if (block.type === 'text' && block.text.length > 0) parts.push(block.text)
+  }
+  return parts.join('\n')
+}
+
+function replaceMessageTextContent(message: RequestMessage, text: string): RequestMessage {
+  const nonTextBlocks = message.content.filter((block) => block.type !== 'text')
+  return { ...message, content: [{ type: 'text', text }, ...nonTextBlocks] } as RequestMessage
+}
+
+function buildCurrentRequestBlockFromMessage(message: RequestMessage): ContentBlock {
+  const parts: string[] = []
+  for (const block of message.content) {
+    if (block.type === 'text') parts.push(block.text)
+    else if (block.type === 'image') parts.push('[本条消息附带图片，见上文对应的消息块]')
+    else parts.push(`[本条消息附带 ${block.type} 内容，见上文对应的消息块]`)
+  }
+  const body = parts.join('\n').trim()
+  return textBlock(
+    [
+      CURRENT_REQUEST_OPEN,
+      CURRENT_REQUEST_NOTICE_TEXT,
+      body === '' ? '（本条消息没有文本内容）' : body,
+      CURRENT_REQUEST_CLOSE,
+    ].join('\n'),
+  )
+}
+
+interface UserOverflowResult {
+  readonly messages: readonly RequestMessage[]
+  readonly current: ContentBlock | undefined
+  readonly fixedBytes: number
+  readonly spilledMessages: number
+  readonly savedBytes: number
+  readonly paths: readonly string[]
+}
+
+/**
+ * 仅当整包超预算且单条最新用户消息正文自身超过内联上限时，将其完整正文外置到私有临时文件，
+ * 内联保留开头预览与读取指引，避免巨型单条用户输入挤爆 `agy acp` 单次 `USER_INPUT` 上限。
+ * 普通长度用户消息永远完整内联直达，享有最高预算优先级。
+ */
+async function spillOversizedCurrentUserForBudget(
+  originalMessages: readonly RequestMessage[],
+  workingMessages: readonly RequestMessage[],
+  current: ContentBlock | undefined,
+  headerBytes: number,
+  fixedBytes: number,
+  budget: number,
+  promptSpill: PromptSpillWriter | undefined,
+  wasDeduped: boolean,
+): Promise<UserOverflowResult> {
+  const noChange: UserOverflowResult = {
+    messages: workingMessages,
+    current,
+    fixedBytes,
+    spilledMessages: 0,
+    savedBytes: 0,
+    paths: [],
+  }
+  if (!Number.isFinite(budget) || !canSpillToTempFile(promptSpill)) return noChange
+  const currentTotal = fixedBytes + workingMessages.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
+  if (currentTotal <= budget) return noChange
+
+  const latest = latestUserRequest(originalMessages)
+  const latestIndex = latest ? originalMessages.lastIndexOf(latest) : -1
+  if (!latest || latestIndex < 0) return noChange
+
+  const fullText = extractPlainTextBody(latest)
+  const fullTextBytes = utf8Bytes(fullText)
+  const userInlineCap = Math.min(
+    MAX_INLINE_USER_MESSAGE_BYTES,
+    Math.max(8_000, Math.floor(Math.max(0, budget - headerBytes) * 0.5)),
+  )
+  if (fullTextBytes <= userInlineCap) return noChange
+
+  const entry = await promptSpill.write({ kind: 'user', content: fullText })
+  const previewBudget = Math.min(USER_SPILL_PREVIEW_BYTES, Math.max(0, userInlineCap - 512))
+  const preview = sliceUtf8Prefix(fullText, previewBudget, { preferLineBoundary: true }).trimEnd()
+  const instruction = formatPromptSpillInstruction({
+    kind: 'user',
+    entry,
+    readToolHint: promptSpill.readToolHint,
+    hasInlinePrefix: preview.length > 0,
+  })
+  const compactText = preview.length > 0 ? `${preview}\n\n${instruction}` : instruction
+  const compactUserMsg = replaceMessageTextContent(latest, compactText)
+  const nextCurrent = current ? buildCurrentRequestBlockFromMessage(compactUserMsg) : undefined
+  const nextFixedBytes = headerBytes + (nextCurrent && nextCurrent.type === 'text' ? utf8Bytes(nextCurrent.text) : 0)
+  const nextMessages = [...workingMessages]
+  if (!wasDeduped && latestIndex < nextMessages.length) {
+    nextMessages[latestIndex] = compactUserMsg
+  }
+  const nextTotal = nextFixedBytes + nextMessages.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
+  const savedBytes = Math.max(0, currentTotal - nextTotal)
+  if (savedBytes === 0) return noChange
+  return {
+    messages: nextMessages,
+    current: nextCurrent,
+    fixedBytes: nextFixedBytes,
+    spilledMessages: 1,
+    savedBytes,
+    paths: [entry.path],
+  }
+}
+
+interface SystemOverflowResult {
+  readonly messages: readonly RequestMessage[]
+  readonly finalBytes: number
+  readonly spilledBlocks: number
+  readonly spilledSavedBytes: number
+  readonly spilledPaths: readonly string[]
+  readonly truncatedBlocks: number
+  readonly truncatedSavedBytes: number
+}
+
+/**
+ * 最后一道防线：仅当渐进压缩与历史裁剪全部完成后总量仍超 `budget` 时触发。
+ * 优先从最大的 `role === "system"` 文本块尾部外置到私有临时文件并附加读取指引
+ * （若会话无可用只读工具则退回带显式字节数的尾部安全截断），保证末尾用户请求完整送达。
+ */
+async function overflowSystemForBudget(
+  messages: readonly RequestMessage[],
+  fixedBytes: number,
+  budget: number,
+  promptSpill: PromptSpillWriter | undefined,
+): Promise<SystemOverflowResult> {
+  const sizes = messages.map((message) => utf8Bytes(encodeMessage(message)))
+  let total = fixedBytes + sizes.reduce((sum, size) => sum + size, 0)
+  if (!Number.isFinite(budget) || total <= budget) {
+    return {
+      messages,
+      finalBytes: total,
+      spilledBlocks: 0,
+      spilledSavedBytes: 0,
+      spilledPaths: [],
+      truncatedBlocks: 0,
+      truncatedSavedBytes: 0,
+    }
+  }
+
+  interface CandidateBlock {
+    readonly msgIndex: number
+    readonly blockIndex: number
+    readonly bytes: number
+  }
+  const candidates: CandidateBlock[] = []
+  for (let msgIndex = 0; msgIndex < messages.length; msgIndex += 1) {
+    const message = messages[msgIndex]
+    if (message?.role !== 'system') continue
+    for (let blockIndex = 0; blockIndex < message.content.length; blockIndex += 1) {
+      const block = message.content[blockIndex]
+      if (block?.type !== 'text') continue
+      const bytes = utf8Bytes(block.text)
+      if (bytes > MIN_SYSTEM_BLOCK_KEEP_BYTES) {
+        candidates.push({ msgIndex, blockIndex, bytes })
+      }
+    }
+  }
+  candidates.sort((a, b) => b.bytes - a.bytes)
+
+  const working = [...messages]
+  const workingSizes = [...sizes]
+  const canSpill = canSpillToTempFile(promptSpill)
+  let spilledBlocks = 0
+  let spilledSavedBytes = 0
+  const spilledPaths: string[] = []
+  let truncatedBlocks = 0
+  let truncatedSavedBytes = 0
+
+  for (const candidate of candidates) {
+    if (total <= budget) break
+    const message = working[candidate.msgIndex]
+    if (!message) continue
+    const block = message.content[candidate.blockIndex]
+    if (block?.type !== 'text') continue
+    const blockText = block.text
+    const blockBytes = utf8Bytes(blockText)
+    const excess = total - budget
+    const noticeReserve = canSpill ? 560 : 200
+    const targetKeepBytes = blockBytes - excess - noticeReserve
+    const prefix =
+      targetKeepBytes >= MIN_SYSTEM_BLOCK_KEEP_BYTES
+        ? sliceUtf8Prefix(blockText, targetKeepBytes, { preferLineBoundary: true })
+        : ''
+    const tailContent = prefix.length > 0 ? blockText.slice(prefix.length) : blockText
+    if (tailContent.length === 0) continue
+
+    let replacement: string
+    let spillPath: string | undefined
+    if (canSpill) {
+      const entry = await promptSpill.write({ kind: 'system', content: tailContent })
+      spillPath = entry.path
+      const instruction = formatPromptSpillInstruction({
+        kind: 'system',
+        entry,
+        readToolHint: promptSpill.readToolHint,
+        hasInlinePrefix: prefix.length > 0,
+      })
+      replacement = prefix.length > 0 ? `${prefix.trimEnd()}\n\n${instruction}` : instruction
+    } else {
+      const droppedBytes = utf8Bytes(tailContent)
+      const notice = `[DSH 字节预算兜底：已截断本系统提示词段落末尾约 ${droppedBytes} 字节，以确保当前用户请求完整送达。]`
+      replacement = prefix.length > 0 ? `${prefix.trimEnd()}\n\n${notice}` : notice
+    }
+
+    const nextContent = message.content.map((item, idx) =>
+      idx === candidate.blockIndex && item.type === 'text' ? { ...item, text: replacement } : item,
+    )
+    const nextMessage = { ...message, content: nextContent } as RequestMessage
+    const prevSize = workingSizes[candidate.msgIndex] ?? 0
+    const nextSize = utf8Bytes(encodeMessage(nextMessage))
+    if (nextSize >= prevSize) continue
+    const saved = prevSize - nextSize
+    working[candidate.msgIndex] = nextMessage
+    workingSizes[candidate.msgIndex] = nextSize
+    total -= saved
+    if (spillPath !== undefined) {
+      spilledBlocks += 1
+      spilledSavedBytes += saved
+      spilledPaths.push(spillPath)
+    } else {
+      truncatedBlocks += 1
+      truncatedSavedBytes += saved
+    }
+  }
+
+  return {
+    messages: working,
+    finalBytes: total,
+    spilledBlocks,
+    spilledSavedBytes,
+    spilledPaths,
+    truncatedBlocks,
+    truncatedSavedBytes,
+  }
+}
+
 export async function buildFullPrompt(
   system: string | undefined,
   messages: readonly RequestMessage[],
@@ -626,20 +1117,94 @@ export async function buildFullPrompt(
   if (hasPriorConversation(messages)) {
     content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
   }
-  const current = currentRequestBlock(messages)
-  const fixedBytes = [...content, ...(current ? [current] : [])].reduce(
-    (sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0),
-    0,
-  )
+  const headerBytes = content.reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
+  const initialCurrent = currentRequestBlock(messages)
+  const initialFixedBytes =
+    headerBytes + (initialCurrent && initialCurrent.type === 'text' ? utf8Bytes(initialCurrent.text) : 0)
   const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
-  const deduped = dedupeCurrentRequestForBudget(messages, current !== undefined, fixedBytes, budget)
-  const prepared = compactSystemMessagesForBudget(deduped.messages, fixedBytes, budget)
+  const deduped = dedupeCurrentRequestForBudget(messages, initialCurrent !== undefined, initialFixedBytes, budget)
+  const userOverflow = await spillOversizedCurrentUserForBudget(
+    messages,
+    deduped.messages,
+    initialCurrent,
+    headerBytes,
+    initialFixedBytes,
+    budget,
+    options.promptSpill,
+    deduped.savedBytes > 0,
+  )
+  let current = userOverflow.current
+  const fixedBytes = userOverflow.fixedBytes
+  const prepared = compactSystemMessagesForBudget(userOverflow.messages, fixedBytes, budget)
   const fitted = fitMessagesToBudget(prepared.messages, fixedBytes, budget)
+  const systemOverflow = await overflowSystemForBudget(fitted.messages, fixedBytes, budget, options.promptSpill)
+  let finalMessages = systemOverflow.messages
+  let finalBytes = systemOverflow.finalBytes
+  let truncatedUserSavedBytes = 0
+  // 无只读工具时（例如纯 chat 预设），若单条超长用户消息在压缩并截断全部系统块后仍超预算，作最终安全尾部截断兜底。
+  if (Number.isFinite(budget) && finalBytes > budget && !canSpillToTempFile(options.promptSpill)) {
+    const latestOrig = latestUserRequest(messages)
+    if (latestOrig) {
+      const fullUserText = extractPlainTextBody(latestOrig)
+      const fullUserBytes = utf8Bytes(fullUserText)
+      const excess = finalBytes - budget
+      const keepCap = Math.max(0, fullUserBytes - excess - 240)
+      if (fullUserBytes > keepCap) {
+        const preview = sliceUtf8Prefix(fullUserText, keepCap, { preferLineBoundary: true }).trimEnd()
+        const droppedBytes = Math.max(0, fullUserBytes - utf8Bytes(preview))
+        const notice = `[DSH 字节预算兜底：本条用户消息正文过长，已截断末尾约 ${droppedBytes} 字节以避免触发 agy 静默截断。]`
+        const compactText = preview.length > 0 ? `${preview}\n\n${notice}` : notice
+        const compactMsg = replaceMessageTextContent(latestOrig, compactText)
+        const nextCurrent = current ? buildCurrentRequestBlockFromMessage(compactMsg) : undefined
+        const nextCurrentBytes = nextCurrent && nextCurrent.type === 'text' ? utf8Bytes(nextCurrent.text) : 0
+        const prevCurrentBytes = current && current.type === 'text' ? utf8Bytes(current.text) : 0
+        let nextMessages = finalMessages
+        if (deduped.savedBytes === 0) {
+          const latestInFinal = latestUserRequest(finalMessages)
+          const idx = latestInFinal ? finalMessages.lastIndexOf(latestInFinal) : -1
+          if (idx >= 0) {
+            nextMessages = finalMessages.map((m, i) => (i === idx ? compactMsg : m))
+          }
+        }
+        const nextMsgBytes = nextMessages.reduce((sum, m) => sum + utf8Bytes(encodeMessage(m)), 0)
+        const prevMsgBytes = finalMessages.reduce((sum, m) => sum + utf8Bytes(encodeMessage(m)), 0)
+        const saved = prevCurrentBytes - nextCurrentBytes + (prevMsgBytes - nextMsgBytes)
+        if (saved > 0) {
+          current = nextCurrent
+          finalMessages = nextMessages
+          finalBytes -= saved
+          truncatedUserSavedBytes = saved
+        }
+      }
+    }
+  }
   const report: FullPromptBudgetReport = {
     ...fitted.report,
     originalBytes: deduped.originalBytes,
+    finalBytes,
     ...(deduped.savedBytes > 0 ? { dedupedCurrentRequestSavedBytes: deduped.savedBytes } : {}),
     ...(prepared.mode ? { compactedSystemMode: prepared.mode, compactedSystemSavedBytes: prepared.savedBytes } : {}),
+    ...(systemOverflow.spilledBlocks > 0
+      ? {
+          spilledSystemBlocks: systemOverflow.spilledBlocks,
+          spilledSystemSavedBytes: systemOverflow.spilledSavedBytes,
+          spilledSystemPaths: systemOverflow.spilledPaths,
+        }
+      : {}),
+    ...(userOverflow.spilledMessages > 0
+      ? {
+          spilledUserMessages: userOverflow.spilledMessages,
+          spilledUserSavedBytes: userOverflow.savedBytes,
+          spilledUserPaths: userOverflow.paths,
+        }
+      : {}),
+    ...(systemOverflow.truncatedBlocks > 0
+      ? {
+          truncatedSystemBlocks: systemOverflow.truncatedBlocks,
+          truncatedSystemSavedBytes: systemOverflow.truncatedSavedBytes,
+        }
+      : {}),
+    ...(truncatedUserSavedBytes > 0 ? { truncatedUserSavedBytes } : {}),
   }
   if (
     report.elidedToolResults > 0 ||
@@ -647,21 +1212,107 @@ export async function buildFullPrompt(
     report.droppedMessages > 0 ||
     report.droppedNotices > 0 ||
     report.dedupedCurrentRequestSavedBytes !== undefined ||
-    report.compactedSystemMode !== undefined
+    report.compactedSystemMode !== undefined ||
+    report.spilledSystemBlocks !== undefined ||
+    report.spilledUserMessages !== undefined ||
+    report.truncatedSystemBlocks !== undefined ||
+    report.truncatedUserSavedBytes !== undefined
   ) {
     options.onBudget?.(report)
   }
-  await appendMessageContent(content, fitted.messages, options)
+  await appendMessageContent(content, finalMessages, options)
   if (current) content.push(current)
   return content
 }
 
 export async function buildDeltaPrompt(
   messages: readonly RequestMessage[],
-  options: ImageContentOptions,
+  options: DeltaPromptOptions,
 ): Promise<ContentBlock[]> {
+  const budget = options.byteBudget
+  let working: readonly RequestMessage[] = messages
+  if (budget !== undefined && Number.isFinite(budget)) {
+    const sizes = messages.map((message) => utf8Bytes(encodeMessage(message)))
+    const originalBytes = sizes.reduce((sum, size) => sum + size, 0)
+    if (originalBytes > budget) {
+      const mutable = [...messages]
+      const mutableSizes = [...sizes]
+      let total = originalBytes
+      const spillWriter = canSpillToTempFile(options.promptSpill) ? options.promptSpill : undefined
+      let spilledMessages = 0
+      let spilledSavedBytes = 0
+      const spilledPaths: string[] = []
+      let truncatedMessages = 0
+      let truncatedSavedBytes = 0
+
+      const order = mutable
+        .map((message, index) => ({ index, size: mutableSizes[index] ?? 0, message }))
+        .filter((item) => extractPlainTextBody(item.message).length > 0)
+        .sort((a, b) => b.size - a.size)
+
+      for (const item of order) {
+        if (total <= budget) break
+        const message = mutable[item.index]
+        if (!message) continue
+        const fullText = extractPlainTextBody(message)
+        const fullTextBytes = utf8Bytes(fullText)
+        const excess = total - budget
+        const kind = message.role === 'system' ? 'system' : 'user'
+        const previewCap = spillWriter
+          ? Math.min(USER_SPILL_PREVIEW_BYTES, Math.max(0, fullTextBytes - excess - 512))
+          : Math.max(0, fullTextBytes - excess - 240)
+        const preview = sliceUtf8Prefix(fullText, previewCap, { preferLineBoundary: true }).trimEnd()
+        let compactText: string
+        let spillPath: string | undefined
+        if (spillWriter) {
+          const entry = await spillWriter.write({ kind, content: fullText })
+          spillPath = entry.path
+          const instruction = formatPromptSpillInstruction({
+            kind,
+            entry,
+            readToolHint: spillWriter.readToolHint,
+            hasInlinePrefix: preview.length > 0,
+          })
+          compactText = preview.length > 0 ? `${preview}\n\n${instruction}` : instruction
+        } else {
+          const droppedBytes = Math.max(0, fullTextBytes - utf8Bytes(preview))
+          const notice = `[DSH 字节预算兜底：本条消息正文过长，已截断末尾约 ${droppedBytes} 字节以避免触发 agy 静默截断。]`
+          compactText = preview.length > 0 ? `${preview}\n\n${notice}` : notice
+        }
+        const replaced = replaceMessageTextContent(message, compactText)
+        const prevSize = mutableSizes[item.index] ?? 0
+        const nextSize = utf8Bytes(encodeMessage(replaced))
+        if (nextSize >= prevSize) continue
+        const saved = prevSize - nextSize
+        mutable[item.index] = replaced
+        mutableSizes[item.index] = nextSize
+        total -= saved
+        if (spillPath !== undefined) {
+          spilledMessages += 1
+          spilledSavedBytes += saved
+          spilledPaths.push(spillPath)
+        } else {
+          truncatedMessages += 1
+          truncatedSavedBytes += saved
+        }
+      }
+
+      if (spilledMessages > 0 || truncatedMessages > 0) {
+        working = mutable
+        options.onBudget?.({
+          originalBytes,
+          finalBytes: total,
+          spilledMessages,
+          spilledSavedBytes,
+          spilledPaths,
+          truncatedMessages,
+          truncatedSavedBytes,
+        })
+      }
+    }
+  }
   const content: ContentBlock[] = []
-  await appendMessageContent(content, messages, options)
+  await appendMessageContent(content, working, options)
   return content
 }
 

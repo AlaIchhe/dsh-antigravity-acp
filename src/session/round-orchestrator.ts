@@ -34,6 +34,9 @@ import {
   buildFullPrompt,
   buildMidTurnHostContent,
   buildToolResultContent,
+  createTempPromptSpillWriter,
+  detectPromptReadToolHint,
+  FULL_PROMPT_BYTE_BUDGET,
   hasPriorConversation,
   hasPriorProviderConversation,
   type ImageContentOptions,
@@ -648,11 +651,28 @@ export class RoundOrchestrator {
     let promptContent: PromptContent
     try {
       const imageOpts = this.#deps.imageOptions(options.signal)
+      const promptSpill = createTempPromptSpillWriter({ readToolHint: detectPromptReadToolHint(tools) })
       if (reused && live) {
         const delta = incrementalMessages(options.messages, deltaStartIndex ?? live.sentCount, {
           skipToolResults: live.cancelled === true,
         })
-        promptContent = await buildDeltaPrompt(delta, imageOpts)
+        promptContent = await buildDeltaPrompt(delta, {
+          ...imageOpts,
+          byteBudget: FULL_PROMPT_BYTE_BUDGET,
+          promptSpill,
+          onBudget: (report) => {
+            const notes: string[] = []
+            if (report.spilledMessages > 0) {
+              notes.push(`外置超长消息 ${report.spilledMessages} 条(省 ${report.spilledSavedBytes}B)`)
+            }
+            if (report.truncatedMessages > 0) {
+              notes.push(`兜底截断消息 ${report.truncatedMessages} 条(省 ${report.truncatedSavedBytes}B)`)
+            }
+            this.#deps.log?.warn(
+              `antigravity-acp: 增量请求超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，${notes.join('、')}`,
+            )
+          },
+        })
       } else if (compactionFork) {
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,
@@ -665,6 +685,7 @@ export class RoundOrchestrator {
           ...imageOpts,
           toolPlan: this.#deps.bridge.exposedToolsPlan(bridgeOwner),
           enableNativeImageGeneration: nativeImageGenEnabled,
+          promptSpill,
           onBudget: (report) => {
             const extraNotes: string[] = []
             if (report.elidedAssistantMessages > 0) {
@@ -678,8 +699,26 @@ export class RoundOrchestrator {
             }
             if (report.compactedSystemMode !== undefined) {
               extraNotes.push(
-                `压缩 PTC SDK 注释(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`,
+                `压缩系统工具目录/SDK(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`,
               )
+            }
+            if ((report.spilledUserMessages ?? 0) > 0) {
+              extraNotes.push(
+                `外置超长用户消息 ${report.spilledUserMessages} 条(省 ${report.spilledUserSavedBytes ?? 0}B)`,
+              )
+            }
+            if ((report.spilledSystemBlocks ?? 0) > 0) {
+              extraNotes.push(
+                `外置系统提示词 ${report.spilledSystemBlocks} 块(省 ${report.spilledSystemSavedBytes ?? 0}B)`,
+              )
+            }
+            if ((report.truncatedSystemBlocks ?? 0) > 0) {
+              extraNotes.push(
+                `兜底截断系统提示词 ${report.truncatedSystemBlocks} 块(省 ${report.truncatedSystemSavedBytes ?? 0}B)`,
+              )
+            }
+            if ((report.truncatedUserSavedBytes ?? 0) > 0) {
+              extraNotes.push(`兜底截断超长用户消息省 ${report.truncatedUserSavedBytes}B`)
             }
             const suffix = extraNotes.length > 0 ? `、${extraNotes.join('、')}` : ''
             this.#deps.log?.warn(
