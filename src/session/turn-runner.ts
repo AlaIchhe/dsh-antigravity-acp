@@ -551,7 +551,8 @@ export class PromptTurn {
       }
     }
     this.#flushPendingNotice()
-    this.finishRound(this.#usage.finish(response.usage))
+    // agy 的末帧总账不属于 SDK 2.x PromptResponse；与 turnUsage 同样按原生六桶校验。
+    this.finishRound(this.#usage.finish('usage' in response ? response.usage : undefined))
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {

@@ -14,11 +14,8 @@ import type {
   AnyResponse,
   CancelNotification,
   ClientCapabilities,
-  ForkSessionRequest,
-  ForkSessionResponse,
   Implementation,
   InitializeRequest,
-  InitializeResponse,
   JsonRpcId,
   NewSessionRequest,
   NewSessionResponse,
@@ -35,6 +32,8 @@ import type {
   SetSessionModeResponse,
   Stream,
 } from '@agentclientprotocol/sdk'
+// SDK 2.x 的 ACP v1 stable 不含 session/fork 及其能力位。
+import type { ForkSessionRequest, ForkSessionResponse, InitializeResponse } from '@agentclientprotocol/sdk/unstable'
 import { isRecord } from '../core/guards.js'
 import type { ProxySettings } from '../runtime/proxy.js'
 

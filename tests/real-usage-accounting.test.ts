@@ -7,7 +7,7 @@
  * 对照原始 ACP 通知、DSH 每步用量和整轮响应。隐藏重试只比较最后一次模型调用。
  */
 
-import type { Usage } from '@agentclientprotocol/sdk'
+import type { Usage } from '@agentclientprotocol/sdk/unstable'
 import type {
   ContentBlock,
   GenerateOptions,
@@ -167,7 +167,10 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
       expect(frames.length).toBeGreaterThan(1)
       assertStep(frames, frames.length - 1, result.usage)
       const raw = frames.at(-1)!.cumulative
-      const aggregate = raw.inputTokens + raw.cachedReadTokens! + raw.cachedWriteTokens!
+      if (raw.inputTokens == null || raw.cachedReadTokens == null || raw.cachedWriteTokens == null) {
+        throw new Error('缺少 agy 原生输入或缓存计数')
+      }
+      const aggregate = raw.inputTokens + raw.cachedReadTokens + raw.cachedWriteTokens
       const prompt = result.usage.inputTokens + result.usage.cacheReadTokens! + result.usage.cacheWriteTokens!
       console.info('#51', {
         failedCalls: failure.mock.calls.length,

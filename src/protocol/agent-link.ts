@@ -623,7 +623,7 @@ export class AgentLink implements AsyncDisposable {
    * 校验客户端拟挂载的 HTTP / SSE MCP Server 是否被对端明确拒绝。
    * 仅在服务端明确返回 `http: false` / `sse: false` 时拦截，兼容未显式声明该字段的版本。
    */
-  #assertMcpCapabilities(mcpServers: NewSessionRequest['mcpServers'] | undefined): void {
+  #assertMcpCapabilities(mcpServers: NewSessionRequest['mcpServers'] | ForkSessionRequest['mcpServers']): void {
     const mcpCapabilities = this.#initializeResponse?.agentCapabilities?.mcpCapabilities
     for (const server of mcpServers ?? []) {
       if ('type' in server && server.type === 'http' && mcpCapabilities?.http === false) {

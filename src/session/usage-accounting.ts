@@ -1,5 +1,5 @@
 /** 每次 ACP session/prompt 独立记账，同一回合内的工具续轮共享累计值。 */
-import type { Usage, UsageUpdate } from '@agentclientprotocol/sdk'
+import type { UsageUpdate } from '@agentclientprotocol/sdk'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import { isRecord } from '../core/guards.js'
 
@@ -85,7 +85,7 @@ export class TurnUsageAccounting {
     return typeof pending === 'number' ? undefined : pending
   }
 
-  finish(raw?: Usage | null): TokenUsage | undefined {
+  finish(raw?: unknown): TokenUsage | undefined {
     const used = typeof this.#pending === 'number' ? this.#pending : undefined
     const pending = this.takeStep()
     if (raw == null) return pending
