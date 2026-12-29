@@ -4,7 +4,13 @@
  */
 import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type {} from '@deepseek-ai/dsh-compaction/types'
-import type { AssistantMessage, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type {
+  AssistantMessage,
+  RequestMessage,
+  SystemPromptMessageSource,
+  SystemPromptSectionState,
+  ToolSchema,
+} from '@deepseek-ai/dsh-llm'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
 import { AGY_ADAPTER_ERROR } from '../core/errors.js'
@@ -196,17 +202,66 @@ function buildHeaderBlocks(
  */
 export const FULL_PROMPT_BYTE_BUDGET = 140_000
 
+export type PromptBudgetPath = 'full' | 'delta' | 'compaction-delta'
+
+export interface PromptOversizeDiagnostic {
+  readonly path: PromptBudgetPath
+  readonly headerBytes?: number
+  readonly messages?: readonly RequestMessage[]
+  readonly budget?: number
+  readonly report?: FullPromptBudgetReport
+  readonly onOversize?: (summary: string) => void
+}
+
 function promptTextBytes(content: readonly ContentBlock[]): number {
   return content.reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
 }
 
+function summarizeRoleBytes(messages: readonly RequestMessage[]): string {
+  const totals: Record<string, number> = {}
+  for (const message of messages) {
+    totals[message.role] = (totals[message.role] ?? 0) + utf8Bytes(encodeMessage(message))
+  }
+  return Object.entries(totals)
+    .map(([role, bytes]) => `${role}:${bytes}`)
+    .join(',')
+}
+
+function formatOversizeDiagnostic(bytes: number, budget: number, diag: PromptOversizeDiagnostic): string {
+  const parts = [`path=${diag.path}`, `final=${bytes}B`, `budget=${budget}B`]
+  if (diag.report) parts.push(`original=${diag.report.originalBytes}B`)
+  if (diag.headerBytes !== undefined && diag.headerBytes > 0) parts.push(`header=${diag.headerBytes}B`)
+  if (diag.messages && diag.messages.length > 0) {
+    parts.push(`msgs=${diag.messages.length}`, `roles={${summarizeRoleBytes(diag.messages)}}`)
+  }
+  if (diag.report) {
+    if (diag.report.foldedSystemSections) {
+      parts.push(`foldedSystem=${diag.report.foldedSystemSections}(-${diag.report.foldedSystemSavedBytes ?? 0}B)`)
+    }
+    if (diag.report.omittedCheckpointQuotes) parts.push(`omittedQuotes=${diag.report.omittedCheckpointQuotes}`)
+    if (diag.report.compactedSystemMode) {
+      parts.push(`compactedSystem=${diag.report.compactedSystemMode}(-${diag.report.compactedSystemSavedBytes ?? 0}B)`)
+    }
+    parts.push(
+      `elidedTools=${diag.report.elidedToolResults}`,
+      `elidedAssistant=${diag.report.elidedAssistantMessages}`,
+      `dropped=${diag.report.droppedMessages}`,
+      `droppedNotices=${diag.report.droppedNotices}`,
+    )
+  }
+  return parts.join(' ')
+}
+
 /** 所有 session/prompt 路径共用；包含最终生成的图片说明和省略标记。 */
-export function assertPromptBudget(content: readonly ContentBlock[]): void {
+export function assertPromptBudget(content: readonly ContentBlock[], diagnostic?: PromptOversizeDiagnostic): void {
+  const budget = diagnostic?.budget ?? FULL_PROMPT_BYTE_BUDGET
   const bytes = promptTextBytes(content)
-  if (bytes > FULL_PROMPT_BYTE_BUDGET) {
+  if (bytes > budget) {
+    if (diagnostic) diagnostic.onOversize?.(formatOversizeDiagnostic(bytes, budget, diagnostic))
+    const pathNote = diagnostic ? `（path=${diagnostic.path}）` : ''
     throw LlmError.fromFailure({
       code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
-      message: `本轮请求未发送：文本共 ${bytes} 字节，超过 ${FULL_PROMPT_BYTE_BUDGET} 字节安全预算。请缩短输入、将大段内容改为文件，或减少工具目录和上下文。`,
+      message: `本轮请求未发送${pathNote}：文本共 ${bytes} 字节，超过 ${budget} 字节安全预算。请缩短输入、将大段内容改为文件，或减少工具目录和上下文。`,
     })
   }
 }
@@ -346,6 +401,144 @@ function compactSystemMessage(message: RequestMessage, mode: SystemBudgetCompact
   return changed ? ({ ...message, content } as RequestMessage) : message
 }
 
+/**
+ * 严格依据 DSH `SystemPromptMessageSource`（`source.kind === 'system-prompt'`）契约，
+ * 折叠已被较晚 `system/message` 同名 section 替代/退役或 `reset: true` 覆盖的旧系统段。
+ * 绝不按正则猜文案，不触碰非 `system-prompt` 来源的系统消息，不原地修改输入。
+ */
+function foldSupersededSystemSections(
+  working: (RequestMessage | undefined)[],
+  workingSizes: number[],
+): { foldedSections: number; savedBytes: number } {
+  const seenNames = new Set<string>()
+  let resetSeen = false
+  let foldedSections = 0
+  let savedBytes = 0
+
+  for (let i = working.length - 1; i >= 0; i--) {
+    const message = working[i]
+    if (message?.role !== 'system' || message.source?.kind !== 'system-prompt') continue
+    const source = message.source as SystemPromptMessageSource
+    const currentSize = workingSizes[i] ?? 0
+
+    if (resetSeen) {
+      working[i] = undefined
+      workingSizes[i] = 0
+      savedBytes += currentSize
+      foldedSections += Math.max(1, source.sections?.length ?? 1)
+      continue
+    }
+
+    const sections = source.sections
+    if (sections && sections.length > 0) {
+      const dropIndices = new Set<number>()
+      const keptSections: SystemPromptSectionState[] = []
+      let droppedCount = 0
+      for (const section of sections) {
+        if (seenNames.has(section.name)) {
+          droppedCount += 1
+          if (section.state === 'active') dropIndices.add(section.contentIndex)
+          if (section.noticeIndex) {
+            for (const idx of section.noticeIndex) dropIndices.add(idx)
+          }
+        } else {
+          seenNames.add(section.name)
+          keptSections.push(section)
+        }
+      }
+
+      if (droppedCount > 0) {
+        const nextContent: RequestMessage['content'][number][] = []
+        const indexMap = new Map<number, number>()
+        for (let idx = 0; idx < message.content.length; idx++) {
+          if (dropIndices.has(idx)) continue
+          indexMap.set(idx, nextContent.length)
+          nextContent.push(message.content[idx]!)
+        }
+        if (nextContent.length === 0) {
+          working[i] = undefined
+          workingSizes[i] = 0
+          savedBytes += currentSize
+          foldedSections += droppedCount
+        } else {
+          const remappedSections: SystemPromptSectionState[] = keptSections.map((section) => {
+            const noticeIndex = section.noticeIndex
+              ?.map((idx) => indexMap.get(idx))
+              .filter((idx): idx is number => idx !== undefined)
+            const noticeField = noticeIndex && noticeIndex.length > 0 ? { noticeIndex } : {}
+            if (section.state === 'retired') {
+              return { name: section.name, state: 'retired', ...noticeField }
+            }
+            return {
+              name: section.name,
+              state: 'active',
+              order: section.order,
+              contentIndex: indexMap.get(section.contentIndex) ?? section.contentIndex,
+              ...noticeField,
+            }
+          })
+          const nextMessage = {
+            ...message,
+            content: nextContent,
+            source: { ...source, sections: remappedSections },
+          } as RequestMessage
+          const nextSize = utf8Bytes(encodeMessage(nextMessage))
+          if (nextSize < currentSize) {
+            working[i] = nextMessage
+            workingSizes[i] = nextSize
+            savedBytes += currentSize - nextSize
+            foldedSections += droppedCount
+          }
+        }
+      }
+    }
+
+    if (source.reset === true) resetSeen = true
+  }
+
+  return { foldedSections, savedBytes }
+}
+
+function compactSystemMessagesInPlace(
+  working: (RequestMessage | undefined)[],
+  workingSizes: number[],
+  total: number,
+  budget: number,
+): { mode?: SystemBudgetCompactionMode; savedBytes: number } {
+  const trySystemMode = (mode: SystemBudgetCompactionMode) => {
+    const nextMessages: (RequestMessage | undefined)[] = [...working]
+    const nextSizes = [...workingSizes]
+    let saved = 0
+    for (let i = 0; i < working.length; i++) {
+      const message = working[i]
+      if (message?.role !== 'system') continue
+      const compacted = compactSystemMessage(message, mode)
+      if (compacted === message) continue
+      const size = utf8Bytes(encodeMessage(compacted))
+      if (size >= (workingSizes[i] ?? 0)) continue
+      saved += (workingSizes[i] ?? 0) - size
+      nextMessages[i] = compacted
+      nextSizes[i] = size
+    }
+    return { nextMessages, nextSizes, saved }
+  }
+  const summary = trySystemMode('summary')
+  const chosen =
+    total - summary.saved <= budget
+      ? summary.saved > 0
+        ? { mode: 'summary' as const, ...summary }
+        : undefined
+      : (() => {
+          const strip = trySystemMode('strip')
+          return strip.saved > 0 ? { mode: 'strip' as const, ...strip } : undefined
+        })()
+  if (!chosen) return { savedBytes: 0 }
+  for (let i = 0; i < working.length; i++) {
+    working[i] = chosen.nextMessages[i]
+    workingSizes[i] = chosen.nextSizes[i]!
+  }
+  return { mode: chosen.mode, savedBytes: chosen.saved }
+}
 interface CurrentRequestDedupResult {
   readonly messages: readonly RequestMessage[]
   readonly originalBytes: number
@@ -407,6 +600,10 @@ export interface FullPromptBudgetReport {
   droppedNotices: number
   /** 通过历史段当前请求去重节省的 UTF-8 字节数（正文仍在末尾 `<dsh-current-request>` 完整保留）。 */
   dedupedCurrentRequestSavedBytes?: number
+  /** 通过 DSH system-prompt 契约折叠的已失效旧系统段数量。 */
+  foldedSystemSections?: number
+  /** 通过折叠已失效旧系统段节省的 UTF-8 字节数。 */
+  foldedSystemSavedBytes?: number
   /** 若触发了 PTC SDK system 注释渐进压缩，记录最终档位。 */
   compactedSystemMode?: SystemBudgetCompactionMode
   /** 通过 PTC SDK system 注释压缩节省的 UTF-8 字节数。 */
@@ -588,13 +785,21 @@ export function fitMessagesToBudget(
     }
   }
 
+  const folded = foldSupersededSystemSections(working, workingSizes)
+  if (folded.savedBytes > 0) {
+    total -= folded.savedBytes
+    report.foldedSystemSections = folded.foldedSections
+    report.foldedSystemSavedBytes = folded.savedBytes
+  }
+
   for (let i = 0; i < messages.length && total > budget; i++) {
-    const message = working[i]!
+    const message = working[i]
+    if (!message) continue
     const replacement = omitCheckpointQuote(message)
     if (replacement === message) continue
     const size = utf8Bytes(encodeMessage(replacement))
-    if (size >= sizes[i]!) continue
-    total -= sizes[i]! - size
+    if (size >= (workingSizes[i] ?? 0)) continue
+    total -= (workingSizes[i] ?? 0) - size
     working[i] = replacement
     workingSizes[i] = size
     report.omittedCheckpointQuotes = (report.omittedCheckpointQuotes ?? 0) + 1
@@ -603,41 +808,11 @@ export function fitMessagesToBudget(
 
   // 先省略可再生的检查点留尾与旧工具结果，仍超预算再渐进压缩 system 中的 PTC/MCP 工具描述，避免无故剥光工具说明。
   if (total > budget) {
-    const trySystemMode = (mode: SystemBudgetCompactionMode) => {
-      const nextMessages: (RequestMessage | undefined)[] = [...working]
-      const nextSizes = [...workingSizes]
-      let saved = 0
-      for (let i = 0; i < working.length; i++) {
-        const message = working[i]
-        if (message?.role !== 'system') continue
-        const compacted = compactSystemMessage(message, mode)
-        if (compacted === message) continue
-        const size = utf8Bytes(encodeMessage(compacted))
-        if (size >= (workingSizes[i] ?? 0)) continue
-        saved += (workingSizes[i] ?? 0) - size
-        nextMessages[i] = compacted
-        nextSizes[i] = size
-      }
-      return { nextMessages, nextSizes, saved }
-    }
-    const summary = trySystemMode('summary')
-    const chosen =
-      total - summary.saved <= budget
-        ? summary.saved > 0
-          ? { mode: 'summary' as const, ...summary }
-          : undefined
-        : (() => {
-            const strip = trySystemMode('strip')
-            return strip.saved > 0 ? { mode: 'strip' as const, ...strip } : undefined
-          })()
-    if (chosen) {
-      for (let i = 0; i < working.length; i++) {
-        working[i] = chosen.nextMessages[i]
-        workingSizes[i] = chosen.nextSizes[i]!
-      }
-      total -= chosen.saved
-      report.compactedSystemMode = chosen.mode
-      report.compactedSystemSavedBytes = chosen.saved
+    const compacted = compactSystemMessagesInPlace(working, workingSizes, total, budget)
+    if (compacted.mode) {
+      total -= compacted.savedBytes
+      report.compactedSystemMode = compacted.mode
+      report.compactedSystemSavedBytes = compacted.savedBytes
     }
   }
 
@@ -725,6 +900,7 @@ export async function buildFullPrompt(
     ...(deduped.savedBytes > 0 ? { dedupedCurrentRequestSavedBytes: deduped.savedBytes } : {}),
   }
   if (
+    report.foldedSystemSections !== undefined ||
     report.omittedCheckpointQuotes !== undefined ||
     report.elidedToolResults > 0 ||
     report.elidedAssistantMessages > 0 ||
@@ -738,12 +914,55 @@ export async function buildFullPrompt(
   return content
 }
 
+export interface DeltaPromptOptions extends ImageContentOptions {
+  readonly byteBudget?: number
+  readonly onBudget?: (report: FullPromptBudgetReport) => void
+}
+
 export async function buildDeltaPrompt(
   messages: readonly RequestMessage[],
-  options: ImageContentOptions,
+  options: DeltaPromptOptions,
 ): Promise<ContentBlock[]> {
+  const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
+  const sizes = messages.map((message) => utf8Bytes(encodeMessage(message)))
+  const originalBytes = sizes.reduce((sum, size) => sum + size, 0)
+  let selected: readonly RequestMessage[] = messages
+  let report: FullPromptBudgetReport | undefined
+
+  if (Number.isFinite(budget) && originalBytes > budget) {
+    const working: (RequestMessage | undefined)[] = [...messages]
+    const workingSizes = [...sizes]
+    let total = originalBytes
+    const folded = foldSupersededSystemSections(working, workingSizes)
+    total -= folded.savedBytes
+    const compacted =
+      total > budget ? compactSystemMessagesInPlace(working, workingSizes, total, budget) : { savedBytes: 0 }
+    total -= compacted.savedBytes
+    if (folded.savedBytes > 0 || compacted.mode !== undefined) {
+      selected = working.filter((message): message is RequestMessage => message !== undefined)
+      report = {
+        originalBytes,
+        finalBytes: total,
+        elidedToolResults: 0,
+        elidedAssistantMessages: 0,
+        droppedMessages: 0,
+        droppedNotices: 0,
+        ...(folded.savedBytes > 0
+          ? { foldedSystemSections: folded.foldedSections, foldedSystemSavedBytes: folded.savedBytes }
+          : {}),
+        ...(compacted.mode
+          ? { compactedSystemMode: compacted.mode, compactedSystemSavedBytes: compacted.savedBytes }
+          : {}),
+      }
+    }
+  }
+
   const content: ContentBlock[] = []
-  await appendMessageContent(content, messages, options)
+  await appendMessageContent(content, selected, options)
+  if (report) {
+    report.finalBytes = promptTextBytes(content)
+    options.onBudget?.(report)
+  }
   return content
 }
 

@@ -35,10 +35,12 @@ import {
   buildFullPrompt,
   buildMidTurnHostContent,
   buildToolResultContent,
+  type FullPromptBudgetReport,
   hasPriorConversation,
   hasPriorProviderConversation,
   type ImageContentOptions,
   lastAssistantFromOtherProvider,
+  type PromptBudgetPath,
 } from './transcript.js'
 import type { ActiveConversation, TurnRegistry } from './turn-registry.js'
 import type { PromptContent } from './turn-runner.js'
@@ -121,8 +123,17 @@ export class RoundOrchestrator {
           }
           existing.turn.abort('MCP 工具等待已超时断连，放弃分叉旧回合')
         } else {
+          const reason =
+            tail.length === 0 ? 'no-trailing-tool' : !acceptsContinuation ? 'unmatched-prefix' : 'unmatched-call'
+          this.#deps.log?.info(
+            `antigravity-acp: 当前输入未命中热工具续轮（reason=${reason} tail=${tail.length} session=${existing.turn.sessionId}），放弃旧回合转入新轮`,
+          )
           existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
         }
+      } else {
+        this.#deps.log?.info(
+          `antigravity-acp: 上一步活跃回合已结束（terminated=${existing.turn.terminated} settled=${existing.turn.promptSettled} session=${existing.turn.sessionId}），转入新轮`,
+        )
       }
       // 工具交付后 prompt 可能在宿主执行工具期间结束，旧 stream 的 finally 已先退出。
       // 新轮开始前移除该残留 turn 的 session 路由与桥监听，避免跨轮接收调用及 busy 泄漏。
@@ -647,51 +658,76 @@ export class RoundOrchestrator {
     this.#deps.registry.registerActive(lockKey, active)
 
     let promptContent: PromptContent
+    let promptPath: PromptBudgetPath = 'full'
+    let promptMessages: readonly RequestMessage[] = options.messages
+    let budgetReport: FullPromptBudgetReport | undefined
     try {
       const imageOpts = this.#deps.imageOptions(options.signal)
+      const logBudget = (label: string, report: FullPromptBudgetReport): void => {
+        budgetReport = report
+        const extraNotes: string[] = []
+        if (report.foldedSystemSections) {
+          extraNotes.push(`折叠旧系统段 ${report.foldedSystemSections} 项(省 ${report.foldedSystemSavedBytes ?? 0}B)`)
+        }
+        if (report.omittedCheckpointQuotes) extraNotes.push(`省略检查点引用 ${report.omittedCheckpointQuotes} 条`)
+        if (report.elidedAssistantMessages > 0) {
+          extraNotes.push(`省略助手旧推理/调用参数 ${report.elidedAssistantMessages} 条`)
+        }
+        if (report.droppedNotices > 0) {
+          extraNotes.push(`宿主通知 ${report.droppedNotices} 条`)
+        }
+        if ((report.dedupedCurrentRequestSavedBytes ?? 0) > 0) {
+          extraNotes.push(`当前请求去重省 ${report.dedupedCurrentRequestSavedBytes}B`)
+        }
+        if (report.compactedSystemMode !== undefined) {
+          extraNotes.push(`压缩工具描述(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`)
+        }
+        const suffix = extraNotes.length > 0 ? `、${extraNotes.join('、')}` : ''
+        this.#deps.log?.warn(
+          `antigravity-acp: ${label}超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
+            `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条${suffix}`,
+        )
+      }
       if (reused && live) {
+        promptPath = 'delta'
         const delta = incrementalMessages(options.messages, deltaStartIndex ?? live.sentCount, {
           skipToolResults: live.cancelled === true,
         })
-        promptContent = await buildDeltaPrompt(delta, imageOpts)
+        promptMessages = delta
+        promptContent = await buildDeltaPrompt(delta, {
+          ...imageOpts,
+          onBudget: (report) => logBudget('增量请求', report),
+        })
       } else if (compactionFork) {
+        promptPath = 'compaction-delta'
+        promptMessages = [
+          ...(compactionFork.source.extraUndeliveredMessages ?? []),
+          ...(options.messages.length > 0 ? [options.messages[options.messages.length - 1]!] : []),
+        ]
         promptContent = await buildCompactionDeltaPrompt(options.messages, {
           ...imageOpts,
           truncatedPrefix: !compactionFork.source.forkMessageId && compactionFork.source.truncatedPrefix === true,
           extraUndeliveredMessages: compactionFork.source.extraUndeliveredMessages,
         })
       } else {
+        promptPath = 'full'
+        promptMessages = options.messages
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
           ...imageOpts,
           toolPlan: this.#deps.bridge.exposedToolsPlan(bridgeOwner),
           enableNativeImageGeneration: nativeImageGenEnabled,
-          onBudget: (report) => {
-            const extraNotes: string[] = []
-            if (report.omittedCheckpointQuotes) extraNotes.push(`省略检查点引用 ${report.omittedCheckpointQuotes} 条`)
-            if (report.elidedAssistantMessages > 0) {
-              extraNotes.push(`省略助手旧推理/调用参数 ${report.elidedAssistantMessages} 条`)
-            }
-            if (report.droppedNotices > 0) {
-              extraNotes.push(`宿主通知 ${report.droppedNotices} 条`)
-            }
-            if ((report.dedupedCurrentRequestSavedBytes ?? 0) > 0) {
-              extraNotes.push(`当前请求去重省 ${report.dedupedCurrentRequestSavedBytes}B`)
-            }
-            if (report.compactedSystemMode !== undefined) {
-              extraNotes.push(
-                `压缩工具描述(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`,
-              )
-            }
-            const suffix = extraNotes.length > 0 ? `、${extraNotes.join('、')}` : ''
-            this.#deps.log?.warn(
-              `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，` +
-                `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条${suffix}`,
-            )
-          },
+          onBudget: (report) => logBudget('冷重放', report),
         })
       }
-      assertPromptBudget(promptContent)
+      assertPromptBudget(promptContent, {
+        path: promptPath,
+        messages: promptMessages,
+        ...(budgetReport ? { report: budgetReport } : {}),
+        onOversize: (summary) => {
+          this.#deps.log?.warn(`antigravity-acp: 请求超预算拒发（不含正文） ${summary}`)
+        },
+      })
     } catch (error) {
       this.#deps.registry.cleanupActive(lockKey, active)
       this.#deps.registry.releaseLinkStream(link)
