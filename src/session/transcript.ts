@@ -7,6 +7,7 @@ import type {} from '@deepseek-ai/dsh-compaction/types'
 import type { AssistantMessage, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
+import { AGY_ADAPTER_ERROR } from '../core/errors.js'
 import { appendMessageContent, encodeMessage, type ImageContentOptions, textBlock, utf8Bytes } from './prompt-blocks.js'
 
 export {
@@ -204,7 +205,7 @@ export function assertPromptBudget(content: readonly ContentBlock[]): void {
   const bytes = promptTextBytes(content)
   if (bytes > FULL_PROMPT_BYTE_BUDGET) {
     throw LlmError.fromFailure({
-      code: 'AGY_PROMPT_TOO_LARGE',
+      code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
       message: `本轮请求未发送：文本共 ${bytes} 字节，超过 ${FULL_PROMPT_BYTE_BUDGET} 字节安全预算。请缩短输入、将大段内容改为文件，或减少工具目录和上下文。`,
     })
   }
@@ -289,14 +290,18 @@ function compactMcpCatalogs(text: string, mode: SystemBudgetCompactionMode): str
       continue
     if (!/^These tools are not in your tool list\. Before calling one, load it with \S+\.$/.test(lines[i + 2] ?? ''))
       continue
-    for (let j = i + 4; j < lines.length; j++) {
-      const entry = /^- ([\w.-]+)(?:: (.+))?$/.exec(lines[j]!)
-      if (!entry) break
-      if (!entry[2]) continue
-      const desc = entry[2]
-      if (mode === 'strip') lines[j] = `- ${entry[1]}`
-      else if (desc.length > 64) lines[j] = `- ${entry[1]}: ${clipSingleLineSummary(desc, 64)}`
+    let j = i + 4
+    for (; j < lines.length; j++) {
+      const line = lines[j]!
+      if (!line.startsWith('- ') || line.length <= 2) break
+      const sep = line.indexOf(': ', 2)
+      if (sep < 0) continue
+      const name = line.slice(2, sep)
+      const desc = line.slice(sep + 2)
+      if (mode === 'strip') lines[j] = `- ${name}`
+      else if (desc.length > 64) lines[j] = `- ${name}: ${clipSingleLineSummary(desc, 64)}`
     }
+    i = j - 1
   }
   return lines.join('\n')
 }
@@ -326,59 +331,19 @@ function omitCheckpointQuote(message: RequestMessage): RequestMessage {
   return { ...message, content }
 }
 
-interface SystemBudgetCompactionResult {
-  readonly messages: readonly RequestMessage[]
-  readonly originalBytes: number
-  readonly mode?: SystemBudgetCompactionMode
-  readonly savedBytes: number
-}
-
-/**
- * 当首条或冷重放消息总量超出 `budget` 时，优先渐进压缩 `role === 'system'` 中的 PTC SDK JSDoc 注释，
- * 避免 `system` 消息自身突破 `agy acp` 单次 `USER_INPUT` 上限导致末尾用户请求被截断。
- * 始终返回新对象，绝不原地修改调用方的 `messages`。
- */
-function compactSystemMessagesForBudget(
-  messages: readonly RequestMessage[],
-  fixedBytes: number,
-  budget: number,
-): SystemBudgetCompactionResult {
-  const totalBytes = (list: readonly RequestMessage[]): number =>
-    fixedBytes + list.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
-  const originalBytes = totalBytes(messages)
-  if (!Number.isFinite(budget) || originalBytes <= budget) {
-    return { messages, originalBytes, savedBytes: 0 }
-  }
-  const applyMode = (mode: SystemBudgetCompactionMode): RequestMessage[] =>
-    messages.map((message) => {
-      if (message.role !== 'system') return message
-      let changed = false
-      const content = message.content.map((block) => {
-        if (block.type !== 'text') return block
-        const compacted = compactMcpCatalogs(compactPtcToolSections(block.text, mode), mode)
-        if (compacted !== block.text) {
-          changed = true
-          return { ...block, text: compacted }
-        }
-        return block
-      })
-      return changed ? ({ ...message, content } as RequestMessage) : message
-    })
-  const summarized = applyMode('summary')
-  const summarizedBytes = totalBytes(summarized)
-  if (summarizedBytes <= budget) {
-    const savedBytes = Math.max(0, originalBytes - summarizedBytes)
-    return savedBytes > 0
-      ? { messages: summarized, originalBytes, mode: 'summary', savedBytes }
-      : { messages, originalBytes, savedBytes: 0 }
-  }
-  const stripped = applyMode('strip')
-  const strippedBytes = totalBytes(stripped)
-  const savedBytes = Math.max(0, originalBytes - strippedBytes)
-  if (savedBytes > 0) {
-    return { messages: stripped, originalBytes, mode: 'strip', savedBytes }
-  }
-  return { messages, originalBytes, savedBytes: 0 }
+function compactSystemMessage(message: RequestMessage, mode: SystemBudgetCompactionMode): RequestMessage {
+  if (message.role !== 'system') return message
+  let changed = false
+  const content = message.content.map((block) => {
+    if (block.type !== 'text') return block
+    const compacted = compactMcpCatalogs(compactPtcToolSections(block.text, mode), mode)
+    if (compacted !== block.text) {
+      changed = true
+      return { ...block, text: compacted }
+    }
+    return block
+  })
+  return changed ? ({ ...message, content } as RequestMessage) : message
 }
 
 interface CurrentRequestDedupResult {
@@ -624,7 +589,7 @@ export function fitMessagesToBudget(
   }
 
   for (let i = 0; i < messages.length && total > budget; i++) {
-    const message = messages[i]!
+    const message = working[i]!
     const replacement = omitCheckpointQuote(message)
     if (replacement === message) continue
     const size = utf8Bytes(encodeMessage(replacement))
@@ -635,6 +600,46 @@ export function fitMessagesToBudget(
     report.omittedCheckpointQuotes = (report.omittedCheckpointQuotes ?? 0) + 1
   }
   for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
+
+  // 先省略可再生的检查点留尾与旧工具结果，仍超预算再渐进压缩 system 中的 PTC/MCP 工具描述，避免无故剥光工具说明。
+  if (total > budget) {
+    const trySystemMode = (mode: SystemBudgetCompactionMode) => {
+      const nextMessages: (RequestMessage | undefined)[] = [...working]
+      const nextSizes = [...workingSizes]
+      let saved = 0
+      for (let i = 0; i < working.length; i++) {
+        const message = working[i]
+        if (message?.role !== 'system') continue
+        const compacted = compactSystemMessage(message, mode)
+        if (compacted === message) continue
+        const size = utf8Bytes(encodeMessage(compacted))
+        if (size >= (workingSizes[i] ?? 0)) continue
+        saved += (workingSizes[i] ?? 0) - size
+        nextMessages[i] = compacted
+        nextSizes[i] = size
+      }
+      return { nextMessages, nextSizes, saved }
+    }
+    const summary = trySystemMode('summary')
+    const chosen =
+      total - summary.saved <= budget
+        ? summary.saved > 0
+          ? { mode: 'summary' as const, ...summary }
+          : undefined
+        : (() => {
+            const strip = trySystemMode('strip')
+            return strip.saved > 0 ? { mode: 'strip' as const, ...strip } : undefined
+          })()
+    if (chosen) {
+      for (let i = 0; i < working.length; i++) {
+        working[i] = chosen.nextMessages[i]
+        workingSizes[i] = chosen.nextSizes[i]!
+      }
+      total -= chosen.saved
+      report.compactedSystemMode = chosen.mode
+      report.compactedSystemSavedBytes = chosen.saved
+    }
+  }
 
   let dropped = 0
   for (let index = 0; index < latestIndex && total + (dropped > 0 ? markerBytes : 0) > budget; index += 1) {
@@ -710,8 +715,7 @@ export async function buildFullPrompt(
   const fixedBytes = promptTextBytes(current ? [...content, current] : content)
   const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
   const deduped = dedupeCurrentRequestForBudget(messages, current !== undefined, fixedBytes, budget)
-  const prepared = compactSystemMessagesForBudget(deduped.messages, fixedBytes, budget)
-  const fitted = fitMessagesToBudget(prepared.messages, fixedBytes, budget)
+  const fitted = fitMessagesToBudget(deduped.messages, fixedBytes, budget)
   await appendMessageContent(content, fitted.messages, options)
   if (current) content.push(current)
   const report: FullPromptBudgetReport = {
@@ -719,7 +723,6 @@ export async function buildFullPrompt(
     finalBytes: promptTextBytes(content),
     originalBytes: deduped.originalBytes,
     ...(deduped.savedBytes > 0 ? { dedupedCurrentRequestSavedBytes: deduped.savedBytes } : {}),
-    ...(prepared.mode ? { compactedSystemMode: prepared.mode, compactedSystemSavedBytes: prepared.savedBytes } : {}),
   }
   if (
     report.omittedCheckpointQuotes !== undefined ||

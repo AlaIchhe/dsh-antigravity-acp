@@ -697,11 +697,11 @@ export class RoundOrchestrator {
       this.#deps.registry.releaseLinkStream(link)
       if (chatKey === undefined) {
         this.#deps.cleanupEphemeralSession(link, sessionId, bridgeOwner, account)
-      } else {
+      } else if (!reused) {
         this.#deps.bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
         void this.#deps.lifecycle.closeSessionQuietly(link, sessionId)
         if (live) {
-          if (!reused && priorProviderHistory) {
+          if (priorProviderHistory) {
             this.#deps.coordinator.markResetPending(chatKey, { allowFreshRetry: true })
             await this.#deps.coordinator.flushStore()
           } else {

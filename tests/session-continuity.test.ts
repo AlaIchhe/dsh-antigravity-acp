@@ -1433,6 +1433,10 @@ describe('session continuity, persistence, fork & compaction', () => {
       content: [{ type: 'text', text: 'x'.repeat(185_000) }],
       source: { kind: 'user' },
     })
+    const a3 = createAssistantMessage({
+      content: [{ type: 'text', text: turn3.text }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
     const sent = [...promptsBySession.values()].flat()
     await expect(
       run({
@@ -1442,7 +1446,29 @@ describe('session continuity, persistence, fork & compaction', () => {
         sessionId: 'oversized' as GenerateOptions['sessionId'],
       }),
     ).rejects.toMatchObject({ code: 'AGY_PROMPT_TOO_LARGE' })
+    // 已有复用会话上单轮增量超限被本地拒发时，不得关闭或丢弃健康的 ACP 会话。
+    await expect(
+      run({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('high'),
+        system: 'ONE_SHOT_SYS',
+        messages: [sys, checkpoint, u2, a2, u3, a3, tooLarge],
+        sessionId: dshSid,
+      }),
+    ).rejects.toMatchObject({ code: 'AGY_PROMPT_TOO_LARGE' })
     expect([...promptsBySession.values()].flat()).toEqual(sent)
+    const u4 = createUserMessage({ content: [{ type: 'text', text: 'short retry' }], source: { kind: 'user' } })
+    const turn4 = await run({
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'ONE_SHOT_SYS',
+      messages: [sys, checkpoint, u2, a2, u3, a3, u4],
+      sessionId: dshSid,
+    })
+    expect(turn4.finishKind).toBe('stop')
+    expect(turn4.text).toBe('reply:acp-new-4')
 
     await adapter.dispose()
     await store.close()

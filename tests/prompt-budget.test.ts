@@ -56,6 +56,29 @@ it.each([true, false])('omits only native checkpoint quotes before dropping hist
   expect(cp).toEqual(original)
 })
 
+it('keeps system tool descriptions intact when omitting checkpoint quotes already fits budget', async () => {
+  const catalog = [
+    '### On-demand tools from MCP server docs',
+    '',
+    'These tools are not in your tool list. Before calling one, load it with docs_load.',
+    '',
+    `- docs/read: ${'重要工具说明'.repeat(20)}`,
+  ].join('\n')
+  let compactedMode: string | undefined = 'unset'
+  const blocks = await buildFullPrompt(undefined, [createSystemMessage(catalog), checkpoint(false), current], [], {
+    ...options,
+    onBudget: (r) => {
+      compactedMode = r.compactedSystemMode
+      expect(r.omittedCheckpointQuotes).toBe(1)
+    },
+  })
+  expect(compactedMode).toBeUndefined()
+  const body = join(blocks)
+  expect(body).toContain('重要工具说明')
+  expect(body).not.toContain('记录🙂')
+  expect(() => assertPromptBudget(blocks)).not.toThrow()
+})
+
 it('leaves short quotes and untrusted literal markup intact', async () => {
   const short = checkpoint(false, '\n\n<recent-messages>\n短\n</recent-messages>')
   const normal = await buildFullPrompt(undefined, [short, current], [], options)
@@ -72,15 +95,17 @@ it('strips only MCP catalog descriptions, preserving loader, names and adjacent 
     '### On-demand tools from MCP server docs\n\nThese tools are not in your tool list. Before calling one, load it with docs_load.\n\n'
   const catalog =
     header +
+    `- docs/special@v1: ${'特'.repeat(80)}\n` +
     Array.from({ length: 900 }, (_, i) => `- docs_${i}: ${'中'.repeat(80)}`).join('\n') +
     '\n\n- policy: keep me'
   const system = createSystemMessage(catalog)
   const blocks = await buildFullPrompt(undefined, [system, current], [], options)
   expect(() => assertPromptBudget(blocks)).not.toThrow()
   const body = join(blocks)
-  for (const part of ['docs_load', '- docs_0', '- docs_899', '- policy: keep me', '唯一的新任务'])
+  for (const part of ['docs_load', '- docs/special@v1', '- docs_0', '- docs_899', '- policy: keep me', '唯一的新任务'])
     expect(body).toContain(part)
   expect(body).not.toContain('中中')
+  expect(body).not.toContain('特特')
 })
 
 it('checks the exact UTF-8 boundary across blocks', () => {
