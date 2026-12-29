@@ -7,6 +7,7 @@ All notable changes to **Antigravity ACP for DeepSeek Harness** (`dsh-bundle-ant
 
 ## Recent Highlights
 
+- **v3.0.2 (2026-12-29)**: Preserve `compact-checkpoint` summaries while omitting oversized `<recent-messages>` quotes ([#55](https://github.com/AlaIchhe/dsh-antigravity-acp/issues/55)), compact MCP on-demand tool catalogs only after history elision, reject irreducible >140 KB ACP prompts before dispatch without closing healthy reused sessions, and upgrade `@agentclientprotocol/sdk` to `2.16.1`.
 - **v3.0.1 (2026-12-28)**: Fix two gateway configuration file races (CodeQL #6 and #7), adopt official DSH RC service contracts, and retry settings writes only on explicit revision conflicts.
 - **v3.0.0 (2026-12-27, breaking)**: Requires DSH `^0.4.0-rc.1` and Cordis 4.3. Uses `dsh-provider-ui@2.0.0` account and quota components. Upgrade the host first or stay on 2.7.1 for DSH 0.3 and 0.4 alpha.
 - **v2.7.1 (2026-12-26)**: Adapt to `dsh-provider-ui@1.5.0` (localized optimistic rejection messages, reactive locale sync in model menu pane, stabilized slot bridge, React 19 & optimistic-queue retirement fixes) and DSH `v0.4.0-alpha.2` (`@deepseek-ai/dsh-*@0.4.0-alpha.2` / `cordis@4.2.2-alpha.4` baseline and `ImageAttachmentRef.coordinateSpace` resize notices).
