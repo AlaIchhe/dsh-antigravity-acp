@@ -3,7 +3,9 @@
  * 消息编码、图像读取与工具回包渲染已拆分至 `./prompt-blocks.ts` 并在此统一重导出。
  */
 import type { ContentBlock } from '@agentclientprotocol/sdk'
+import type {} from '@deepseek-ai/dsh-compaction/types'
 import type { AssistantMessage, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
 import { appendMessageContent, encodeMessage, type ImageContentOptions, textBlock, utf8Bytes } from './prompt-blocks.js'
 
@@ -193,6 +195,21 @@ function buildHeaderBlocks(
  */
 export const FULL_PROMPT_BYTE_BUDGET = 140_000
 
+function promptTextBytes(content: readonly ContentBlock[]): number {
+  return content.reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
+}
+
+/** 所有 session/prompt 路径共用；包含最终生成的图片说明和省略标记。 */
+export function assertPromptBudget(content: readonly ContentBlock[]): void {
+  const bytes = promptTextBytes(content)
+  if (bytes > FULL_PROMPT_BYTE_BUDGET) {
+    throw LlmError.fromFailure({
+      code: 'AGY_PROMPT_TOO_LARGE',
+      message: `本轮请求未发送：文本共 ${bytes} 字节，超过 ${FULL_PROMPT_BYTE_BUDGET} 字节安全预算。请缩短输入、将大段内容改为文件，或减少工具目录和上下文。`,
+    })
+  }
+}
+
 const SDK_JSDOC_LINE_RE = /^([ \t]*)\/\*\*([\s\S]*?)\*\/[ \t]*\r?\n?/gm
 const STANDALONE_FENCE_CLOSE_RE = /^```[ \t]*$/m
 const PTC_TOOL_HEADING_RE = /^Available `run_code` tool `[^\n]+`:[ \t]*$/gm
@@ -203,7 +220,12 @@ function clipSingleLineSummary(raw: string, maxChars = 100): string {
     .replace(/\s+/g, ' ')
     .trim()
   if (!clean) return ''
-  return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 1).trimEnd()}…`
+  return clean.length <= maxChars
+    ? clean
+    : `${clean
+        .slice(0, maxChars - 1)
+        .replace(/[\uD800-\uDBFF]$/, '')
+        .trimEnd()}…`
 }
 
 /** 在 `fromIndex` 之后查找首个独占一行的关闭围栏（` ``` `），避免误中注释内嵌反引号。 */
@@ -258,6 +280,52 @@ function compactPtcToolSections(text: string, mode: 'summary' | 'strip'): string
 
 export type SystemBudgetCompactionMode = 'summary' | 'strip'
 
+/** 只匹配 dsh-mcp-client catalog() 的标题、加载指引及紧邻的工具列表。 */
+function compactMcpCatalogs(text: string, mode: SystemBudgetCompactionMode): string {
+  if (!text.includes('### On-demand tools from MCP server ')) return text
+  const lines = text.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^### On-demand tools from MCP server .+$/.test(lines[i]!) || lines[i + 1] !== '' || lines[i + 3] !== '')
+      continue
+    if (!/^These tools are not in your tool list\. Before calling one, load it with \S+\.$/.test(lines[i + 2] ?? ''))
+      continue
+    for (let j = i + 4; j < lines.length; j++) {
+      const entry = /^- ([\w.-]+)(?:: (.+))?$/.exec(lines[j]!)
+      if (!entry) break
+      if (!entry[2]) continue
+      const desc = entry[2]
+      if (mode === 'strip') lines[j] = `- ${entry[1]}`
+      else if (desc.length > 64) lines[j] = `- ${entry[1]}: ${clipSingleLineSummary(desc, 64)}`
+    }
+  }
+  return lines.join('\n')
+}
+
+/** frameSummary 的引用没有可靠的逐消息分隔符。只替换首尾框架内的完整引用，绝不扫描摘要正文。 */
+function omitCheckpointQuote(message: RequestMessage): RequestMessage {
+  if (message.role !== 'user' || message.source?.kind !== 'compact-checkpoint' || message.content.length < 3)
+    return message
+  const head = message.content[0]
+  const tail = message.content.at(-1)
+  const open = '\n\n<compacted-summary>'
+  const close = '</compacted-summary>'
+  const start = '\n\n<recent-messages>\n'
+  const end = '\n</recent-messages>'
+  if (head?.type !== 'text' || tail?.type !== 'text' || !head.text.endsWith(open) || !tail.text.startsWith(close))
+    return message
+  const prefix = head.text.slice(0, -open.length)
+  const suffix = tail.text.slice(close.length)
+  const at = prefix.indexOf(start)
+  const before = at >= 0 && prefix.endsWith(end) && suffix === ''
+  const after = at < 0 && suffix.startsWith(start) && suffix.endsWith(end)
+  if (!before && !after) return message
+  const notice = `${start}[DSH 冷重放字节预算：近期历史引用已省略，摘要完整保留。]${end}`
+  const content = [...message.content]
+  if (before) content[0] = { ...head, text: prefix.slice(0, at) + notice + open }
+  else content[content.length - 1] = { ...tail, text: close + notice }
+  return { ...message, content }
+}
+
 interface SystemBudgetCompactionResult {
   readonly messages: readonly RequestMessage[]
   readonly originalBytes: number
@@ -287,7 +355,7 @@ function compactSystemMessagesForBudget(
       let changed = false
       const content = message.content.map((block) => {
         if (block.type !== 'text') return block
-        const compacted = compactPtcToolSections(block.text, mode)
+        const compacted = compactMcpCatalogs(compactPtcToolSections(block.text, mode), mode)
         if (compacted !== block.text) {
           changed = true
           return { ...block, text: compacted }
@@ -378,6 +446,7 @@ export interface FullPromptBudgetReport {
   compactedSystemMode?: SystemBudgetCompactionMode
   /** 通过 PTC SDK system 注释压缩节省的 UTF-8 字节数。 */
   compactedSystemSavedBytes?: number
+  omittedCheckpointQuotes?: number
 }
 
 export interface FullPromptOptions extends ImageContentOptions {
@@ -554,6 +623,17 @@ export function fitMessagesToBudget(
     }
   }
 
+  for (let i = 0; i < messages.length && total > budget; i++) {
+    const message = messages[i]!
+    const replacement = omitCheckpointQuote(message)
+    if (replacement === message) continue
+    const size = utf8Bytes(encodeMessage(replacement))
+    if (size >= sizes[i]!) continue
+    total -= sizes[i]! - size
+    working[i] = replacement
+    workingSizes[i] = size
+    report.omittedCheckpointQuotes = (report.omittedCheckpointQuotes ?? 0) + 1
+  }
   for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
 
   let dropped = 0
@@ -627,21 +707,22 @@ export async function buildFullPrompt(
     content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
   }
   const current = currentRequestBlock(messages)
-  const fixedBytes = [...content, ...(current ? [current] : [])].reduce(
-    (sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0),
-    0,
-  )
+  const fixedBytes = promptTextBytes(current ? [...content, current] : content)
   const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
   const deduped = dedupeCurrentRequestForBudget(messages, current !== undefined, fixedBytes, budget)
   const prepared = compactSystemMessagesForBudget(deduped.messages, fixedBytes, budget)
   const fitted = fitMessagesToBudget(prepared.messages, fixedBytes, budget)
+  await appendMessageContent(content, fitted.messages, options)
+  if (current) content.push(current)
   const report: FullPromptBudgetReport = {
     ...fitted.report,
+    finalBytes: promptTextBytes(content),
     originalBytes: deduped.originalBytes,
     ...(deduped.savedBytes > 0 ? { dedupedCurrentRequestSavedBytes: deduped.savedBytes } : {}),
     ...(prepared.mode ? { compactedSystemMode: prepared.mode, compactedSystemSavedBytes: prepared.savedBytes } : {}),
   }
   if (
+    report.omittedCheckpointQuotes !== undefined ||
     report.elidedToolResults > 0 ||
     report.elidedAssistantMessages > 0 ||
     report.droppedMessages > 0 ||
@@ -651,8 +732,6 @@ export async function buildFullPrompt(
   ) {
     options.onBudget?.(report)
   }
-  await appendMessageContent(content, fitted.messages, options)
-  if (current) content.push(current)
   return content
 }
 

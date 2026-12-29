@@ -1161,11 +1161,13 @@ describe('session continuity, persistence, fork & compaction', () => {
     const catalog = new CatalogStore({ cacheDir: dir, loadCliModels: async () => [] })
     const sys = createSystemMessage('SYS_PROMPT_BASE')
     const hugeUser = createUserMessage({
-      content: [{ type: 'text', text: `HUGE:${'x'.repeat(185_000)}` }],
+      content: [{ type: 'text', text: `HUGE:${'x'.repeat(120_000)}` }],
       source: { kind: 'user' },
     })
+    // 大历史由合法输入和模型回复共同组成，首轮本身不越过单次发送预算。
+    const longReply = `reply:acp-new-1${'y'.repeat(65_000)}`
     const a1 = createAssistantMessage({
-      content: [{ type: 'text', text: 'reply:acp-new-1' }],
+      content: [{ type: 'text', text: longReply }],
       source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
     })
     const compactCmd: RequestMessage = {
@@ -1296,7 +1298,10 @@ describe('session continuity, persistence, fork & compaction', () => {
         promptsBySession.set(p.sessionId, list)
         activeHandlers?.onSessionUpdate?.({
           sessionId: p.sessionId,
-          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `reply:${p.sessionId}` } },
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: p.sessionId === 'acp-new-1' ? longReply : `reply:${p.sessionId}` },
+          },
         } as never)
         return { stopReason: 'end_turn' as const }
       },
@@ -1423,6 +1428,21 @@ describe('session continuity, persistence, fork & compaction', () => {
     })
     expect(turn3.finishKind).toBe('stop')
     expect(turn3.text).toBe('reply:acp-new-4')
+
+    const tooLarge = createUserMessage({
+      content: [{ type: 'text', text: 'x'.repeat(185_000) }],
+      source: { kind: 'user' },
+    })
+    const sent = [...promptsBySession.values()].flat()
+    await expect(
+      run({
+        ...baseOpts,
+        purpose: 'chat',
+        messages: [sys, tooLarge],
+        sessionId: 'oversized' as GenerateOptions['sessionId'],
+      }),
+    ).rejects.toMatchObject({ code: 'AGY_PROMPT_TOO_LARGE' })
+    expect([...promptsBySession.values()].flat()).toEqual(sent)
 
     await adapter.dispose()
     await store.close()

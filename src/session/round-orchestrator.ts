@@ -29,6 +29,7 @@ import type { LifecycleAccountRef, LifecycleLog, SessionLifecycleService } from 
 import { AGY_ADAPTER_ERROR, translateTransientLinkError } from './session-lifecycle.js'
 import { ContinuationState, incrementalMessages, reusableSessionKey, rotateContinuation } from './session-reuse.js'
 import {
+  assertPromptBudget,
   buildCompactionDeltaPrompt,
   buildDeltaPrompt,
   buildFullPrompt,
@@ -667,6 +668,7 @@ export class RoundOrchestrator {
           enableNativeImageGeneration: nativeImageGenEnabled,
           onBudget: (report) => {
             const extraNotes: string[] = []
+            if (report.omittedCheckpointQuotes) extraNotes.push(`省略检查点引用 ${report.omittedCheckpointQuotes} 条`)
             if (report.elidedAssistantMessages > 0) {
               extraNotes.push(`省略助手旧推理/调用参数 ${report.elidedAssistantMessages} 条`)
             }
@@ -678,7 +680,7 @@ export class RoundOrchestrator {
             }
             if (report.compactedSystemMode !== undefined) {
               extraNotes.push(
-                `压缩 PTC SDK 注释(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`,
+                `压缩工具描述(${report.compactedSystemMode}, 省 ${report.compactedSystemSavedBytes ?? 0}B)`,
               )
             }
             const suffix = extraNotes.length > 0 ? `、${extraNotes.join('、')}` : ''
@@ -689,6 +691,7 @@ export class RoundOrchestrator {
           },
         })
       }
+      assertPromptBudget(promptContent)
     } catch (error) {
       this.#deps.registry.cleanupActive(lockKey, active)
       this.#deps.registry.releaseLinkStream(link)
