@@ -4,6 +4,12 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 3.0.3 · 2026-12-29
+
+- 修复 PTC 动态发现工具并触发 `system/message` replacement 后，第 2 步携带新旧两版 `tools:sdk` / `ops:catalog` 撑爆 140 KB 安全预算触发 `AGY_PROMPT_TOO_LARGE` 的问题（#56）。依据 DSH `SystemPromptMessageSource`（`sections` / `reset` / `retired`）契约精确折叠已失效的旧系统段，完整保留最新版目录、工具结果语义、工具签名与权限策略。
+- 将旧系统段折叠与系统工具描述压缩同时覆盖 `buildFullPrompt` 与 `buildDeltaPrompt` 路径（未超预算时零开销原样返回），不提高 `140,000 B` 上限也不静默截尾。
+- 补充不含正文的脱敏诊断日志：超限拒发时记录路径（`full` / `delta` / `compaction-delta`）、各角色字节分布与裁剪前后统计；活跃回合未命中热工具续轮时记录简短原因。
+
 ## 3.0.2 · 2026-12-29
 
 - 修复 DSH `0.4.0-rc.1` 压缩检查点内嵌超大 `<recent-messages>` 撑爆 `agy` 单次输入上限并截断末尾用户请求的问题（#55）。冷重放超预算时优先省略检查点引用段并完整保留 `<compacted-summary>` 摘要，不再无故剥光系统工具描述。
