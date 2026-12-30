@@ -1,11 +1,11 @@
 {
   "generatedBy": "scripts/sync-agy-contract-fixtures.mjs",
-  "capturedAt": "2026-12-24T07:05:02.123Z",
-  "contentSha256": "687809d7ebee1cb3c52496937abb0bdbede4682294738750f7e5dfceb667c0f4",
+  "capturedAt": "2026-12-30T04:43:11.383Z",
+  "contentSha256": "7c17b1cfbbe13c5e026689071ef5984618409fe5713cc5841a2d1413d2327020",
   "snapshot": {
     "schemaVersion": 1,
-    "agyVersion": "1.6.4",
-    "binarySha256": "043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9",
+    "agyVersion": "1.6.5",
+    "binarySha256": "effda63696d55f797d5035dcbb36337b02d74ac627c1d01ea2919feef2007056",
     "cli": {
       "rootFlags": [
         "--add-dir",
@@ -320,7 +320,7 @@
         "usage": {
           "conversation_id": "",
           "status": "SUCCESS",
-          "response": "Gemini Models\tWeekly Limit Remaining\t1%\t2026-12-27T02:00:09Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-12-24T10:02:27Z\nClaude and GPT models\tWeekly Limit Remaining\t50%\t2026-12-29T15:41:52Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+          "response": "Gemini Models\tWeekly Limit Remaining\t69%\t2026-12-29T12:29:24Z\nGemini Models\tFive Hour Limit Remaining\t76%\t2026-12-29T15:22:20Z\nClaude and GPT models\tWeekly Limit Remaining\t50%\t2026-12-29T15:52:43Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
           "duration_seconds": 0,
           "num_turns": 0,
           "usage": {
@@ -342,17 +342,18 @@
                     {
                       "id": "gemini-weekly",
                       "name": "Weekly Limit Remaining",
-                      "description": "You have used some of your weekly limit, it will fully refresh in 2 days, 20 hours.",
+                      "description": "You have used some of your weekly limit, it will fully refresh in 26 minutes.",
                       "window": "weekly",
-                      "remaining_fraction": 0.011967116966843605,
-                      "reset_time": "2026-12-27T02:00:09Z"
+                      "remaining_fraction": 0.6892702579498291,
+                      "reset_time": "2026-12-29T12:29:24Z"
                     },
                     {
                       "id": "gemini-5h",
                       "name": "Five Hour Limit Remaining",
+                      "description": "You have used some of your 5-hour limit, it will fully refresh in 3 hours, 19 minutes.",
                       "window": "5h",
-                      "remaining_fraction": 1,
-                      "reset_time": "2026-12-24T10:02:27Z"
+                      "remaining_fraction": 0.7629414200782776,
+                      "reset_time": "2026-12-29T15:22:20Z"
                     }
                   ]
                 },
@@ -363,10 +364,10 @@
                     {
                       "id": "3p-weekly",
                       "name": "Weekly Limit Remaining",
-                      "description": "You have used some of your weekly limit, it will fully refresh in 5 days, 10 hours.",
+                      "description": "You have used some of your weekly limit, it will fully refresh in 3 hours, 49 minutes.",
                       "window": "weekly",
                       "remaining_fraction": 0.5,
-                      "reset_time": "2026-12-29T15:41:52Z"
+                      "reset_time": "2026-12-29T15:52:43Z"
                     },
                     {
                       "id": "3p-5h",
@@ -399,7 +400,7 @@
               "id": "gemini-4-neon-high",
               "label": "Gemini Neon (High)",
               "effort": "high",
-              "is_default": false
+              "is_default": true
             }
           }
         }
@@ -583,7 +584,7 @@
         },
         "agentInfo": {
           "name": "Antigravity ACP Server",
-          "version": "1.6.4"
+          "version": "1.6.5"
         },
         "authMethods": [
           {

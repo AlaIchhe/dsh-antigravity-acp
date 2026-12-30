@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 3.0.4 · 2026-12-30
+
+- 修复长会话中历史 Strata `compact-checkpoint` 卡片永久保活导致冷重放 `path=full` 锁死超限、以及新到达的 `subagent-settled` 通知先被压成 160 B 空壳的问题（#58）。在普通历史消息、旧通知与 `lastAssistant` 内部推理/长参数压缩后仍超预算时，按从旧到新渐进合并淘汰历史检查点（含单轮长任务中途插入的轮内卡片，优先保留最新 `spine-fold` 与末张 ≤ 4 KiB 锚点卡片，并附 `compactionId` 回查提示）。
+- 依据 DSH `SubagentSettledMessageSource` 与 `ContextForm` 正式契约重构裁剪优先级：未消费的尾部 `subagent-settled` 优先于旧检查点保留；多条或单条超大汇报在冷重放（`path=full`）与热复用增量（`path=delta`）路径下均按剩余预算均分窗口，保留 `summary`、`senderSessionId`、`stopReason` 与头尾正文片段，不再静默抽空。
+- 依据 DSH `ContextForm` 与 `SystemPromptSectionState` 契约，零损失折叠被较晚同源消息覆盖的旧 `snapshot` / `catalog`、`elideNotice` 保留 `source.summary`、超预算时剥离已 `retired` 的系统段过渡通知，并在超限诊断中输出不含正文的 `sysSections` Top-5 字节分布。
+- 同步 `agy 1.6.5` 真实契约基线快照。
+
 ## 3.0.3 · 2026-12-29
 
 - 修复 PTC 动态发现工具并触发 `system/message` replacement 后，第 2 步携带新旧两版 `tools:sdk` / `ops:catalog` 撑爆 140 KB 安全预算触发 `AGY_PROMPT_TOO_LARGE` 的问题（#56）。依据 DSH `SystemPromptMessageSource`（`sections` / `reset` / `retired`）契约精确折叠已失效的旧系统段，完整保留最新版目录、工具结果语义、工具签名与权限策略。

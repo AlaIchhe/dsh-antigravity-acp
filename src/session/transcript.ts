@@ -58,6 +58,10 @@ const AGENT_RELAY_SOURCE_KINDS = new Set(['agent-message', 'team-message'])
 
 /** 宿主 `/compact` 与 `dsh-live-compact` 产出的上下文压缩检查点来源。 */
 const COMPACTION_CHECKPOINT_SOURCE_KINDS = new Set(['compact-checkpoint', 'spine-checkpoint', 'spine-fold'])
+const SPINE_FOLD_SOURCE_KINDS = new Set(['spine-fold'])
+const SUBAGENT_SETTLED_SOURCE_KINDS = new Set(['subagent-settled'])
+
+const SUPERSEDABLE_CONTEXT_FORMS = new Set(['snapshot', 'catalog'])
 
 const CURRENT_REQUEST_DEDUP_PLACEHOLDER = '[当前用户消息正文见末尾 <dsh-current-request>。]'
 
@@ -105,6 +109,19 @@ export function isTurnDriverRequest(message: RequestMessage): boolean {
 /** 判断消息是否为宿主 `/compact` 或 `dsh-live-compact` 产出的压缩检查点（`compact-checkpoint` / `spine-checkpoint` / `spine-fold`）。 */
 export function isCompactionCheckpointMessage(message: RequestMessage): boolean {
   return message.source !== undefined && COMPACTION_CHECKPOINT_SOURCE_KINDS.has(message.source.kind)
+}
+
+function isSubagentSettledMessage(message: RequestMessage): boolean {
+  return (
+    message.role === 'user' && message.source !== undefined && SUBAGENT_SETTLED_SOURCE_KINDS.has(message.source.kind)
+  )
+}
+
+function messageSourceField(message: RequestMessage, key: string): string | undefined {
+  const src = message.source
+  if (!src || !(key in src)) return undefined
+  const value = (src as Record<string, unknown>)[key]
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 }
 
 export function hasPriorConversation(messages: readonly RequestMessage[]): boolean {
@@ -227,20 +244,58 @@ function summarizeRoleBytes(messages: readonly RequestMessage[]): string {
     .join(',')
 }
 
+function summarizeTopSystemSections(messages: readonly RequestMessage[], limit = 5): string | undefined {
+  const totals = new Map<string, number>()
+  for (const message of messages) {
+    if (message.role !== 'system' || message.source?.kind !== 'system-prompt') continue
+    const source = message.source as SystemPromptMessageSource
+    if (!source.sections) continue
+    for (const section of source.sections) {
+      let bytes = 0
+      if (section.state === 'active') {
+        const block = message.content[section.contentIndex]
+        if (block?.type === 'text') bytes += utf8Bytes(block.text)
+      }
+      if (section.noticeIndex) {
+        for (const idx of section.noticeIndex) {
+          const block = message.content[idx]
+          if (block?.type === 'text') bytes += utf8Bytes(block.text)
+        }
+      }
+      if (bytes > 0) totals.set(section.name, (totals.get(section.name) ?? 0) + bytes)
+    }
+  }
+  if (totals.size === 0) return undefined
+  return [...totals.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([name, bytes]) => `${name}:${bytes}`)
+    .join(',')
+}
+
 function formatOversizeDiagnostic(bytes: number, budget: number, diag: PromptOversizeDiagnostic): string {
   const parts = [`path=${diag.path}`, `final=${bytes}B`, `budget=${budget}B`]
   if (diag.report) parts.push(`original=${diag.report.originalBytes}B`)
   if (diag.headerBytes !== undefined && diag.headerBytes > 0) parts.push(`header=${diag.headerBytes}B`)
   if (diag.messages && diag.messages.length > 0) {
     parts.push(`msgs=${diag.messages.length}`, `roles={${summarizeRoleBytes(diag.messages)}}`)
+    const sysSections = summarizeTopSystemSections(diag.messages)
+    if (sysSections) parts.push(`sysSections={${sysSections}}`)
   }
   if (diag.report) {
     if (diag.report.foldedSystemSections) {
       parts.push(`foldedSystem=${diag.report.foldedSystemSections}(-${diag.report.foldedSystemSavedBytes ?? 0}B)`)
     }
+    if (diag.report.foldedContextMessages) {
+      parts.push(`foldedContext=${diag.report.foldedContextMessages}(-${diag.report.foldedContextSavedBytes ?? 0}B)`)
+    }
     if (diag.report.omittedCheckpointQuotes) parts.push(`omittedQuotes=${diag.report.omittedCheckpointQuotes}`)
+    if (diag.report.droppedCheckpoints) parts.push(`droppedCheckpoints=${diag.report.droppedCheckpoints}`)
     if (diag.report.compactedSystemMode) {
       parts.push(`compactedSystem=${diag.report.compactedSystemMode}(-${diag.report.compactedSystemSavedBytes ?? 0}B)`)
+    }
+    if (diag.report.truncatedSubagentNotices) {
+      parts.push(`truncatedSubagent=${diag.report.truncatedSubagentNotices}`)
     }
     parts.push(
       `elidedTools=${diag.report.elidedToolResults}`,
@@ -499,6 +554,123 @@ function foldSupersededSystemSections(
   return { foldedSections, savedBytes }
 }
 
+/**
+ * 依据 DSH `ContextForm` 契约，折叠已被较晚同源（相同 `source.kind`）消息覆盖的旧 `snapshot` / `catalog`。
+ * 仅做零信息损失的同源去重，绝不触碰 `system`、检查点或含工具增删块的 developer 消息。
+ */
+function foldSupersededContextMessages(
+  working: (RequestMessage | undefined)[],
+  workingSizes: number[],
+): { foldedMessages: number; savedBytes: number } {
+  const seenByForm = new Map<string, Set<string>>()
+  let foldedMessages = 0
+  let savedBytes = 0
+
+  for (let i = working.length - 1; i >= 0; i--) {
+    const message = working[i]
+    if (!message || message.role === 'system' || isCompactionCheckpointMessage(message)) continue
+    if (message.role === 'developer' && hasProtectedDeveloperBlocks(message)) continue
+    const kind = message.source?.kind
+    const form = messageContextForm(message)
+    if (!kind || !form || !SUPERSEDABLE_CONTEXT_FORMS.has(form)) continue
+
+    let seen = seenByForm.get(form)
+    if (!seen) {
+      seen = new Set<string>()
+      seenByForm.set(form, seen)
+    }
+    if (seen.has(kind)) {
+      savedBytes += workingSizes[i] ?? 0
+      working[i] = undefined
+      workingSizes[i] = 0
+      foldedMessages += 1
+    } else {
+      seen.add(kind)
+    }
+  }
+
+  return { foldedMessages, savedBytes }
+}
+
+/**
+ * 依据 DSH `SystemPromptSectionState` 契约，超预算时剥离已退役（`state === 'retired'`）的纯过渡通知块，
+ * 绝不触碰 `state === 'active'` 的规范指令段。
+ */
+function stripRetiredSystemNotices(
+  working: (RequestMessage | undefined)[],
+  workingSizes: number[],
+): { strippedSections: number; savedBytes: number } {
+  let strippedSections = 0
+  let savedBytes = 0
+
+  for (let i = 0; i < working.length; i++) {
+    const message = working[i]
+    if (message?.role !== 'system' || message.source?.kind !== 'system-prompt') continue
+    const source = message.source as SystemPromptMessageSource
+    const sections = source.sections
+    if (!sections || sections.length === 0) continue
+
+    const dropIndices = new Set<number>()
+    const keptSections: SystemPromptSectionState[] = []
+    let droppedCount = 0
+    for (const section of sections) {
+      if (section.state === 'retired' && section.noticeIndex && section.noticeIndex.length > 0) {
+        droppedCount += 1
+        for (const idx of section.noticeIndex) dropIndices.add(idx)
+      } else {
+        keptSections.push(section)
+      }
+    }
+    if (droppedCount === 0) continue
+
+    const currentSize = workingSizes[i] ?? 0
+    const nextContent: RequestMessage['content'][number][] = []
+    const indexMap = new Map<number, number>()
+    for (let idx = 0; idx < message.content.length; idx++) {
+      if (dropIndices.has(idx)) continue
+      indexMap.set(idx, nextContent.length)
+      nextContent.push(message.content[idx]!)
+    }
+    if (nextContent.length === 0) {
+      working[i] = undefined
+      workingSizes[i] = 0
+      savedBytes += currentSize
+      strippedSections += droppedCount
+    } else {
+      const remappedSections: SystemPromptSectionState[] = keptSections.map((section) => {
+        const noticeIndex = section.noticeIndex
+          ?.map((idx) => indexMap.get(idx))
+          .filter((idx): idx is number => idx !== undefined)
+        const noticeField = noticeIndex && noticeIndex.length > 0 ? { noticeIndex } : {}
+        if (section.state === 'retired') {
+          return { name: section.name, state: 'retired', ...noticeField }
+        }
+        return {
+          name: section.name,
+          state: 'active',
+          order: section.order,
+          contentIndex: indexMap.get(section.contentIndex) ?? section.contentIndex,
+          ...noticeField,
+        }
+      })
+      const nextMessage = {
+        ...message,
+        content: nextContent,
+        source: { ...source, sections: remappedSections },
+      } as RequestMessage
+      const nextSize = utf8Bytes(encodeMessage(nextMessage))
+      if (nextSize < currentSize) {
+        working[i] = nextMessage
+        workingSizes[i] = nextSize
+        savedBytes += currentSize - nextSize
+        strippedSections += droppedCount
+      }
+    }
+  }
+
+  return { strippedSections, savedBytes }
+}
+
 function compactSystemMessagesInPlace(
   working: (RequestMessage | undefined)[],
   workingSizes: number[],
@@ -604,11 +776,19 @@ export interface FullPromptBudgetReport {
   foldedSystemSections?: number
   /** 通过折叠已失效旧系统段节省的 UTF-8 字节数。 */
   foldedSystemSavedBytes?: number
+  /** 通过 DSH ContextForm 覆盖契约折叠的旧 snapshot/catalog 条数。 */
+  foldedContextMessages?: number
+  /** 通过折叠旧 snapshot/catalog 节省的 UTF-8 字节数。 */
+  foldedContextSavedBytes?: number
   /** 若触发了 PTC SDK system 注释渐进压缩，记录最终档位。 */
   compactedSystemMode?: SystemBudgetCompactionMode
   /** 通过 PTC SDK system 注释压缩节省的 UTF-8 字节数。 */
   compactedSystemSavedBytes?: number
   omittedCheckpointQuotes?: number
+  /** 极端超预算时按从旧到新合并省略的历史压缩检查点条数。 */
+  droppedCheckpoints?: number
+  /** 极端超预算时按有界窗口截断（保留 summary 与头尾）的尾部未消费子代理汇报条数。 */
+  truncatedSubagentNotices?: number
 }
 
 export interface FullPromptOptions extends ImageContentOptions {
@@ -656,16 +836,165 @@ function isBudgetElidableNotice(message: RequestMessage): boolean {
 
 function elidedNoticeMessage(message: RequestMessage, originalBytes: number): RequestMessage {
   const nonTextBlocks = message.content.filter((block) => block.type !== 'text')
+  const kind = message.source?.kind
+  const summary = messageSourceField(message, 'summary')
+  const senderSessionId = messageSourceField(message, 'senderSessionId')
+  const metaParts: string[] = []
+  if (kind) metaParts.push(`kind=${kind}`)
+  if (senderSessionId) metaParts.push(`sender=${senderSessionId}`)
+  metaParts.push(`原约 ${originalBytes} 字节`)
+  const summaryPart = summary ? ` 摘要：${clipSingleLineSummary(summary, 240)}` : ''
   return {
     ...message,
     content: [
       {
         type: 'text',
-        text: `[DSH 冷重放字节预算：已省略本条宿主上下文通知（原约 ${originalBytes} 字节）。]`,
+        text: `[DSH 冷重放字节预算：已省略本条宿主上下文通知（${metaParts.join('，')}）。${summaryPart}]`,
       },
       ...nonTextBlocks,
     ],
   } as RequestMessage
+}
+
+function sliceUtf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) return ''
+  if (utf8Bytes(text) <= maxBytes) return text
+  let bytes = 0
+  let end = 0
+  for (const ch of text) {
+    const chBytes = utf8Bytes(ch)
+    if (bytes + chBytes > maxBytes) break
+    bytes += chBytes
+    end += ch.length
+  }
+  return text.slice(0, end)
+}
+
+function sliceUtf8Suffix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) return ''
+  if (utf8Bytes(text) <= maxBytes) return text
+  const chars = [...text]
+  let bytes = 0
+  let start = text.length
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const ch = chars[i]!
+    const chBytes = utf8Bytes(ch)
+    if (bytes + chBytes > maxBytes) break
+    bytes += chBytes
+    start -= ch.length
+  }
+  return text.slice(start)
+}
+
+/**
+ * 对尾部尚未被主会话消费、但单条即超出剩余预算的 `subagent-settled` 做有界降级截断：
+ * - 必保 DSH `SubagentSettledMessageSource` 的结构化契约字段（`summary` / `senderSessionId` / `stopReason`）；
+ * - 若剩余预算允许，保留正文头尾窗口（60% 头 + 40% 尾）并显式标出省略字节数与可回查的子会话 ID。
+ */
+function truncateSubagentSettledForBudget(
+  message: RequestMessage,
+  currentSize: number,
+  maxAllowedBytes: number,
+): RequestMessage {
+  const nonTextBlocks = message.content.filter((block) => block.type !== 'text')
+  const rawText = message.content
+    .filter((block): block is Extract<RequestMessage['content'][number], { type: 'text' }> => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+  const summary = messageSourceField(message, 'summary')
+  const senderSessionId = messageSourceField(message, 'senderSessionId')
+  const stopReason = messageSourceField(message, 'stopReason')
+
+  const metaParts = ['kind=subagent-settled']
+  if (senderSessionId) metaParts.push(`sender=${senderSessionId}`)
+  if (stopReason) metaParts.push(`stopReason=${stopReason}`)
+  metaParts.push(`原约 ${currentSize} 字节`)
+  const headerLines = [
+    `[DSH 冷重放字节预算：本条最新子代理汇报超出单次输入上限，已保留摘要与头尾片段（${metaParts.join('，')}）。${
+      senderSessionId ? `完整结果保存在子会话 ${senderSessionId}，可按需读取。` : ''
+    }]`,
+  ]
+  if (summary) headerLines.push(`摘要：${clipSingleLineSummary(summary, 320)}`)
+  const header = headerLines.join('\n')
+
+  const buildCandidate = (bodyText: string): RequestMessage =>
+    ({
+      ...message,
+      content: [{ type: 'text', text: bodyText }, ...nonTextBlocks],
+    }) as RequestMessage
+
+  const summaryOnly = buildCandidate(header)
+  const summaryOnlySize = utf8Bytes(encodeMessage(summaryOnly))
+  const availableForWindow = maxAllowedBytes - summaryOnlySize - 256
+  if (availableForWindow < 512 || rawText.length === 0) {
+    return summaryOnly
+  }
+
+  // encodeMessage 会对换行、引号等字符做 JSON 转义，按编码后实际字节最多收缩 3 次，避免误退回纯摘要。
+  let windowBudget = availableForWindow
+  for (let attempt = 0; attempt < 4 && windowBudget >= 512; attempt++) {
+    const headBudget = Math.floor(windowBudget * 0.6)
+    const tailBudget = windowBudget - headBudget
+    const head = sliceUtf8Prefix(rawText, headBudget).trimEnd()
+    const tail = sliceUtf8Suffix(rawText, tailBudget).trimStart()
+    const omittedBytes = Math.max(0, utf8Bytes(rawText) - utf8Bytes(head) - utf8Bytes(tail))
+    if (omittedBytes <= 0) return message
+    const middleNotice = `\n\n[... 已按冷重放预算省略中段约 ${omittedBytes} 字节 ...]\n\n`
+    const windowed = buildCandidate(`${header}\n\n${head}${middleNotice}${tail}`)
+    const encodedSize = utf8Bytes(encodeMessage(windowed))
+    if (encodedSize <= maxAllowedBytes) return windowed
+    const overshoot = encodedSize - maxAllowedBytes
+    windowBudget = Math.min(Math.floor(windowBudget * 0.8), windowBudget - overshoot - 128)
+  }
+  return summaryOnly
+}
+
+/**
+ * 按剩余预算在多条 `subagent-settled` 汇报间公平分配窗口并做有界头尾截断。
+ * 供冷重放（`fitMessagesToBudget`）与增量路径（`buildDeltaPrompt`）复用。
+ */
+function truncateSubagentSettledInPlace(
+  working: (RequestMessage | undefined)[],
+  workingSizes: number[],
+  indices: readonly number[],
+  total: number,
+  budget: number,
+): { total: number; truncatedCount: number } {
+  if (total <= budget || indices.length === 0) return { total, truncatedCount: 0 }
+  const subagentTotal = indices.reduce((sum, idx) => sum + (workingSizes[idx] ?? 0), 0)
+  const nonSubagentBytes = total - subagentTotal
+  const remainingForSubagents = Math.max(0, budget - nonSubagentBytes)
+  const perItemCap = Math.floor(remainingForSubagents / indices.length)
+  const sorted = [...indices].sort((a, b) => (workingSizes[a] ?? 0) - (workingSizes[b] ?? 0))
+  let pool = remainingForSubagents
+  let left = sorted.length
+  let nextTotal = total
+  let truncatedCount = 0
+  for (const index of sorted) {
+    const message = working[index]
+    if (!message) {
+      left -= 1
+      continue
+    }
+    const currentSize = workingSizes[index] ?? 0
+    const share = Math.max(perItemCap, Math.floor(pool / Math.max(1, left)))
+    if (currentSize <= share) {
+      pool = Math.max(0, pool - currentSize)
+      left -= 1
+      continue
+    }
+    const truncated = truncateSubagentSettledForBudget(message, currentSize, Math.max(0, share))
+    const nextSize = utf8Bytes(encodeMessage(truncated))
+    if (nextSize < currentSize) {
+      nextTotal -= currentSize - nextSize
+      working[index] = truncated
+      workingSizes[index] = nextSize
+      truncatedCount += 1
+    }
+    pool = Math.max(0, pool - (workingSizes[index] ?? 0))
+    left -= 1
+  }
+  return { total: nextTotal, truncatedCount }
 }
 
 type AssistantElisionTarget = 'reasoning' | 'tool-args'
@@ -711,15 +1040,29 @@ function droppedMarker(count: number): RequestMessage {
   }
 }
 
+function droppedCheckpointsMarker(count: number, ids: readonly string[]): RequestMessage {
+  const idHint =
+    ids.length > 0 ? `（ID: ${ids.slice(0, 6).join(', ')}${ids.length > 6 ? ` 等共 ${ids.length} 项` : ''}）` : ''
+  return {
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: `[DSH 冷重放字节预算：已省略 ${count} 条较早的上下文压缩检查点${idHint}，仅保留较新的压缩摘要与当前对话。如需回溯更早细节，请按需检索会话记录。]`,
+      },
+    ],
+  }
+}
+
 /**
  * 在字节预算内挑选要重放的消息：
- * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
- * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system / 非压缩检查点消息，并插入一条省略说明；
- * 3. 仍超出再省略当前请求之后、最后一条 assistant 之前的工具结果；
- * 4. 仍超出先压缩当前请求之后、最后一条 assistant 之前 assistant 消息的 reasoning，再按单块门控压缩其长 tool-call 参数；
- * 5. 仍超出再省略当前请求之后的可省略瞬态宿主通知（先 lastAssistant 之前、再其后，遵循 ContextForm 保护规则/记忆/工具增量）；
- * 6. 极端超限时先压缩最近一条 assistant 的 reasoning，仍超预算才压缩其长 tool-call 参数（保留 id/name/可见正文）。
- * 系统消息、压缩检查点、最新用户请求、中继驱动消息、受保护指令/记忆/工具目录增量、assistant 可见正文与最后一条 assistant 之后的最新工具结果永不省略；短对话原样返回。
+ * 1. 零信息损失契约折叠：折叠被替代/重置的 `system-prompt` 段、被同源较晚消息覆盖的旧 `snapshot`/`catalog`、以及经典 `/compact` 检查点的 `<recent-messages>` 留尾；
+ * 2. 省略「当前请求之前」的旧工具结果；仍超预算时剥离已 `retired` 的系统提示过渡通知，再渐进压缩 `system` 中的 PTC SDK / MCP 工具目录；
+ * 3. 省略「当前请求之前」的普通历史消息（暂保留压缩检查点）并插入省略标记；
+ * 4. 压缩当前轮较早工具结果、较早 assistant 的 `reasoning`/`tool-args` 与已消费通知（保留 `source.summary`），以及尾部非 `subagent-settled` 通知；
+ * 5. 仍超预算时，按从旧到新渐进淘汰历史 `compact-checkpoint` / `spine-checkpoint` / `spine-fold`（优先保留最新 `spine-fold` 与最近检查点）并合并为单条带 `compactionId` 的占位；
+ * 6. 若尾部存在未消费 `subagent-settled` 且上轮已结束（无后续工具结果），允许淘汰已结束的上轮消息；随后压缩 `lastAssistant` 的 `reasoning`/`tool-args`；
+ * 7. 最后防线：若单条或多条未消费 `subagent-settled` 仍超预算，按剩余字节预算做保留 `summary`/`senderSessionId`/`stopReason` 与头尾窗口的有界截断。
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -792,6 +1135,13 @@ export function fitMessagesToBudget(
     report.foldedSystemSavedBytes = folded.savedBytes
   }
 
+  const foldedContext = foldSupersededContextMessages(working, workingSizes)
+  if (foldedContext.savedBytes > 0) {
+    total -= foldedContext.savedBytes
+    report.foldedContextMessages = foldedContext.foldedMessages
+    report.foldedContextSavedBytes = foldedContext.savedBytes
+  }
+
   for (let i = 0; i < messages.length && total > budget; i++) {
     const message = working[i]
     if (!message) continue
@@ -805,6 +1155,15 @@ export function fitMessagesToBudget(
     report.omittedCheckpointQuotes = (report.omittedCheckpointQuotes ?? 0) + 1
   }
   for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
+
+  if (total > budget) {
+    const retired = stripRetiredSystemNotices(working, workingSizes)
+    if (retired.savedBytes > 0) {
+      total -= retired.savedBytes
+      report.foldedSystemSections = (report.foldedSystemSections ?? 0) + retired.strippedSections
+      report.foldedSystemSavedBytes = (report.foldedSystemSavedBytes ?? 0) + retired.savedBytes
+    }
+  }
 
   // 先省略可再生的检查点留尾与旧工具结果，仍超预算再渐进压缩 system 中的 PTC/MCP 工具描述，避免无故剥光工具说明。
   if (total > budget) {
@@ -854,15 +1213,101 @@ export function fitMessagesToBudget(
     trimAssistant(index, 'tool-args')
   }
   for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) elideNotice(index)
-  for (let index = lastAssistant + 1; index < messages.length && total > budget; index += 1) elideNotice(index)
-  // 极端情况下先只压缩最近一条助手的 reasoning，保住紧随最新工具结果的 tool-call 参数；仍超预算才压缩其长参数。
+  // 尾部尚未被主会话消费的 subagent-settled 优先于历史压缩检查点保留，先只省略其他尾部瞬态通知。
+  for (let index = lastAssistant + 1; index < messages.length && total > budget; index += 1) {
+    const message = working[index]
+    if (message && isSubagentSettledMessage(message)) continue
+    elideNotice(index)
+  }
+
+  // 先压缩最近一条助手的 reasoning（保住紧随最新工具结果的 tool-call 参数），仍超预算才压缩其长参数；
+  // 优先保住历史压缩检查点，绝不为了保留内部推理而淘汰检查点。
   if (total > budget && lastAssistant > latestIndex) trimAssistant(lastAssistant, 'reasoning')
   if (total > budget && lastAssistant > latestIndex) trimAssistant(lastAssistant, 'tool-args')
 
+  // 若历史普通消息、旧通知与助手内部细节均已裁完仍超预算，按从旧到新渐进淘汰历史压缩检查点（如 Strata 累计卡片），
+  // 优先保留最新 spine-fold 与最近一张检查点；仅当仍超预算时才继续淘汰剩余检查点，彻底杜绝 path=full 死锁。
+  let droppedCheckpoints = 0
+  let firstDroppedCheckpointIndex = -1
+  const droppedCheckpointIds: string[] = []
+  if (total > budget) {
+    const checkpointIndices: number[] = []
+    let latestSpineFoldIndex = -1
+    for (let index = 0; index < messages.length; index += 1) {
+      if (index === latestIndex) continue
+      const message = working[index]
+      if (!message || !isCompactionCheckpointMessage(message)) continue
+      checkpointIndices.push(index)
+      if (message.source !== undefined && SPINE_FOLD_SOURCE_KINDS.has(message.source.kind)) latestSpineFoldIndex = index
+    }
+    const newestCheckpointIndex = checkpointIndices.at(-1) ?? -1
+    const evictionOrder = [
+      ...checkpointIndices.filter((idx) => idx !== latestSpineFoldIndex && idx !== newestCheckpointIndex),
+      ...(latestSpineFoldIndex >= 0 && latestSpineFoldIndex !== newestCheckpointIndex ? [latestSpineFoldIndex] : []),
+      ...(newestCheckpointIndex >= 0 ? [newestCheckpointIndex] : []),
+    ]
+    const cpMarkerEstimate = utf8Bytes(encodeMessage(droppedCheckpointsMarker(999, ['cp_0000000000000000'])))
+    for (const index of evictionOrder) {
+      if (total + (droppedCheckpoints > 0 ? cpMarkerEstimate : 0) <= budget) break
+      const message = working[index]
+      if (!message) continue
+      // 保留最后一张较小的检查点作为会话锚点（仅当最后一张自身 > 4 KiB 仍超预算时才淘汰，防止单张巨型卡片锁死）。
+      const remainingCheckpoints = checkpointIndices.length - droppedCheckpoints
+      if (remainingCheckpoints <= 1 && (workingSizes[index] ?? 0) <= 4096) break
+      const id = messageSourceField(message, 'compactionId')
+      if (id) droppedCheckpointIds.push(id)
+      if (firstDroppedCheckpointIndex < 0 || index < firstDroppedCheckpointIndex) {
+        firstDroppedCheckpointIndex = index
+      }
+      total -= workingSizes[index] ?? 0
+      working[index] = undefined
+      workingSizes[index] = 0
+      droppedCheckpoints += 1
+    }
+    if (droppedCheckpoints > 0) {
+      total += utf8Bytes(encodeMessage(droppedCheckpointsMarker(droppedCheckpoints, droppedCheckpointIds)))
+    }
+  }
+
+  // 当尾部存在新到的 subagent-settled 驱动新轮次且无未消费工具结果时，若仍超预算，淘汰已结束的上轮消息（含旧 assistant）。
+  const trailingSubagentIndices: number[] = []
+  let hasTrailingToolResult = false
+  for (let index = lastAssistant + 1; index < messages.length; index += 1) {
+    const message = working[index]
+    if (!message) continue
+    if (message.role === 'tool') hasTrailingToolResult = true
+    if (isSubagentSettledMessage(message)) trailingSubagentIndices.push(index)
+  }
+  if (total > budget && trailingSubagentIndices.length > 0 && !hasTrailingToolResult && lastAssistant > latestIndex) {
+    for (let index = latestIndex; index <= lastAssistant && total > budget; index += 1) {
+      const message = working[index]
+      if (!message || message.role === 'system') continue
+      total -= workingSizes[index] ?? 0
+      working[index] = undefined
+      workingSizes[index] = 0
+      if (dropped === 0) total += markerBytes
+      dropped += 1
+    }
+  }
+
+  // 最后防线：若单条或多条未消费的 subagent-settled 仍超剩余预算，按有界窗口保留 summary 与头尾片段。
+  if (total > budget && trailingSubagentIndices.length > 0) {
+    const truncated = truncateSubagentSettledInPlace(working, workingSizes, trailingSubagentIndices, total, budget)
+    total = truncated.total
+    if (truncated.truncatedCount > 0) report.truncatedSubagentNotices = truncated.truncatedCount
+  }
+
   const result: RequestMessage[] = []
   let markerInserted = false
-  for (const message of working) {
+  let cpMarkerInserted = false
+  for (let i = 0; i < working.length; i++) {
+    const message = working[i]
     if (message === undefined) {
+      if (!cpMarkerInserted && droppedCheckpoints > 0 && i === firstDroppedCheckpointIndex) {
+        result.push(droppedCheckpointsMarker(droppedCheckpoints, droppedCheckpointIds))
+        cpMarkerInserted = true
+        continue
+      }
       if (!markerInserted && dropped > 0) {
         result.push(droppedMarker(dropped))
         markerInserted = true
@@ -871,7 +1316,11 @@ export function fitMessagesToBudget(
     }
     result.push(message)
   }
+  if (!cpMarkerInserted && droppedCheckpoints > 0) {
+    result.unshift(droppedCheckpointsMarker(droppedCheckpoints, droppedCheckpointIds))
+  }
   report.droppedMessages = dropped
+  if (droppedCheckpoints > 0) report.droppedCheckpoints = droppedCheckpoints
   report.finalBytes = total
   return { messages: result, report }
 }
@@ -901,7 +1350,10 @@ export async function buildFullPrompt(
   }
   if (
     report.foldedSystemSections !== undefined ||
+    report.foldedContextMessages !== undefined ||
     report.omittedCheckpointQuotes !== undefined ||
+    report.droppedCheckpoints !== undefined ||
+    report.truncatedSubagentNotices !== undefined ||
     report.elidedToolResults > 0 ||
     report.elidedAssistantMessages > 0 ||
     report.droppedMessages > 0 ||
@@ -935,10 +1387,37 @@ export async function buildDeltaPrompt(
     let total = originalBytes
     const folded = foldSupersededSystemSections(working, workingSizes)
     total -= folded.savedBytes
+    const foldedContext = foldSupersededContextMessages(working, workingSizes)
+    total -= foldedContext.savedBytes
+    const retired =
+      total > budget ? stripRetiredSystemNotices(working, workingSizes) : { strippedSections: 0, savedBytes: 0 }
+    total -= retired.savedBytes
     const compacted =
       total > budget ? compactSystemMessagesInPlace(working, workingSizes, total, budget) : { savedBytes: 0 }
     total -= compacted.savedBytes
-    if (folded.savedBytes > 0 || compacted.mode !== undefined) {
+    const deltaSubagentIndices: number[] = []
+    if (total > budget) {
+      for (let i = 0; i < working.length; i++) {
+        const message = working[i]
+        if (message && isSubagentSettledMessage(message)) deltaSubagentIndices.push(i)
+      }
+    }
+    const truncatedSubagents = truncateSubagentSettledInPlace(
+      working,
+      workingSizes,
+      deltaSubagentIndices,
+      total,
+      budget,
+    )
+    total = truncatedSubagents.total
+    const totalFoldedSections = folded.foldedSections + retired.strippedSections
+    const totalFoldedSaved = folded.savedBytes + retired.savedBytes
+    if (
+      totalFoldedSaved > 0 ||
+      foldedContext.savedBytes > 0 ||
+      compacted.mode !== undefined ||
+      truncatedSubagents.truncatedCount > 0
+    ) {
       selected = working.filter((message): message is RequestMessage => message !== undefined)
       report = {
         originalBytes,
@@ -947,11 +1426,20 @@ export async function buildDeltaPrompt(
         elidedAssistantMessages: 0,
         droppedMessages: 0,
         droppedNotices: 0,
-        ...(folded.savedBytes > 0
-          ? { foldedSystemSections: folded.foldedSections, foldedSystemSavedBytes: folded.savedBytes }
+        ...(totalFoldedSaved > 0
+          ? { foldedSystemSections: totalFoldedSections, foldedSystemSavedBytes: totalFoldedSaved }
+          : {}),
+        ...(foldedContext.savedBytes > 0
+          ? {
+              foldedContextMessages: foldedContext.foldedMessages,
+              foldedContextSavedBytes: foldedContext.savedBytes,
+            }
           : {}),
         ...(compacted.mode
           ? { compactedSystemMode: compacted.mode, compactedSystemSavedBytes: compacted.savedBytes }
+          : {}),
+        ...(truncatedSubagents.truncatedCount > 0
+          ? { truncatedSubagentNotices: truncatedSubagents.truncatedCount }
           : {}),
       }
     }

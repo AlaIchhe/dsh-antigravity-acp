@@ -669,7 +669,16 @@ export class RoundOrchestrator {
         if (report.foldedSystemSections) {
           extraNotes.push(`折叠旧系统段 ${report.foldedSystemSections} 项(省 ${report.foldedSystemSavedBytes ?? 0}B)`)
         }
+        if (report.foldedContextMessages) {
+          extraNotes.push(
+            `折叠旧上下文快照/目录 ${report.foldedContextMessages} 条(省 ${report.foldedContextSavedBytes ?? 0}B)`,
+          )
+        }
         if (report.omittedCheckpointQuotes) extraNotes.push(`省略检查点引用 ${report.omittedCheckpointQuotes} 条`)
+        if (report.droppedCheckpoints) extraNotes.push(`合并省略旧检查点 ${report.droppedCheckpoints} 条`)
+        if (report.truncatedSubagentNotices) {
+          extraNotes.push(`有界截断最新子代理汇报 ${report.truncatedSubagentNotices} 条`)
+        }
         if (report.elidedAssistantMessages > 0) {
           extraNotes.push(`省略助手旧推理/调用参数 ${report.elidedAssistantMessages} 条`)
         }
