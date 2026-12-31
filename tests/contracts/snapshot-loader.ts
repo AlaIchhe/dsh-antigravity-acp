@@ -3,8 +3,7 @@
  *
  * 所有规则均由代码机械强制执行：
  * - 任何手工篡改 `agy-contract-snapshot.json` 的行为都会触发 `ContractIntegrityError`；
- * - 任何猜出来的 CLI flag、环境变量、L1/L3 错层字段或未在二进制中证实的 OTel 属性
- *   都会触发 `ContractViolationError`。
+ * - 任何猜出来的 CLI flag、环境变量或 L1/L3 错层字段都会触发 `ContractViolationError`。
  */
 
 import { createHash } from 'node:crypto'
@@ -80,7 +79,6 @@ export interface AgyContractSnapshot {
     readonly conversationsSubcommands: readonly string[]
   }
   readonly envVarsVerifiedInBinary: readonly string[]
-  readonly otelAttributesVerifiedInBinary: readonly string[]
   readonly protocolTokensVerifiedInBinary: readonly string[]
   readonly settingsConfigKeys: readonly string[]
   readonly l3Envelope: {
@@ -324,52 +322,6 @@ export function createStrictUsageEnvelope(
   if (patch?.groups !== undefined) cloned.command.data.groups = structuredClone(patch.groups)
   assertRealUsagePayloadShape(cloned, snapshot)
   return cloned
-}
-
-/**
- * 机械校验 OTLP usage span 属性键均真实存在于 `agy` 二进制中，
- * 拦截自造 `gen_ai.*` / `antigravity.*` 属性名。
- */
-export function assertRealOtlpUsageSpanAttributes(
-  attributes: readonly { readonly key: string; readonly value: Record<string, unknown> }[],
-  snapshot: AgyContractSnapshot,
-): void {
-  const allowed = new Set(snapshot.otelAttributesVerifiedInBinary)
-  for (const attr of attributes) {
-    if (!allowed.has(attr.key)) {
-      throw new ContractViolationError(
-        `OTLP usage span 包含未在真实 agy ${snapshot.agyVersion} 二进制中证实的属性键: "${attr.key}"`,
-      )
-    }
-  }
-}
-
-export function createStrictOtlpUsagePayload(
-  snapshot: AgyContractSnapshot,
-  spans: ReadonlyArray<{
-    readonly name?: string
-    readonly startTimeUnixNano?: string
-    readonly attributes: readonly { readonly key: string; readonly value: Record<string, unknown> }[]
-  }>,
-) {
-  for (const span of spans) {
-    assertRealOtlpUsageSpanAttributes(span.attributes, snapshot)
-  }
-  return {
-    resourceSpans: [
-      {
-        scopeSpans: [
-          {
-            spans: spans.map((span) => ({
-              name: span.name ?? 'chat gemini-4-neon',
-              ...(span.startTimeUnixNano ? { startTimeUnixNano: span.startTimeUnixNano } : {}),
-              attributes: span.attributes,
-            })),
-          },
-        ],
-      },
-    ],
-  }
 }
 
 /** 返回契约快照中 `agy acp` `initialize` 响应的深拷贝（供单测复用真实能力形状）。 */

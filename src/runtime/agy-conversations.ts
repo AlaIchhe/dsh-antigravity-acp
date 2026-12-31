@@ -4,6 +4,7 @@
 
 import type { CliRun } from './cli-runner.js'
 import { AGY_CLI_TIMEOUT_MS, AgyCliError } from './cli-runner.js'
+import { MANAGED_CUSTOM_AGENT_NAME } from './custom-agent.js'
 import { redactSensitiveText } from './redact.js'
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{3,127}$/
@@ -200,12 +201,18 @@ export function createEphemeralConversationCleaner(options: {
 
 export type ConversationsMaintenanceAction = 'compact' | 'clean-old'
 
+export interface MaintainAgyConversationsOptions {
+  /** 仅清理指定 agent 的根会话及其子智能体（`agy 1.6.7+` `--agent`）；未传 `homeDir` 时默认限定为 `dsh-bridge` 以保护系统目录的原生对话。 */
+  readonly agentName?: string
+}
+
 export async function maintainAgyConversations(
   run: CliRun,
   cliPath: string,
   action: ConversationsMaintenanceAction,
   homeDir?: string,
   signal?: AbortSignal,
+  options?: MaintainAgyConversationsOptions,
 ): Promise<{ summary: ConversationsStorageSummary; detail: string }> {
   const timeoutMs = 120_000
   if (action === 'compact') {
@@ -231,8 +238,19 @@ export async function maintainAgyConversations(
     return { summary, detail: redactSensitiveText(firstLine).slice(0, 200) }
   }
 
+  const scopedAgent = options?.agentName?.trim() || (homeDir ? undefined : MANAGED_CUSTOM_AGENT_NAME)
   const cleaned = await run({
-    argv: [cliPath, 'conversations', 'clean', '--older-than', '30d', '--keep-recent', '50', '--yes'],
+    argv: [
+      cliPath,
+      'conversations',
+      'clean',
+      ...(scopedAgent ? ['--agent', scopedAgent] : []),
+      '--older-than',
+      '30d',
+      '--keep-recent',
+      '50',
+      '--yes',
+    ],
     timeoutMs,
     ...(homeDir ? { homeDir } : {}),
     ...(signal ? { signal } : {}),

@@ -5,12 +5,8 @@ import { PassThrough } from 'node:stream'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { describe, expect, it } from 'vitest'
 import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
-import {
-  fetchAgyConversationsSummary,
-  fetchAgyModels,
-  fetchAgyUsage,
-  maintainAgyConversations,
-} from '../src/runtime/agy-cli.js'
+import { fetchAgyConversationsSummary, maintainAgyConversations } from '../src/runtime/agy-conversations.js'
+import { fetchAgyModels, fetchAgyUsage } from '../src/runtime/agy-usage.js'
 import { redactSensitiveText } from '../src/runtime/redact.js'
 
 describe('redactSensitiveText', () => {

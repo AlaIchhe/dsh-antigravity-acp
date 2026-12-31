@@ -147,9 +147,9 @@ describe('PromptTurn native refusal message', () => {
     expect(twice.message.match(SUFFIX_RE)?.slice(1)).toEqual(['2', 'read_file'])
     const distinct = await runScenario([
       ['permission', permissionRequest('read_file', 'call-1')],
-      ['permission', permissionRequest('view_file', 'call-2')],
+      ['permission', permissionRequest('write_file', 'call-2')],
     ])
-    expect(distinct.message.match(SUFFIX_RE)?.slice(1)).toEqual(['2', 'read_file、view_file'])
+    expect(distinct.message.match(SUFFIX_RE)?.slice(1)).toEqual(['2', 'read_file、write_file'])
   })
 
   it('does not echo bridge tool names, paths or anything outside a fixed character set', async () => {
@@ -174,9 +174,9 @@ describe('PromptTurn native refusal message', () => {
     const result = await runScenario([
       ['permission', permissionRequest('read_file', 'call-1')],
       ['resume'],
-      ['permission', permissionRequest('view_file', 'call-2')],
+      ['permission', permissionRequest('write_file', 'call-2')],
     ])
-    expect(result.message.match(SUFFIX_RE)?.slice(1)).toEqual(['1', 'view_file'])
+    expect(result.message.match(SUFFIX_RE)?.slice(1)).toEqual(['1', 'write_file'])
   })
 
   it('leaves turns without refusals and the empty-response path untouched', async () => {

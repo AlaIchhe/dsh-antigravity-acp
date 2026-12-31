@@ -23,14 +23,11 @@ import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
 import { AntigravityRemoteService, registerAntigravityRemote, withStorageDirLock } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
-import {
-  agyCliCandidates,
-  createEphemeralConversationCleaner,
-  createSubprocessCliRun,
-  fetchAgyModels,
-} from './runtime/agy-cli.js'
 import { installAgyCli, resolveDefaultAgyCliInstallDir } from './runtime/agy-cli-install.js'
-import { resolveCacheDir } from './runtime/binary.js'
+import { createEphemeralConversationCleaner } from './runtime/agy-conversations.js'
+import { fetchAgyModels } from './runtime/agy-usage.js'
+import { agyCliCandidates, resolveCacheDir } from './runtime/binary.js'
+import { createSubprocessCliRun } from './runtime/cli-runner.js'
 import type { ProxySettings } from './runtime/proxy.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'

@@ -1,18 +1,9 @@
 /**
  * ACP 权限请求识别（私有 MCP 桥放行）与固定词表脱敏诊断。
- * Issue #13 落盘图片路径守卫已拆分至 `./media-path-guard.ts` 并在此统一重导出。
  */
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { isRecord } from '../core/guards.js'
-
-export {
-  hasUnsafePathSyntax,
-  matchNativeImageGeneration,
-  matchOffloadedMediaRead,
-  type NativeImageGenerationMatch,
-  stripFileScheme,
-} from './media-path-guard.js'
 
 const TOOL_KINDS = new Set([
   'read',

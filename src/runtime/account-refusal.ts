@@ -13,9 +13,11 @@ const BARE_VERIFICATION_LINE_RE = /^\s*⚠\s*Verification Required\s*$/i
 const LICENSE_REFUSED_RE = /#3501\b|do not have a valid license of this product/i
 const ACCOUNT_DISABLED_RE =
   /account has been disabled|disabled for (?:a )?violation|violation of (?:our )?Terms of Service|disabled this account/i
+const LOCATION_UNSUPPORTED_RE =
+  /this feature is not available in your location|user location is not supported for the api use/i
 
 export interface AgyAccountRefusal {
-  readonly kind: 'verification-required' | 'license-refused' | 'account-disabled'
+  readonly kind: 'verification-required' | 'license-refused' | 'account-disabled' | 'location-unsupported'
   readonly code: 'verification-required' | 'request-failed'
   readonly message: string
   readonly verificationUrl?: string
@@ -78,6 +80,14 @@ export function classifyAgyAccountRefusal(text: string): AgyAccountRefusal | und
       kind: 'account-disabled',
       code: 'request-failed',
       message: 'Google 已停用该账号的 Antigravity 访问权限，请向 Google 提交申诉或切换其它账号',
+    }
+  }
+  if (LOCATION_UNSUPPORTED_RE.test(text)) {
+    return {
+      kind: 'location-unsupported',
+      code: 'request-failed',
+      message:
+        '当前网络出口或账号所在地区不支持 Antigravity 服务（This feature is not available in your location.），请检查代理地区或切换账号',
     }
   }
   return undefined

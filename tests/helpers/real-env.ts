@@ -17,7 +17,7 @@ import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subpr
 import { CLI_TOKEN_SUBPATH, hasIsolatedStoreFile } from '../../src/accounts/isolation.js'
 import { resolveAccountsDir } from '../../src/accounts/paths.js'
 import { loadAccountsFile } from '../../src/accounts/store.js'
-import { agyCliCandidates } from '../../src/runtime/agy-cli.js'
+import { agyCliCandidates } from '../../src/runtime/binary.js'
 import type { ManagedFetch } from '../../src/runtime/proxy.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from '../../src/runtime/proxy.js'
 

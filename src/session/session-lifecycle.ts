@@ -23,7 +23,7 @@ import {
   systemMessagesDigest,
 } from './session-reuse.js'
 import type { SessionMapEntry } from './session-store.js'
-import { isModelNotFoundErrorText } from './turn-runner.js'
+import { isModelNotFoundErrorText } from './upstream-errors.js'
 
 type GenerateOptions = LlmGenerateOptions<string>
 

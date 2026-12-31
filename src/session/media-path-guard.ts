@@ -1,6 +1,6 @@
 /**
  * Issue #13 极窄白名单路径守卫：
- * 仅允许 `agy` 原生只读 `read_file` / `view_file` 在当前回合已回传工具图片的前提下，
+ * 仅允许 `agy` 原生只读 `read_file` 在当前回合已回传工具图片的前提下，
  * 读取位于当前账号当前会话 `.../brain/<sessionId>/.system_generated/steps/<N>/media_<I>.<ext>` 的落盘图片。
  *
  * 全链路 fail-closed：拒绝控制字符、双斜杠 Windows 盘符 URI、设备前缀、NTFS ADS、`..` 遍历与越界符号链接。
@@ -10,13 +10,17 @@ import { basename, dirname, isAbsolute, join, normalize, relative, resolve } fro
 import { fileURLToPath } from 'node:url'
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import { isRecord } from '../core/guards.js'
-import { OFFLOADED_MEDIA_TAIL_RE, SAFE_GENERATED_IMAGE_FILENAME_RE } from '../shared/media-patterns.js'
+import {
+  MEDIA_PATH_FIELDS,
+  NATIVE_MEDIA_READ_TOOL_NAMES,
+  OFFLOADED_MEDIA_TAIL_RE,
+  SAFE_GENERATED_IMAGE_FILENAME_RE,
+} from '../shared/media-patterns.js'
 
-export { OFFLOADED_MEDIA_TAIL_RE }
+export { MEDIA_PATH_FIELDS, OFFLOADED_MEDIA_TAIL_RE }
 
-export const NATIVE_MEDIA_READ_TOOLS = new Set(['read_file', 'view_file'])
+export const NATIVE_MEDIA_READ_TOOLS = new Set<string>(NATIVE_MEDIA_READ_TOOL_NAMES)
 const NATIVE_IMAGE_GEN_TOOL = 'generate_image'
-export const MEDIA_PATH_FIELDS = ['Path', 'path', 'file_path', 'filePath', 'AbsolutePath', 'absolute_path'] as const
 const SAFE_IMAGE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
 const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i
 const SUPPORTED_ASPECT_RATIOS = new Set(['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9'])
@@ -189,7 +193,7 @@ function isInsideSessionBrainDir(
 /**
  * 四重锁死极窄白名单（Issue #13 / Issue #25）：
  * - 当本回合已向 `agy` 回传过工具图片（`hasDeliveredImage`）时，允许 `agy` 原生只读
- *   `read_file` / `view_file` 读取当前账号当前会话刚落盘的
+ *   `read_file` 读取当前账号当前会话刚落盘的
  *   `.../brain/<sessionId>/.system_generated/steps/<N>/media_<I>.<ext>` 图片文件；
  * - 当本回合已批准过原生生图（`hasGeneratedImage`）时，额外允许只读查看当前会话
  *   `.../brain/<sessionId>/<safeName>.<ext>` 刚生成的图片文件。

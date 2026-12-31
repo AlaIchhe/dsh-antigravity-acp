@@ -40,9 +40,9 @@ export class AgyCliError extends Error {
   }
 }
 
-/** 统一的官方 `agy` CLI 未登录 / 登录态失效输出匹配模式。 */
+/** 统一的官方 `agy` CLI 未登录 / 登录态失效输出匹配模式（含 `agy 1.6.6+` 非交互快速失败提示）。 */
 export const CLI_AUTH_FAILURE_RE =
-  /Authentication required|Please visit the URL to log in|Please sign in|not signed in|not logged (?:in|into)|authentication failed/i
+  /Authentication required|Please visit the URL to log in|Please sign in|not signed in|not logged (?:in|into)|authentication failed|run [`'"]?agy login[`'"]?/i
 
 const MAX_CLI_STDERR_BYTES = 32 * 1024
 

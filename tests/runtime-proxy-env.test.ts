@@ -14,25 +14,17 @@ import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subpr
 import { afterEach, describe, expect, it } from 'vitest'
 import { AGY_LINK_ERROR } from '../src/protocol/agent-link.js'
 import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
-import {
-  AgyCliError,
-  agyCliCandidates,
-  cleanAgyConversationIds,
-  createEphemeralConversationCleaner,
-  createSubprocessCliRun,
-  fetchAgyModels,
-  fetchAgyUsage,
-  foldCliModelFamilies,
-  parseAgyModels,
-  parseAgyUsage,
-} from '../src/runtime/agy-cli.js'
+import { cleanAgyConversationIds, createEphemeralConversationCleaner } from '../src/runtime/agy-conversations.js'
+import { fetchAgyModels, fetchAgyUsage, parseAgyUsage } from '../src/runtime/agy-usage.js'
 import {
   AGY_BINARY_ERROR,
+  agyCliCandidates,
   createRuntimeDirectory,
   ensureAgentBinary,
   releaseRuntimeDirectory,
   resolveAgentArgs,
 } from '../src/runtime/binary.js'
+import { AgyCliError, createSubprocessCliRun } from '../src/runtime/cli-runner.js'
 import {
   buildManagedHooksJson,
   ensureManagedCustomAgent,
@@ -61,6 +53,7 @@ import {
   ProxyConfigError,
   resolveHttpsProxy,
 } from '../src/runtime/proxy.js'
+import { foldCliModelFamilies, parseAgyModels } from '../src/shared/model-families.js'
 import { createRealSubprocessRuntime, REAL_AGY_BIN, REAL_TESTS_ENABLED } from './helpers/real-env.js'
 
 const tempDirs: string[] = []
@@ -404,10 +397,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     )
     expect(JSON.parse(readFileSync(managed.hooksFile, 'utf8'))).toMatchObject({
       'dsh-read-gate': {
-        PreToolUse: [
-          { matcher: 'read_file|view_file|generate_image' },
-          { matcher: 'manage_task|list_resources|read_resource' },
-        ],
+        PreToolUse: [{ matcher: 'read_file|generate_image' }, { matcher: 'manage_task|list_resources|read_resource' }],
       },
     })
     expect(readFileSync(managed.hookScriptFile, 'utf8')).toContain('force_ask')

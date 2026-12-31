@@ -9,28 +9,32 @@ import type { RequestPermissionRequest } from '@agentclientprotocol/sdk'
 import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  describePermissionRequest,
-  extractAutoReviewMeta,
   hasUnsafePathSyntax,
-  isBridgeMcpToolCallUpdate,
   matchNativeImageGeneration,
   matchOffloadedMediaRead,
-  parsePermissionHandoff,
   stripFileScheme,
+} from '../src/session/media-path-guard.js'
+import {
+  describePermissionRequest,
+  extractAutoReviewMeta,
+  isBridgeMcpToolCallUpdate,
+  parsePermissionHandoff,
 } from '../src/session/permission.js'
+import {
+  buildMidTurnHostContent,
+  buildToolResultContent,
+  MID_TURN_EVENTS_OPEN,
+  OFFLOADED_MEDIA_HINT_TEXT,
+} from '../src/session/prompt-blocks.js'
 import {
   buildCompactionDeltaPrompt,
   buildFullPrompt,
-  buildMidTurnHostContent,
   buildToolPolicyText,
-  buildToolResultContent,
   COMPACTION_SCOPE_OPEN,
   CURRENT_REQUEST_OPEN,
   HISTORY_OPEN,
   isDirectUserRequest,
-  MID_TURN_EVENTS_OPEN,
   NATIVE_IMAGE_GEN_POLICY_LINE,
-  OFFLOADED_MEDIA_HINT_TEXT,
 } from '../src/session/transcript.js'
 
 const tempDirs: string[] = []

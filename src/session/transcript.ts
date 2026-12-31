@@ -1,6 +1,5 @@
 /**
  * DSH 会话冷重放、增量 prompt、压缩分支 prompt 拼装与用户请求归属判定。
- * 消息编码、图像读取与工具回包渲染已拆分至 `./prompt-blocks.ts` 并在此统一重导出。
  */
 import type { ContentBlock } from '@agentclientprotocol/sdk'
 import type {} from '@deepseek-ai/dsh-compaction/types'
@@ -12,22 +11,10 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { type ExposedToolsPlan, renderToolSignatures } from '../bridge/tool-args.js'
+import { renderToolSignatures } from '../bridge/tool-args.js'
+import type { ExposedToolsPlan } from '../bridge/tool-router-plan.js'
 import { AGY_ADAPTER_ERROR } from '../core/errors.js'
 import { appendMessageContent, encodeMessage, type ImageContentOptions, textBlock, utf8Bytes } from './prompt-blocks.js'
-
-export {
-  buildMidTurnHostContent,
-  buildToolResultContent,
-  encodeMessage,
-  type ImageContentOptions,
-  type ImageReader,
-  imageCoordinateResizeNotice,
-  MID_TURN_EVENTS_CLOSE,
-  MID_TURN_EVENTS_NOTICE_TEXT,
-  MID_TURN_EVENTS_OPEN,
-  OFFLOADED_MEDIA_HINT_TEXT,
-} from './prompt-blocks.js'
 
 const SYSTEM_OPEN = '<dsh-system>'
 const SYSTEM_CLOSE = '</dsh-system>'
@@ -69,7 +56,7 @@ export const TOOL_POLICY_TEXT = [
   'You are a helpful AI assistant operating inside DeepSeek Harness (DSH). Follow the session instructions and use only the tools declared in this session.',
   '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
   '- 随本会话提供的工具列表就是你的工具入口；读写文件、执行命令、搜索代码请一律使用它们，它们与 DSH 的权限与审计一致。',
-  '- agy 的原生工具（read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name / search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。唯一例外：当随会话 MCP 工具返回的图片未直接可见且被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，允许调用原生 `read_file` 只读查看该落盘图片路径以获取像素。',
+  '- agy 的原生工具（read_file / write_file / edit_file / run_command / list_dir / grep_search / find_by_name / search_web / ask_question / schedule / invoke_subagent / define_subagent / send_message / manage_task / run_workflow 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。唯一例外：当随会话 MCP 工具返回的图片未直接可见且被 agy 卸载为 `[Resource offloaded to file://.../.system_generated/steps/.../media_*]` 时，允许调用原生 `read_file` 只读查看该落盘图片路径以获取像素。',
   '- 不要反复索要原生能力；除上述落盘图片只读例外外，一律改用等价的随会话工具完成。',
   '- 随会话 MCP 工具由 DSH 审批和执行，结果会在当前 ACP prompt 内返回；isError=true 的拒绝/失败是权威结果，不要绕过审批或重复执行。',
   '- ACP 权限拒绝可能发生在插件转交 DSH 之前。仅凭 Denied by user 或 pre-tool hook 文本，不能断言 DSH 全局禁用了工具，也不能建议关闭沙箱或审批。请明确报告拒绝来源尚未核实。',

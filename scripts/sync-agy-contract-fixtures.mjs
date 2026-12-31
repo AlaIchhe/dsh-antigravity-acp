@@ -305,7 +305,7 @@ async function main() {
     throw new Error(`本机 agy SHA-256 (${actualBinarySha256}) 与 ${RE_DIR}/manifest.json (${manifest.sha256}) 不一致。`)
   }
 
-  // 从 env-vars.txt 的前缀加上本仓库关心的 AGY_/ANTIGRAVITY_ 环境变量清单，统一以真实二进制字节存在性为准。
+  // 本仓库实际设置/依赖的 AGY_/ANTIGRAVITY_ 环境变量清单，统一以真实二进制字节存在性为准。
   const candidateEnvVars = [
     'ANTIGRAVITY_GEMINI_DIR',
     'ANTIGRAVITY_APP_DATA_DIR',
@@ -313,36 +313,6 @@ async function main() {
     'AGY_CLI_DISABLE_AUTO_UPDATE',
     'AGY_CLI_AUTO_COMPACT_OVERRIDE',
     'ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP',
-    'ANTIGRAVITY_OTEL_ENABLED',
-    'ANTIGRAVITY_OTEL_TRACES_EXPORTER',
-    'ANTIGRAVITY_OTEL_LOGS_EXPORTER',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_INSECURE',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_COMPRESSION',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_INSECURE',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_HEADERS',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_TIMEOUT',
-    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_COMPRESSION',
-    'ANTIGRAVITY_OTEL_RESOURCE_ATTRIBUTES',
-    'ANTIGRAVITY_OTEL_SERVICE_NAME',
-  ]
-
-  const candidateOtelAttributes = [
-    'event.name',
-    'antigravity.gen_ai.usage',
-    'gen_ai.conversation.id',
-    'antigravity.execution_id',
-    'antigravity.generator.index',
-    'gen_ai.response.id',
-    'gen_ai.usage.input_tokens',
-    'gen_ai.usage.output_tokens',
-    'gen_ai.usage.cache_read.input_tokens',
-    'gen_ai.usage.cache_creation.input_tokens',
-    'antigravity.usage.thinking_output_tokens',
   ]
 
   const candidateProtocolTokens = [
@@ -364,6 +334,7 @@ async function main() {
     'applyAuthResult: email=',
     'oauth-token',
     'turnUsage',
+    'This feature is not available in your location.',
   ]
 
   // 仅保留脱敏后的键集合与无隐私协议样本，绝不写入本机路径或个人凭据。
@@ -390,7 +361,6 @@ async function main() {
       conversationsSubcommands: parseHelpSubcommands(helpConversations),
     },
     envVarsVerifiedInBinary: verifyBinaryStrings(binaryBuffer, candidateEnvVars),
-    otelAttributesVerifiedInBinary: verifyBinaryStrings(binaryBuffer, candidateOtelAttributes),
     protocolTokensVerifiedInBinary: verifyBinaryStrings(binaryBuffer, candidateProtocolTokens),
     settingsConfigKeys: configKeys,
     l3Envelope: {

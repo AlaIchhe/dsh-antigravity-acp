@@ -33,7 +33,8 @@ type GenerateOptions = LlmGenerateOptions<string>
 
 import type { ResolvedAccount } from '../src/accounts/types.js'
 import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
-import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'
+import { fetchAgyModels } from '../src/runtime/agy-usage.js'
+import { createSubprocessCliRun } from '../src/runtime/cli-runner.js'
 import { resolveHttpsProxy } from '../src/runtime/proxy.js'
 import { AntigravityAcpAdapter } from '../src/session/adapter.js'
 import { CatalogStore } from '../src/session/catalog-store.js'

@@ -166,6 +166,7 @@ describe.skipIf(!LIVE_CONTRACT_ENABLED)('零 Token 真机活体契约门禁（Li
       [bin, 'login', '--status'],
       [bin, 'conversations', 'list', '--limit', '1'],
       [bin, 'conversations', 'clean', '--yes', 'conv_12345678'],
+      [bin, 'conversations', 'clean', '--agent', 'dsh-bridge', '--older-than', '30d', '--keep-recent', '50', '--yes'],
       [bin, 'conversations', 'clean', '--older-than', '30d', '--keep-recent', '50', '--yes'],
       [bin, 'conversations', 'compact', '--yes'],
       [bin, 'conversations', 'compact', '--delete-backups', '--yes'],

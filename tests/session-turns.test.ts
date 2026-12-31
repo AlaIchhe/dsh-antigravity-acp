@@ -23,6 +23,12 @@ import { AntigravityAcpAdapter, buildSessionMeta, classifyTurnOutcome } from '..
 import { CatalogStore } from '../src/session/catalog-store.js'
 import { findModelSelector, findThoughtLevelSelector, normalizeEffort } from '../src/session/model-router.js'
 import { describePermissionRequest, parsePermissionHandoff } from '../src/session/permission.js'
+import {
+  buildMidTurnHostContent,
+  encodeMessage,
+  MID_TURN_EVENTS_CLOSE,
+  MID_TURN_EVENTS_OPEN,
+} from '../src/session/prompt-blocks.js'
 import { evaluateRecordContinuity, SessionCoordinator } from '../src/session/session-coordinator.js'
 import {
   ContinuationState,
@@ -39,15 +45,12 @@ import {
 import { createFileSessionStore, readSessionMap, sessionStatusOf } from '../src/session/session-store.js'
 import {
   buildFullPrompt,
-  buildMidTurnHostContent,
   currentRequestBlock,
-  encodeMessage,
   fitMessagesToBudget,
   latestUserRequest,
-  MID_TURN_EVENTS_CLOSE,
-  MID_TURN_EVENTS_OPEN,
 } from '../src/session/transcript.js'
-import { AGY_TURN_ERROR, describeUpstreamErrorNotice, PromptTurn } from '../src/session/turn-runner.js'
+import { PromptTurn } from '../src/session/turn-runner.js'
+import { AGY_TURN_ERROR, describeUpstreamErrorNotice } from '../src/session/upstream-errors.js'
 import {
   collectAdapterStream,
   configOptionsFor,

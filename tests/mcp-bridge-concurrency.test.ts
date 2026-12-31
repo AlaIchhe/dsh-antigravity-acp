@@ -5,15 +5,14 @@ import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/typ
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BridgeParkedCall } from '../src/bridge/mcp-bridge.js'
 import { AGY_BRIDGE_ERROR, McpToolBridge } from '../src/bridge/mcp-bridge.js'
+import { renderToolSignature, renderToolSignatures } from '../src/bridge/tool-args.js'
 import {
   BRIDGE_ROUTER_TOOL_NAME,
   MCP_TOOL_OVERHEAD_BYTES,
   MCP_TOOLS_HARD_BUDGET_BYTES,
   MCP_TOOLS_SAFE_BUDGET_BYTES,
   planExposedTools,
-  renderToolSignature,
-  renderToolSignatures,
-} from '../src/bridge/tool-args.js'
+} from '../src/bridge/tool-router-plan.js'
 import { parsePermissionHandoff } from '../src/session/permission.js'
 
 const READ_TOOL: ToolSchema = {

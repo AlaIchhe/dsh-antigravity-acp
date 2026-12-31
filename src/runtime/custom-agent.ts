@@ -8,8 +8,8 @@
  *   并以官方 `--add-dir <dir> --agent dsh-bridge` 启动 `agy acp`，可零侵入用户工作区地剔除
  *   全部默认提示段与写/执行/搜索/子智能体内置工具，仅保留 `read_file` 用于 Issue #13 场景回读
  *   `agy` 无条件落盘的 MCP 工具图片（`brain/<sessionId>/.system_generated/steps/<N>/media_*`）；
- * - 同时通过同目录 `hooks.json` 挂载官方 `PreToolUse` hook（`matcher: "read_file|view_file|generate_image"`）。
- *   其中原生 `read_file`/`view_file` 由 `MANAGED_READ_GATE_HOOK_SCRIPT` 门控：目标是当前会话自己的
+ * - 同时通过同目录 `hooks.json` 挂载官方 `PreToolUse` hook（`matcher: "read_file|generate_image"`）。
+ *   其中原生 `read_file` 由 `MANAGED_READ_GATE_HOOK_SCRIPT` 门控：目标是当前会话自己的
  *   落盘工具图片或原生生成的图片（插件可能放行）时输出 `{"decision":"force_ask"}`，进入 ACP
  *   `session/request_permission` 交插件侧的路径守卫审决；包括 brain 内截断文本输出在内的其余原生读取
  *   直接输出 `{"decision":"deny", "reason": …}` 带内拒绝并指向随会话工具。原因见
@@ -22,7 +22,12 @@
  */
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { OFFLOADED_MEDIA_REL_PATTERN, SAFE_GENERATED_IMAGE_FILENAME_PATTERN } from '../shared/media-patterns.js'
+import {
+  MEDIA_PATH_FIELDS,
+  NATIVE_MEDIA_READ_TOOL_NAMES,
+  OFFLOADED_MEDIA_REL_PATTERN,
+  SAFE_GENERATED_IMAGE_FILENAME_PATTERN,
+} from '../shared/media-patterns.js'
 import { writeAtomicIfChanged } from '../storage/atomic-fs.js'
 import { resolveCacheDir } from './binary.js'
 
@@ -64,17 +69,10 @@ export function buildManagedCustomAgentMarkdown(options: ManagedCustomAgentOptio
 
 export const MANAGED_CUSTOM_AGENT_MARKDOWN = buildManagedCustomAgentMarkdown()
 
-/** 门控钩子带内拒绝的原生读文件工具（`view_file` 是 `read_file` 的调用别名）。 */
-export const MANAGED_READ_GATE_TOOLS = ['read_file', 'view_file'] as const
-/** 门控钩子读取目标路径的参数名，与 `src/session/media-path-guard.ts` 的字段表一致（由测试钉死，避免 runtime → session 依赖）。 */
-export const MANAGED_READ_GATE_PATH_FIELDS = [
-  'Path',
-  'path',
-  'file_path',
-  'filePath',
-  'AbsolutePath',
-  'absolute_path',
-] as const
+/** 门控钩子带内拒绝的原生读文件工具（单一真源来自 `shared/media-patterns.ts`）。 */
+export const MANAGED_READ_GATE_TOOLS = NATIVE_MEDIA_READ_TOOL_NAMES
+/** 门控钩子读取目标路径的参数名（单一真源来自 `shared/media-patterns.ts`）。 */
+export const MANAGED_READ_GATE_PATH_FIELDS = MEDIA_PATH_FIELDS
 /** 门控钩子等待 stdin 时预留的余量：必须早于 agy 的钩子超时作出决定，否则 agy 会按钩子失败 fail-open 放行。 */
 export const MANAGED_READ_GATE_STDIN_MARGIN_MS = 5_000
 /** deny 原因里指向的随会话 MCP 服务名，与 `BRIDGE_MCP_SERVER_NAME` 一致（由测试钉死）。 */
@@ -91,7 +89,7 @@ export const MANAGED_READ_GATE_BRIDGE_SERVER = 'dsh-tools'
  * 认不出会话 id 时，任何 `brain/<id>/` 内符合两种图片白名单形状的路径都交插件裁决，其余路径照样 `deny`。
  */
 export function buildManagedReadGateHookScript(): string {
-  return String.raw`// dsh-bridge PreToolUse gate for native read_file / view_file (written by dsh-bundle-antigravity-acp).
+  return String.raw`// dsh-bridge PreToolUse gate for native read_file (written by dsh-bundle-antigravity-acp).
 //
 // A native read that reaches session/request_permission and is refused by the DSH plugin ends the WHOLE
 // turn: agy cancels the cascade as soon as a confirmation is denied, so the model never gets to redo the
@@ -379,7 +377,7 @@ export function buildManagedHooksJson(
     'dsh-read-gate': {
       PreToolUse: [
         {
-          matcher: 'read_file|view_file|generate_image',
+          matcher: 'read_file|generate_image',
           hooks: [
             {
               type: 'command',

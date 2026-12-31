@@ -6,7 +6,7 @@
  * 2. 生产代码向 `agy` 发出的任何未在真实 `--help` 中声明的子命令或 `--flag`；
  * 3. 生产代码设置的任何未在真实 `agy` 二进制中证实的 `AGY_*` / `ANTIGRAVITY_*` 环境变量；
  * 4. `settings.json` / CustomAgent / `PreToolUse` hook / L5 工具参数 / `--effort` 枚举漂移；
- * 5. 把 L1 proto 字段错当 L3 CLI JSON 字段的自证式 mock，或未在二进制中证实的 OTel 属性；
+ * 5. 把 L1 proto 字段错当 L3 CLI JSON 字段的自证式 mock；
  * 6. 门禁本身退化为恒真（通过显式负向自检确保假契约必被拦下）。
  */
 
@@ -43,7 +43,6 @@ import { extractAutoReviewMeta } from '../src/session/permission.js'
 import { buildSessionMeta, extractAntigravityTierName } from '../src/session/session-lifecycle.js'
 import { EFFORT_ORDER, foldCliModelFamilies, parseAgyModels } from '../src/shared/model-families.js'
 import {
-  assertRealOtlpUsageSpanAttributes,
   assertRealUsagePayloadShape,
   assertValidAgyEnvKeys,
   assertValidCliInvocation,
@@ -52,7 +51,6 @@ import {
   ContractViolationError,
   cloneRealAcpInitializeResponse,
   computeSnapshotSha256,
-  createStrictOtlpUsagePayload,
   createStrictUsageEnvelope,
   loadVerifiedContractEnvelope,
 } from './contracts/snapshot-loader.js'
@@ -152,6 +150,7 @@ describe('真实契约机械门禁（Contract Gate）', () => {
       await cleanAgyConversationIds(stubCliRun, '/usr/bin/agy', ['conv_12345678'])
       await maintainAgyConversations(stubCliRun, '/usr/bin/agy', 'compact')
       await maintainAgyConversations(stubCliRun, '/usr/bin/agy', 'clean-old')
+      await maintainAgyConversations(stubCliRun, '/usr/bin/agy', 'clean-old', '/tmp/fake-account')
 
       // 同样拦截 agy-auth-driver 构造的 `agy login --status` 与 `agy acp --login ...` argv
       const accountDir = mkdtempSync(join(tmpdir(), 'dsh-contract-gate-acc-'))
@@ -211,6 +210,7 @@ describe('真实契约机械门禁（Contract Gate）', () => {
   describe('门禁 C：生产代码设置的全部 AGY_* / ANTIGRAVITY_* 环境变量必须真实存在于二进制', () => {
     it('buildSubprocessEnv（系统账号 + 隔离账号 + autoCompact）零假键且不启用遥测', () => {
       const systemEnv = buildSubprocessEnv({
+        parent: {},
         disableAutoUpdate: true,
         autoCompactOverride: DEFAULT_ACP_AUTO_COMPACT_OVERRIDE,
       })
@@ -251,8 +251,6 @@ describe('真实契约机械门禁（Contract Gate）', () => {
     it('CustomAgent frontmatter 键与 PreToolUse hooks matcher 均对齐真实二进制与工具清单', () => {
       const tokens = new Set(snapshot.protocolTokensVerifiedInBinary)
       const initTools = new Set(snapshot.l4Stream.initTools)
-      // L5 实测调用名别名（见 CONTRACT.md：view_file -> read_file）
-      const knownL5Aliases = new Set(['read_file', 'write_file', 'edit_file', 'run_command'])
 
       const md = buildManagedCustomAgentMarkdown({ enableNativeImageGeneration: true })
       for (const frontmatterKey of ['excludeDefaultComponents', 'inheritCustomizations', 'inheritMcp']) {
@@ -269,10 +267,7 @@ describe('真实契约机械门禁（Contract Gate）', () => {
       const matchedTools = hooks['dsh-read-gate'].PreToolUse.flatMap((entry) => entry.matcher.split('|'))
       expect(matchedTools.length).toBeGreaterThanOrEqual(5)
       for (const tool of matchedTools) {
-        expect(
-          initTools.has(tool) || knownL5Aliases.has(tool),
-          `hooks.json matcher 中的工具名 "${tool}" 不在真实 init.tools 或已知 L5 别名集合中`,
-        ).toBe(true)
+        expect(initTools.has(tool), `hooks.json matcher 中的工具名 "${tool}" 不在真实 init.tools 集合中`).toBe(true)
       }
     })
 
@@ -359,29 +354,6 @@ describe('真实契约机械门禁（Contract Gate）', () => {
       expect(folded[0]?.tiers).toContain(String(data.effort))
     })
 
-    it('历史 OTLP 对照样本只包含真实二进制证实的属性键', () => {
-      const otlpPayload = createStrictOtlpUsagePayload(snapshot, [
-        {
-          startTimeUnixNano: '1796710000000000000',
-          attributes: [
-            { key: 'event.name', value: { stringValue: 'antigravity.gen_ai.usage' } },
-            { key: 'gen_ai.conversation.id', value: { stringValue: 'sess-real-1' } },
-            { key: 'antigravity.execution_id', value: { stringValue: 'exec-real-1' } },
-            { key: 'antigravity.generator.index', value: { intValue: '0' } },
-            { key: 'gen_ai.response.id', value: { stringValue: 'resp-real-1' } },
-            { key: 'gen_ai.usage.input_tokens', value: { intValue: '1024' } },
-            { key: 'gen_ai.usage.cache_read.input_tokens', value: { intValue: '512' } },
-            { key: 'gen_ai.usage.cache_creation.input_tokens', value: { intValue: '64' } },
-            { key: 'gen_ai.usage.output_tokens', value: { intValue: '256' } },
-            { key: 'antigravity.usage.thinking_output_tokens', value: { intValue: '128' } },
-          ],
-        },
-      ])
-      const attributes = otlpPayload.resourceSpans[0]!.scopeSpans[0]!.spans[0]!.attributes
-      const event = attributes.find(({ key }) => key === 'event.name')
-      expect(snapshot.otelAttributesVerifiedInBinary).toContain(event?.value.stringValue)
-    })
-
     it('ACP initialize / session _meta / AutoReview / MCP alwaysLoad 与真实快照和二进制对齐', () => {
       const tokens = new Set(snapshot.protocolTokensVerifiedInBinary)
       const init = cloneRealAcpInitializeResponse(snapshot)
@@ -436,6 +408,7 @@ describe('真实契约机械门禁（Contract Gate）', () => {
       expect(tokens.has('No saved conversations found')).toBe(true)
       expect(tokens.has('OAuth: authenticated successfully as ')).toBe(true)
       expect(tokens.has('applyAuthResult: email=')).toBe(true)
+      expect(tokens.has('This feature is not available in your location.')).toBe(true)
       expect(parseAgyConversationsList('Saved conversations: 3 (total 12 MB)\n')).toEqual({
         count: 3,
         totalSize: '12 MB',
@@ -481,15 +454,6 @@ describe('真实契约机械门禁（Contract Gate）', () => {
         },
       }
       expect(() => assertRealUsagePayloadShape(badProtoMixedUsage, snapshot)).toThrow(ContractViolationError)
-    })
-
-    it('拦截未在二进制中证实的假 OTel 属性键', () => {
-      expect(() =>
-        assertRealOtlpUsageSpanAttributes(
-          [{ key: 'gen_ai.usage.imagined_tokens', value: { intValue: '10' } }],
-          snapshot,
-        ),
-      ).toThrow(ContractViolationError)
     })
 
     it('拦截快照 SHA-256 被篡改的场景', () => {

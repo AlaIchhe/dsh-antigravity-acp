@@ -12,7 +12,8 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AccountsManager } from '../accounts/manager.js'
 import { errorMessage, isRecord } from '../core/guards.js'
-import { type CliRun, fetchAgyUsage, QUOTA_CACHE_MS } from '../runtime/agy-cli.js'
+import { fetchAgyUsage, QUOTA_CACHE_MS } from '../runtime/agy-usage.js'
+import type { CliRun } from '../runtime/cli-runner.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import {
   parseQuotaSnapshot,

@@ -25,6 +25,7 @@ import { toLlmError } from '../core/errors.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import type { CatalogStore } from './catalog-store.js'
+import type { ImageReader } from './prompt-blocks.js'
 import { classifyTurnOutcome, RoundOrchestrator, type RoundOrchestratorDeps } from './round-orchestrator.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { LifecycleAccountRef, LifecycleLog } from './session-lifecycle.js'
@@ -36,9 +37,8 @@ import {
 } from './session-lifecycle.js'
 import { reusableSessionKey } from './session-reuse.js'
 import type { SessionStore } from './session-store.js'
-import type { ImageReader } from './transcript.js'
 import { TurnRegistry } from './turn-registry.js'
-import { AGY_TURN_ERROR } from './turn-runner.js'
+import { AGY_TURN_ERROR } from './upstream-errors.js'
 
 type GenerateOptions = LlmGenerateOptions<string>
 

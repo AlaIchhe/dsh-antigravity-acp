@@ -1,11 +1,11 @@
 {
   "generatedBy": "scripts/sync-agy-contract-fixtures.mjs",
-  "capturedAt": "2026-12-30T04:43:11.383Z",
-  "contentSha256": "7c17b1cfbbe13c5e026689071ef5984618409fe5713cc5841a2d1413d2327020",
+  "capturedAt": "2026-12-31T14:12:46.587Z",
+  "contentSha256": "17c9c1bae9357ded918092ae4471e93ffaa68b40a1a840942a01b3ec69d2bc56",
   "snapshot": {
     "schemaVersion": 1,
-    "agyVersion": "1.6.5",
-    "binarySha256": "effda63696d55f797d5035dcbb36337b02d74ac627c1d01ea2919feef2007056",
+    "agyVersion": "1.6.7",
+    "binarySha256": "aecc6f5f38c7b8176a3b8ce4e5bf43f400a07a23d81cd892cb24cfcf73ab2eb6",
     "cli": {
       "rootFlags": [
         "--add-dir",
@@ -128,8 +128,10 @@
           "-h"
         ],
         "conversations clean": [
+          "--agent",
           "--dry-run",
           "--help",
+          "--hidden",
           "--keep-recent",
           "--min-size",
           "--older-than",
@@ -159,36 +161,7 @@
       "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
       "ANTIGRAVITY_APP_DATA_DIR",
       "ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP",
-      "ANTIGRAVITY_GEMINI_DIR",
-      "ANTIGRAVITY_OTEL_ENABLED",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_COMPRESSION",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_INSECURE",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_INSECURE",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
-      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
-      "ANTIGRAVITY_OTEL_LOGS_EXPORTER",
-      "ANTIGRAVITY_OTEL_RESOURCE_ATTRIBUTES",
-      "ANTIGRAVITY_OTEL_SERVICE_NAME",
-      "ANTIGRAVITY_OTEL_TRACES_EXPORTER"
-    ],
-    "otelAttributesVerifiedInBinary": [
-      "antigravity.execution_id",
-      "antigravity.gen_ai.usage",
-      "antigravity.generator.index",
-      "antigravity.usage.thinking_output_tokens",
-      "event.name",
-      "gen_ai.conversation.id",
-      "gen_ai.response.id",
-      "gen_ai.usage.cache_creation.input_tokens",
-      "gen_ai.usage.cache_read.input_tokens",
-      "gen_ai.usage.input_tokens",
-      "gen_ai.usage.output_tokens"
+      "ANTIGRAVITY_GEMINI_DIR"
     ],
     "protocolTokensVerifiedInBinary": [
       "No saved conversations found",
@@ -196,6 +169,7 @@
       "PreToolUse",
       "Saved conversations:",
       "Signed in as",
+      "This feature is not available in your location.",
       "antigravity-cli",
       "antigravity/alwaysLoad",
       "applyAuthResult: email=",
@@ -212,6 +186,7 @@
     ],
     "settingsConfigKeys": [
       "agentMode",
+      "agentViewGrouping",
       "agentViewOnStart",
       "allowNonWorkspaceAccess",
       "altScreenMode",
@@ -320,7 +295,7 @@
         "usage": {
           "conversation_id": "",
           "status": "SUCCESS",
-          "response": "Gemini Models\tWeekly Limit Remaining\t69%\t2026-12-29T12:29:24Z\nGemini Models\tFive Hour Limit Remaining\t76%\t2026-12-29T15:22:20Z\nClaude and GPT models\tWeekly Limit Remaining\t50%\t2026-12-29T15:52:43Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+          "response": "Gemini Models\tWeekly Limit Remaining\t84%\t2027-01-05T12:29:24Z\nGemini Models\tFive Hour Limit Remaining\t92%\t2026-12-31T05:24:42Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
           "duration_seconds": 0,
           "num_turns": 0,
           "usage": {
@@ -342,18 +317,18 @@
                     {
                       "id": "gemini-weekly",
                       "name": "Weekly Limit Remaining",
-                      "description": "You have used some of your weekly limit, it will fully refresh in 26 minutes.",
+                      "description": "You have used some of your weekly limit, it will fully refresh in 5 days, 7 hours.",
                       "window": "weekly",
-                      "remaining_fraction": 0.6892702579498291,
-                      "reset_time": "2026-12-29T12:29:24Z"
+                      "remaining_fraction": 0.8423847,
+                      "reset_time": "2027-01-05T12:29:24Z"
                     },
                     {
                       "id": "gemini-5h",
                       "name": "Five Hour Limit Remaining",
-                      "description": "You have used some of your 5-hour limit, it will fully refresh in 3 hours, 19 minutes.",
+                      "description": "You have used some of your 5-hour limit, it will fully refresh in 22 minutes.",
                       "window": "5h",
-                      "remaining_fraction": 0.7629414200782776,
-                      "reset_time": "2026-12-29T15:22:20Z"
+                      "remaining_fraction": 0.92225355,
+                      "reset_time": "2026-12-31T05:24:42Z"
                     }
                   ]
                 },
@@ -364,10 +339,8 @@
                     {
                       "id": "3p-weekly",
                       "name": "Weekly Limit Remaining",
-                      "description": "You have used some of your weekly limit, it will fully refresh in 3 hours, 49 minutes.",
                       "window": "weekly",
-                      "remaining_fraction": 0.5,
-                      "reset_time": "2026-12-29T15:52:43Z"
+                      "remaining_fraction": 1
                     },
                     {
                       "id": "3p-5h",
@@ -440,6 +413,7 @@
         "command_status",
         "define_subagent",
         "delete_knowledge",
+        "edit_file",
         "execute_browser_javascript",
         "find_by_name",
         "finish",
@@ -459,9 +433,9 @@
         "notebook_execution",
         "open_browser_url",
         "read_browser_page",
+        "read_file",
         "read_resource",
         "read_url_content",
-        "replace_file_content",
         "run_command",
         "run_workflow",
         "schedule",
@@ -470,10 +444,9 @@
         "sed_file",
         "send_command_input",
         "send_message",
-        "view_file",
         "wait",
         "wait_5_seconds",
-        "write_to_file"
+        "write_file"
       ]
     },
     "l5ToolParams": {
@@ -584,7 +557,7 @@
         },
         "agentInfo": {
           "name": "Antigravity ACP Server",
-          "version": "1.6.5"
+          "version": "1.6.7"
         },
         "authMethods": [
           {

@@ -4,6 +4,13 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 3.0.5 · 2026-12-31
+
+- 同步 `agy 1.6.7` 真实契约基线快照，并清理契约基础设施中已退役的 OTLP 属性采集与历史对照测试（保留进程环境的 `ANTIGRAVITY_OTEL_*` 墓碑清洗）。
+- 适配 `agy 1.6.6` 工具名统一变更：将原生只读工具名与路径字段下沉至 `src/shared/media-patterns.ts` 单一真源，彻底移除旧名 `view_file` 兼容与契约门禁 `knownL5Aliases` 豁免表，`hooks.json` 门控 matcher 收口为 `read_file|generate_image`。
+- 适配 `agy 1.6.6` / `1.6.7` 上游行为：拦截 `⚠ This feature is not available in your location.` 地区不支持伪正文通告并在账号拒绝分类中识别 `location-unsupported`；补充匹配 `1.6.6` 非交互未登录提示；系统目录旧会话清理默认附带 `agy 1.6.7` `--agent dsh-bridge` 以保护原生对话。
+- 精简内部薄转发层：删除纯转发桶 `src/runtime/agy-cli.ts`，移除 `tool-args` / `permission` / `turn-runner` / `transcript` 的冗余内部重导出，全部引用直连实际定义模块。
+
 ## 3.0.4 · 2026-12-30
 
 - 修复长会话中历史 Strata `compact-checkpoint` 卡片永久保活导致冷重放 `path=full` 锁死超限、以及新到达的 `subagent-settled` 通知先被压成 160 B 空壳的问题（#58）。在普通历史消息、旧通知与 `lastAssistant` 内部推理/长参数压缩后仍超预算时，按从旧到新渐进合并淘汰历史检查点（含单轮长任务中途插入的轮内卡片，优先保留最新 `spine-fold` 与末张 ≤ 4 KiB 锚点卡片，并附 `compactionId` 回查提示）。

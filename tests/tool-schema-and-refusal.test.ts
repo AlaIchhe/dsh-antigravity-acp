@@ -17,26 +17,26 @@ import {
   MIN_TEXT_BYTES,
   planExposedTools,
   requiresRouterForNameSafety,
-} from '../src/bridge/tool-args.js'
+} from '../src/bridge/tool-router-plan.js'
 import { sanitizeRe2Pattern, sanitizeToolParameters, sanitizeToolSchema } from '../src/bridge/tool-schema.js'
+import { classifyAgyAccountRefusal, extractVerificationUrl } from '../src/runtime/account-refusal.js'
 import {
-  classifyAgyAccountRefusal,
   cleanAgyConversationIds,
-  extractVerificationUrl,
-  fetchAgyUsage,
   maintainAgyConversations,
   parseAgyConversationsList,
-} from '../src/runtime/agy-cli.js'
+} from '../src/runtime/agy-conversations.js'
+import { fetchAgyUsage } from '../src/runtime/agy-usage.js'
 import { extractAntigravityTierName } from '../src/session/adapter.js'
-import { extractAutoReviewMeta, matchOffloadedMediaRead, stripFileScheme } from '../src/session/permission.js'
-import { buildToolResultContent, OFFLOADED_MEDIA_HINT_TEXT } from '../src/session/transcript.js'
+import { matchOffloadedMediaRead, stripFileScheme } from '../src/session/media-path-guard.js'
+import { extractAutoReviewMeta } from '../src/session/permission.js'
+import { buildToolResultContent, OFFLOADED_MEDIA_HINT_TEXT } from '../src/session/prompt-blocks.js'
+import { PromptTurn } from '../src/session/turn-runner.js'
 import {
   AGY_TURN_ERROR,
   classifyUpstreamErrorNotice,
   describeUpstreamErrorNotice,
   isModelNotFoundErrorText,
-  PromptTurn,
-} from '../src/session/turn-runner.js'
+} from '../src/session/upstream-errors.js'
 
 describe('tool-schema compatibility sanitizer', () => {
   it('rewrites JS Unicode escapes and named groups to RE2, and drops non-RE2 lookarounds/backrefs', () => {
@@ -478,6 +478,17 @@ describe('agy verification URL unescaping & refusal classification', () => {
       classifyAgyAccountRefusal('Your account has been disabled for a violation of Terms of Service.'),
     ).toMatchObject({
       kind: 'account-disabled',
+      code: 'request-failed',
+    })
+
+    expect(classifyAgyAccountRefusal('This feature is not available in your location.')).toMatchObject({
+      kind: 'location-unsupported',
+      code: 'request-failed',
+    })
+    expect(
+      classifyAgyAccountRefusal('FAILED_PRECONDITION: user location is not supported for the api use.'),
+    ).toMatchObject({
+      kind: 'location-unsupported',
       code: 'request-failed',
     })
 
@@ -1003,6 +1014,33 @@ describe('agy verification URL unescaping & refusal classification', () => {
     expect(maintCalls).toEqual([
       ['/usr/local/bin/agy', 'conversations', 'compact', '--yes'],
       ['/usr/local/bin/agy', 'conversations', 'compact', '--delete-backups', '--yes'],
+      ['/usr/local/bin/agy', 'conversations', 'list', '--limit', '1'],
+    ])
+
+    // maintainAgyConversations clean-old：系统目录默认加 --agent dsh-bridge 保护原生对话；隔离目录默认不限 agent
+    const cleanOldCalls: string[][] = []
+    const stubCleanRun = async ({ argv }: { argv: readonly string[] }) => {
+      cleanOldCalls.push([...argv])
+      if (argv[2] === 'list') return { exitCode: 0, stdout: 'Saved conversations: 2 (total 1.0 MB)\n', stderr: '' }
+      return { exitCode: 0, stdout: 'Deleted 1 conversation(s)\n', stderr: '' }
+    }
+    await maintainAgyConversations(stubCleanRun, '/usr/local/bin/agy', 'clean-old')
+    await maintainAgyConversations(stubCleanRun, '/usr/local/bin/agy', 'clean-old', '/tmp/isolated-acc')
+    expect(cleanOldCalls).toEqual([
+      [
+        '/usr/local/bin/agy',
+        'conversations',
+        'clean',
+        '--agent',
+        'dsh-bridge',
+        '--older-than',
+        '30d',
+        '--keep-recent',
+        '50',
+        '--yes',
+      ],
+      ['/usr/local/bin/agy', 'conversations', 'list', '--limit', '1'],
+      ['/usr/local/bin/agy', 'conversations', 'clean', '--older-than', '30d', '--keep-recent', '50', '--yes'],
       ['/usr/local/bin/agy', 'conversations', 'list', '--limit', '1'],
     ])
   })

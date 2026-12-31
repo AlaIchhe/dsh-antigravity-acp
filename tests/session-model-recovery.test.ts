@@ -40,7 +40,7 @@ import {
   routeFingerprint,
 } from '../src/session/session-reuse.js'
 import { createFileSessionStore } from '../src/session/session-store.js'
-import { AGY_TURN_ERROR } from '../src/session/turn-runner.js'
+import { AGY_TURN_ERROR } from '../src/session/upstream-errors.js'
 import { configOptionsFor, type GenerateOptions } from './helpers/session-fixtures.js'
 
 const dirs: string[] = []

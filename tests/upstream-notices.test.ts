@@ -1,11 +1,13 @@
 import type { LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import { classifyTurnOutcome } from '../src/session/round-orchestrator.js'
-import { AGY_TURN_ERROR, PromptTurn } from '../src/session/turn-runner.js'
+import { PromptTurn } from '../src/session/turn-runner.js'
+import { AGY_TURN_ERROR } from '../src/session/upstream-errors.js'
 
 const NOTICE_429 = '\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n'
 const NOTICE_BARE_RESOURCE_EXHAUSTED = '\n⚠ Resource has been exhausted (e.g. check quota).\n'
 const NOTICE_QUOTA = '\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 37m.\n'
+const NOTICE_LOCATION = '\n⚠ This feature is not available in your location.\n'
 
 async function runNoticeTurn(options: { text: string }): Promise<{
   finish: LlmFailure | undefined
@@ -87,6 +89,7 @@ describe('upstream notices preserve the original failure', () => {
     [NOTICE_429, AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, 429],
     [NOTICE_BARE_RESOURCE_EXHAUSTED, AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, undefined],
     [NOTICE_QUOTA, AGY_TURN_ERROR.QUOTA, undefined],
+    [NOTICE_LOCATION, AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, undefined],
     ['⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached.', AGY_TURN_ERROR.QUOTA, 429],
   ] as const)('does not infer a rate limit from %s', async (text, code, status) => {
     const { finish, terminations, finishes, chunks, promptSettledCalls } = await runNoticeTurn({ text })

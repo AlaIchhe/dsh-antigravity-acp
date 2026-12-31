@@ -33,7 +33,7 @@ import {
   BRIDGE_SESSION_HEADER,
   matchesBridgeToken,
 } from './mcp-types.js'
-import type { ExposedToolsPlan } from './tool-args.js'
+import type { ExposedToolsPlan } from './tool-router-plan.js'
 
 export type {
   BridgeParkedCall,

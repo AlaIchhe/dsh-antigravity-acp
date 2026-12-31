@@ -19,6 +19,7 @@ import type { AgentLink } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { CatalogStore } from './catalog-store.js'
 import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
+import { buildMidTurnHostContent, buildToolResultContent, type ImageContentOptions } from './prompt-blocks.js'
 import type {
   CompactionForkSource,
   LiveSession,
@@ -33,18 +34,16 @@ import {
   buildCompactionDeltaPrompt,
   buildDeltaPrompt,
   buildFullPrompt,
-  buildMidTurnHostContent,
-  buildToolResultContent,
   type FullPromptBudgetReport,
   hasPriorConversation,
   hasPriorProviderConversation,
-  type ImageContentOptions,
   lastAssistantFromOtherProvider,
   type PromptBudgetPath,
 } from './transcript.js'
 import type { ActiveConversation, TurnRegistry } from './turn-registry.js'
 import type { PromptContent } from './turn-runner.js'
-import { isModelNotFoundErrorText, PromptTurn } from './turn-runner.js'
+import { PromptTurn } from './turn-runner.js'
+import { isModelNotFoundErrorText } from './upstream-errors.js'
 
 type GenerateOptions = LlmGenerateOptions<string>
 

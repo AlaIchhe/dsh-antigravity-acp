@@ -1,5 +1,5 @@
 /**
- * 托管 `read_file|view_file|generate_image` PreToolUse 门控钩子（落盘为 `hooks/force-ask.mjs`）的回归。
+ * 托管 `read_file|generate_image` PreToolUse 门控钩子（落盘为 `hooks/force-ask.mjs`）的回归。
  *
  * 背景（docs/claims.md #72、#79）：被插件拒绝的 `session/request_permission` 会让 agy 立即取消整轮，模型没有
  * 机会改用随会话工具；带内 deny 只让这一次调用失败。钩子因此把「插件绝不可能放行」的原生读取直接 deny，
@@ -136,7 +136,7 @@ function expectWellFormed(run: HookRun, label: string, decision: 'deny' | 'force
 
 const denyCases: Array<[string, string, string]> = [
   ['read_file on a workspace file', payload(call('read_file', { Path: '/home/u/proj/src/a.ts' })), 'read_file'],
-  ['view_file with file_path', payload(call('view_file', { file_path: '/home/u/proj/src/a.ts' })), 'view_file'],
+  ['read_file with file_path', payload(call('read_file', { file_path: '/home/u/proj/src/a.ts' })), 'read_file'],
   [
     'read_file with a file:// workspace URL',
     payload(call('read_file', { Path: 'file:///home/u/proj/src/a.ts' })),
@@ -172,8 +172,8 @@ const denyCases: Array<[string, string, string]> = [
   ],
   [
     'a symlink alias whose literal path has no brain segment: the hook does not follow symlinks',
-    payload(call('view_file', { Path: aliasMedia })),
-    'view_file',
+    payload(call('read_file', { Path: aliasMedia })),
+    'read_file',
   ],
   [
     'another conversation’s media when the only session id comes from transcriptPath',
@@ -425,7 +425,7 @@ describe('managed read gate hook (hooks/force-ask.mjs)', () => {
       }
     }
     const [readGate, denyNative] = hooks['dsh-read-gate'].PreToolUse
-    expect(readGate?.matcher.split('|')).toEqual(['read_file', 'view_file', 'generate_image'])
+    expect(readGate?.matcher.split('|')).toEqual(['read_file', 'generate_image'])
     expect(readGate?.hooks[0]?.command).toBe(`'/usr/bin/node' ./hooks/force-ask.mjs`)
     expect(readGate?.hooks[0]?.timeout).toBe(MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC)
     expect(denyNative?.hooks[0]?.command).toBe(`'/usr/bin/node' ./hooks/deny-native.mjs`)

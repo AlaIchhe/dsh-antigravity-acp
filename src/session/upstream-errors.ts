@@ -78,6 +78,13 @@ export function classifyUpstreamErrorNotice(text: string, toolCallSeen: boolean)
         '上游返回了模型不可用错误（The requested model was not found, or your project does not have access to it）：当前账号或项目无法访问所选模型，请刷新模型目录或切换其它模型',
     }
   }
+  if (/^\s*⚠?\s*This feature is not available in your location\.?\s*$/i.test(text)) {
+    return {
+      code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE,
+      message:
+        '上游返回了地区不支持错误（This feature is not available in your location.）：当前网络出口或账号所在地区不支持该服务，请检查出网代理地区或切换账号后重试',
+    }
+  }
   if (warning && /^(?:your |this |the )?account (?:has been |is )?(?:suspended|disabled)\b/i.test(warning)) {
     const detail = clipNoticeDetail(warning)
     return {

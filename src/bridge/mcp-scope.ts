@@ -13,16 +13,14 @@ import type {
   ToolsListedDiagnostic,
 } from './mcp-types.js'
 import { AGY_BRIDGE_ERROR, BRIDGE_MCP_SERVER_NAME, matchesBridgeToken } from './mcp-types.js'
-import type { ExposedToolsPlan } from './tool-args.js'
 import {
   formatFullToolSchema,
   formatMissingParameterHints,
   inspectToolArguments,
-  MCP_TOOL_ALWAYS_LOAD_META,
-  planExposedTools,
   renderToolSignature,
   safeKeyNames,
 } from './tool-args.js'
+import { type ExposedToolsPlan, MCP_TOOL_ALWAYS_LOAD_META, planExposedTools } from './tool-router-plan.js'
 
 export const DEFAULT_SCOPE_OWNER = '__default__'
 const MAX_SCOPES = 128

@@ -21,13 +21,13 @@ import { inspectToolArguments, safeKeyNames } from '../bridge/tool-args.js'
 import { isRecord } from '../core/guards.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import { isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { AutoReviewDiagnostic, NativeImageGenerationMatch, PermissionDiagnostic } from './permission.js'
+import type { NativeImageGenerationMatch } from './media-path-guard.js'
+import { matchNativeImageGeneration, matchOffloadedMediaRead } from './media-path-guard.js'
+import type { AutoReviewDiagnostic, PermissionDiagnostic } from './permission.js'
 import {
   describePermissionRequest,
   extractAutoReviewMeta,
   isBridgeMcpToolCallUpdate,
-  matchNativeImageGeneration,
-  matchOffloadedMediaRead,
   parsePermissionHandoff,
 } from './permission.js'
 import {
@@ -37,14 +37,6 @@ import {
   couldBeSingleLineWarningNotice,
 } from './upstream-errors.js'
 import { TurnUsageAccounting } from './usage-accounting.js'
-
-export {
-  AGY_TURN_ERROR,
-  AGY_TURN_UNEXPECTED,
-  classifyUpstreamErrorNotice,
-  describeUpstreamErrorNotice,
-  isModelNotFoundErrorText,
-} from './upstream-errors.js'
 
 /** 显式回合阶段状态机，取代散落的布尔标志组合。 */
 export type TurnPhase = 'idle' | 'streaming' | 'awaiting-tools' | 'settled' | 'terminated'
@@ -732,7 +724,7 @@ export class PromptTurn {
 }
 
 /**
- * 可以原样写进报错的名称，各自只收程序化标识符的字符：原生工具名是 snake_case（`read_file`、`view_file`），
+ * 可以原样写进报错的名称，各自只收程序化标识符的字符：原生工具名是 snake_case（`read_file`、`write_file`），
  * ACP 方法名是 `fs/read_text_file` 这种带斜杠的两段式。title、参数、路径一律进不来。
  */
 const NATIVE_TOOL_NAME_RE = /^[A-Za-z0-9_]{1,64}$/
