@@ -168,8 +168,10 @@ export class RoundOrchestrator {
     const settings = this.#deps.readSettings()
     const sessionCwd = this.#resolveSessionCwd(options.sessionId)
     const chatKey = reusableSessionKey(options)
+    const oneShot = chatKey === undefined
     const bridgeOwner = chatKey ?? lockKey
-    const tools = options.tools ?? []
+    // 一次性辅助请求（标题/压缩等）禁止调用工具：源头置空工具目录，避免挂载 MCP 桥或向模型暴露工具签名（#59）。
+    const tools = oneShot ? [] : (options.tools ?? [])
     const priorHistory = options.purpose === undefined && hasPriorConversation(options.messages)
     const priorProviderHistory =
       options.purpose === undefined && hasPriorProviderConversation(options.messages, options.provider)
@@ -503,7 +505,7 @@ export class RoundOrchestrator {
       bridgeOwner,
       promptTimeoutMs: purposeTimeoutMs(options.purpose, settings.promptTimeoutMs ?? 1_800_000),
       parkSettleMs: settings.bridgeParkSettleMs ?? 50,
-      oneShot: chatKey === undefined,
+      oneShot,
       allowedBrainRoots: allowedBrainRootsForAccount(account),
       enableNativeImageGeneration: nativeImageGenEnabled,
       workspaceCwd: sessionCwd,
@@ -723,7 +725,7 @@ export class RoundOrchestrator {
         const systemBlock = systemViaMeta ? undefined : options.system
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
           ...imageOpts,
-          toolPlan: this.#deps.bridge.exposedToolsPlan(bridgeOwner),
+          ...(oneShot ? { oneShot: true } : { toolPlan: this.#deps.bridge.exposedToolsPlan(bridgeOwner) }),
           enableNativeImageGeneration: nativeImageGenEnabled,
           onBudget: (report) => logBudget('冷重放', report),
         })

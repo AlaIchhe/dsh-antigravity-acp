@@ -12,7 +12,11 @@ import {
   buildCompactionDeltaPrompt,
   buildDeltaPrompt,
   buildFullPrompt,
+  CURRENT_REQUEST_CLOSE,
+  CURRENT_REQUEST_OPEN,
   FULL_PROMPT_BYTE_BUDGET,
+  ONE_SHOT_REQUEST_NOTICE_TEXT,
+  ONE_SHOT_TOOL_POLICY_TEXT,
 } from '../src/session/transcript.js'
 
 const text = (text: string) => ({ type: 'text' as const, text })
@@ -613,4 +617,77 @@ it('truncates oversized subagent-settled notices on buildDeltaPrompt while prese
   expect(body).toContain('热复用增量路径收到超大子代理报告')
   expect(body).toContain('DELTA_HEAD')
   expect(body).toContain('DELTA_TAIL')
+})
+
+it('issue #59: oneShot buildFullPrompt omits tool signatures, anchors custom trailing compaction instruction, preserves it under budget pressure, and avoids tool-reinvocation hints', async () => {
+  const oldUser = {
+    role: 'user',
+    source: { kind: 'user' },
+    content: [text('数小时前的旧用户消息：帮我查一下仓库状态')],
+  } as unknown as RequestMessage
+  const hugeTool = createToolResultMessage({
+    callId: ToolCallId('tc_old_huge'),
+    isError: false,
+    content: [text(`HUGE_TOOL_OUTPUT\n${'历史命令输出行\n'.repeat(12000)}`)],
+  })
+  const customCompactionCmd = {
+    role: 'user',
+    source: { kind: 'dsh-world-summary-input' },
+    content: [text('CUSTOM_COMPACTION_DIRECTIVE: 请把上面历史压缩为结构化摘要，不要调用工具。')],
+  } as unknown as RequestMessage
+  const tools = [
+    {
+      name: 'bash',
+      description: 'Run shell command',
+      parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+    },
+  ]
+
+  let elidedTools = 0
+  let droppedNotices = 0
+  const blocks = await buildFullPrompt(
+    undefined,
+    [oldUser, assistant('好的'), hugeTool, assistant('已完成'), customCompactionCmd],
+    tools,
+    {
+      ...options,
+      oneShot: true,
+      onBudget: (r) => {
+        elidedTools = r.elidedToolResults
+        droppedNotices = r.droppedNotices
+      },
+    },
+  )
+  expect(() => assertPromptBudget(blocks)).not.toThrow()
+  expect(elidedTools).toBe(1)
+  expect(droppedNotices).toBe(0)
+
+  const body = join(blocks)
+  expect(body).toContain(ONE_SHOT_TOOL_POLICY_TEXT)
+  expect(body).not.toContain('<dsh-tool-signatures>')
+  expect(body).not.toContain('如仍需要，请重新调用工具获取')
+
+  const reqStart = body.lastIndexOf(CURRENT_REQUEST_OPEN)
+  const reqEnd = body.lastIndexOf(CURRENT_REQUEST_CLOSE)
+  expect(reqStart).toBeGreaterThan(-1)
+  expect(reqEnd).toBeGreaterThan(reqStart)
+  const currentReqSection = body.slice(reqStart, reqEnd)
+  expect(currentReqSection).toContain(ONE_SHOT_REQUEST_NOTICE_TEXT)
+  expect(currentReqSection).toContain('CUSTOM_COMPACTION_DIRECTIVE')
+  expect(currentReqSection).not.toContain('数小时前的旧用户消息')
+})
+
+it('issue #59: oneShot buildFullPrompt never drags an earlier user turn into <dsh-current-request> when the trailing message is not a user instruction', async () => {
+  const oldUser = {
+    role: 'user',
+    source: { kind: 'user' },
+    content: [text('很早之前的旧任务')],
+  } as unknown as RequestMessage
+  const blocks = await buildFullPrompt(undefined, [oldUser, assistant('已回答完毕')], [], {
+    ...options,
+    oneShot: true,
+  })
+  const body = join(blocks)
+  expect(body).toContain(ONE_SHOT_TOOL_POLICY_TEXT)
+  expect(body).not.toContain(CURRENT_REQUEST_OPEN)
 })

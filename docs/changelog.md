@@ -4,6 +4,11 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 3.0.6 · 2027-01-01
+
+- 修复一次性辅助请求（`purpose === 'compaction'` / `session-title` 等 `oneShot`）在无法走 `session/fork` 而回退 `openNew` + `buildFullPrompt` 冷重放时，仍挂载 MCP 桥、`eagerMcpServers` 并附带 `<dsh-tool-signatures>` 导致模型尝试调工具触发 `oneShot` 拒绝的问题（#59）。现在 `oneShot` 源头禁挂工具与预载，并在权限回调增加 `!oneShot` 双重守卫，提示词头部改用极简无工具声明（同时显式禁止调用进程级 `dsh-bridge` 残留的原生 `read_file` / `generate_image`）。
+- 修复 `oneShot` 冷重放时 `<dsh-current-request>` 与预算裁剪锚点误捞取数小时前历史旧用户消息、且超 140 KB 预算时误将自定义压缩器末尾指令（如自定义 `source.kind`）当作瞬态通知省略的问题（#59）。现在 `oneShot` 仅将末尾 `role === 'user'` 指令作为锚点（末尾非用户指令时不回捞旧消息），并移除 `oneShot` 工具结果省略占位符中的「重新调用工具」诱导文案。
+
 ## 3.0.5 · 2026-12-31
 
 - 同步 `agy 1.6.7` 真实契约基线快照，并清理契约基础设施中已退役的 OTLP 属性采集与历史对照测试（保留进程环境的 `ANTIGRAVITY_OTEL_*` 墓碑清洗）。

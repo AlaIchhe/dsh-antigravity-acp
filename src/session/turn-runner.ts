@@ -225,11 +225,13 @@ export class PromptTurn {
     const rejection =
       request.options.find((option) => option.kind === 'reject_once') ??
       request.options.find((option) => option.kind === 'reject_always')
-    const handoff = parsePermissionHandoff(request, {
-      sessionId: this.sessionId,
-      serverName: BRIDGE_MCP_SERVER_NAME,
-      tools: this.#bridge.exposedToolSchemas(this.bridgeOwner),
-    })
+    const handoff = !this.#oneShot
+      ? parsePermissionHandoff(request, {
+          sessionId: this.sessionId,
+          serverName: BRIDGE_MCP_SERVER_NAME,
+          tools: this.#bridge.exposedToolSchemas(this.bridgeOwner),
+        })
+      : undefined
     const allowance = request.options.find((option) => option.kind === 'allow_once')
     if (handoff && allowance) {
       if (this.#permissionIds.has(request.toolCall.toolCallId)) return { outcome: { outcome: 'cancelled' } }

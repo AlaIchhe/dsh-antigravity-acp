@@ -60,7 +60,13 @@ import {
   lastAssistantFromOtherProvider,
 } from '../src/session/transcript.js'
 import { PromptTurn } from '../src/session/turn-runner.js'
-import { configOptionsFor, type GenerateOptions, seedSessionMap } from './helpers/session-fixtures.js'
+import {
+  collectAdapterStream,
+  configOptionsFor,
+  createMockAgentLink,
+  type GenerateOptions,
+  seedSessionMap,
+} from './helpers/session-fixtures.js'
 import { parsePromptTranscript } from './helpers/transcript-parser.js'
 
 const dirs: string[] = []
@@ -3632,5 +3638,127 @@ describe('session continuity, persistence, fork & compaction', () => {
         reason: expect.stringContaining('既有压缩检查点'),
       })
     }
+  })
+
+  it('issue #59: compaction fallback to openNew strips MCP tools/eagerMcpServers, uses oneShot policy, and anchors custom trailing instruction', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-issue59-compact-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir })
+
+    const newSessionCalls: Array<{ mcpServers: unknown[]; _meta?: Record<string, unknown> }> = []
+    const promptTexts: string[] = []
+    let capturedHandlers: AgentLinkHandlers | undefined
+
+    const link = createMockAgentLink({
+      newSession: async (params: { mcpServers: unknown[]; _meta?: Record<string, unknown> }) => {
+        newSessionCalls.push({
+          mcpServers: [...params.mcpServers],
+          ...(params._meta ? { _meta: params._meta } : {}),
+        })
+        return {
+          sessionId: `acp-s-${newSessionCalls.length}`,
+          configOptions: configOptionsFor('gemini-4-neon', 'medium'),
+        }
+      },
+      prompt: async (params: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        const textBody = params.prompt
+          .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof b.text === 'string')
+          .map((b) => b.text)
+          .join('\n')
+        promptTexts.push(textBody)
+        await capturedHandlers?.onSessionUpdate?.({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: newSessionCalls.length === 1 ? '主对话回复' : '压缩摘要完成' },
+          },
+        } as never)
+        return { stopReason: 'end_turn' }
+      },
+    })
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      verifyMcpPreload: false,
+      getLink: async (handlers) => {
+        capturedHandlers = handlers
+        return link
+      },
+      recycleLink: async () => undefined,
+      readSettings: () => ({ resumeSessions: true }),
+    })
+
+    const tools = [
+      {
+        name: 'bash',
+        description: 'Run command',
+        parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+      },
+    ]
+    const sid = 'conv-issue59' as GenerateOptions['sessionId']
+    const u1 = createUserMessage({
+      content: [{ type: 'text', text: '旧的用户请求：请帮我检查文件' }],
+      source: { kind: 'user' },
+    })
+    const a1 = createAssistantMessage({
+      content: [{ type: 'text', text: '主对话回复' }],
+      source: { provider: 'antigravity-acp', model: 'gemini-4-neon' },
+    })
+
+    // 1. 先跑一轮常规主对话（会挂 MCP 桥）
+    const chatRes = await collectAdapterStream(adapter, {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      sessionId: sid,
+      messages: [u1],
+      tools,
+    })
+    expect(chatRes.finishKind).toBe('stop')
+    expect(newSessionCalls[0]?.mcpServers).toHaveLength(1)
+
+    // 2. 自定义压缩器改写前缀并附带自定义 source.kind 与完整 tools，触发回退 openNew + buildFullPrompt
+    const rewrittenHistory = createUserMessage({
+      content: [{ type: 'text', text: '已被自定义压缩器改写过的精简历史' }],
+      source: { kind: 'user' },
+    })
+    const customCompactDirective = createUserMessage({
+      content: [{ type: 'text', text: '请根据改写后的上下文输出最终压缩摘要' }],
+      source: { kind: 'dsh-world-summary-input' } as never,
+    })
+    const compactRes = await collectAdapterStream(adapter, {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      sessionId: sid,
+      purpose: 'compaction',
+      system: '你是一个上下文压缩摘要器。',
+      messages: [rewrittenHistory, a1, customCompactDirective],
+      tools,
+    })
+    expect(compactRes.finishKind).toBe('stop')
+    expect(compactRes.text).toBe('压缩摘要完成')
+    expect(newSessionCalls).toHaveLength(2)
+
+    // 核心断言：回退 openNew 绝不挂 MCP 桥、不声明 eagerMcpServers
+    expect(newSessionCalls[1]?.mcpServers).toEqual([])
+    expect(
+      (newSessionCalls[1]?._meta?.antigravity as Record<string, unknown> | undefined)?.eagerMcpServers,
+    ).toBeUndefined()
+
+    // 提示词不附带工具签名、使用 oneShot 禁工具策略，且 <dsh-current-request> 精准锚定自定义压缩指令
+    const compactPrompt = promptTexts[1] ?? ''
+    expect(compactPrompt).toContain('严禁调用任何工具')
+    expect(compactPrompt).not.toContain('<dsh-tool-signatures>')
+    const reqStart = compactPrompt.lastIndexOf('<dsh-current-request>')
+    const reqEnd = compactPrompt.lastIndexOf('</dsh-current-request>')
+    expect(reqStart).toBeGreaterThan(-1)
+    const currentReq = compactPrompt.slice(reqStart, reqEnd)
+    expect(currentReq).toContain('请根据改写后的上下文输出最终压缩摘要')
+    expect(currentReq).not.toContain('已被自定义压缩器改写过的精简历史')
+
+    await adapter.dispose()
+    await store.close()
   })
 })

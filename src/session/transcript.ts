@@ -65,7 +65,18 @@ export const TOOL_POLICY_TEXT = [
 export const NATIVE_IMAGE_GEN_POLICY_LINE =
   '- 已开启 Antigravity 原生生图能力：需要生成或编辑图片时，允许直接调用原生 `generate_image`（Nano Banana），入参为 `Prompt`、`ImageName`（安全短文件名，不含路径分隔符）、可选 `AspectRatio`（1:1/2:3/3:2/3:4/4:3/9:16/16:9）与可选 `ImagePaths`（最多 3 张参考图，仅允许当前工作区或本会话媒体目录内的图片绝对路径）。生成结果会落盘到本会话媒体目录；若需保存到工作区或展示给用户，可继续使用随会话工具复制到工作区并通过 `present` 或 Markdown 图片链接呈现。'
 
-export function buildToolPolicyText(options?: { readonly enableNativeImageGeneration?: boolean }): string {
+export const ONE_SHOT_TOOL_POLICY_TEXT = [
+  'You are a helpful AI assistant operating inside DeepSeek Harness (DSH).',
+  '这是一次性只读辅助请求（例如上下文压缩、摘要或标题生成）：',
+  '- 本会话不提供任何可用工具，严禁调用任何工具（包括 agy 原生 read_file / generate_image 等一切内置工具）。',
+  '- 请仅基于本次请求中已提供的上下文与指令，直接输出文本结果。',
+].join('\n')
+
+export function buildToolPolicyText(options?: {
+  readonly enableNativeImageGeneration?: boolean
+  readonly oneShot?: boolean
+}): string {
+  if (options?.oneShot === true) return ONE_SHOT_TOOL_POLICY_TEXT
   if (options?.enableNativeImageGeneration !== true) return TOOL_POLICY_TEXT
   return `${TOOL_POLICY_TEXT}\n${NATIVE_IMAGE_GEN_POLICY_LINE}`
 }
@@ -78,6 +89,11 @@ export const HISTORY_NOTICE_TEXT = [
 export const CURRENT_REQUEST_NOTICE_TEXT = [
   '当前需要回应的最新用户消息如下（以此为准，优先级高于上面的历史）。',
   '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
+].join('\n')
+
+export const ONE_SHOT_REQUEST_NOTICE_TEXT = [
+  '当前需要执行的一次性辅助指令如下（以此为准，优先级高于上面的历史）。',
+  '请直接按此指令输出文本结果，不要继续历史中未完成的对话或调用任何工具。',
 ].join('\n')
 
 /** 真实请求（含 `/goal` 自动续轮与定时/IM/Webhook 请求）开启新轮次；宿主上下文通知不改变当前请求归属。 */
@@ -162,8 +178,25 @@ export function latestUserRequest(messages: readonly RequestMessage[]): RequestM
   return undefined
 }
 
-export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
-  const latest = latestUserRequest(messages)
+/**
+ * 解析 `<dsh-current-request>` 与预算裁剪共用的请求锚点消息：
+ * - 常规对话按 `latestUserRequest` 匹配最新直接用户/驱动消息；
+ * - `oneShot`（压缩/标题等一次性辅助请求）只锚定末尾的 `role === 'user'` 指令消息（无论其自定义 `source.kind` 为何），
+ *   绝不向前捞取早已回复的历史旧用户消息充当高优先级 `<dsh-current-request>`（#59）。
+ */
+function resolveAnchorRequest(messages: readonly RequestMessage[], oneShot?: boolean): RequestMessage | undefined {
+  if (oneShot === true) {
+    const trailing = messages[messages.length - 1]
+    return trailing?.role === 'user' ? trailing : undefined
+  }
+  return latestUserRequest(messages)
+}
+
+export function currentRequestBlock(
+  messages: readonly RequestMessage[],
+  options?: { readonly oneShot?: boolean },
+): ContentBlock | undefined {
+  const latest = resolveAnchorRequest(messages, options?.oneShot)
   if (!latest) return undefined
   const parts: string[] = []
   for (const block of latest.content) {
@@ -175,7 +208,7 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
   return textBlock(
     [
       CURRENT_REQUEST_OPEN,
-      CURRENT_REQUEST_NOTICE_TEXT,
+      options?.oneShot === true ? ONE_SHOT_REQUEST_NOTICE_TEXT : CURRENT_REQUEST_NOTICE_TEXT,
       body === '' ? '（本条消息没有文本内容）' : body,
       CURRENT_REQUEST_CLOSE,
     ].join('\n'),
@@ -192,8 +225,10 @@ function buildHeaderBlocks(
     blocks.push(textBlock(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`))
   }
   blocks.push(textBlock(`${POLICY_OPEN}${buildToolPolicyText(options)}${POLICY_CLOSE}`))
-  const signatures = renderToolSignatures(tools, options.toolPlan)
-  if (signatures) blocks.push(textBlock(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`))
+  if (options.oneShot !== true) {
+    const signatures = renderToolSignatures(tools, options.toolPlan)
+    if (signatures) blocks.push(textBlock(`${SIGNATURES_OPEN}${signatures}${SIGNATURES_CLOSE}`))
+  }
   return blocks
 }
 
@@ -715,12 +750,13 @@ function dedupeCurrentRequestForBudget(
   hasCurrentBlock: boolean,
   fixedBytes: number,
   budget: number,
+  oneShot?: boolean,
 ): CurrentRequestDedupResult {
   const originalBytes = fixedBytes + messages.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
   if (!hasCurrentBlock || !Number.isFinite(budget) || originalBytes <= budget) {
     return { messages, originalBytes, savedBytes: 0 }
   }
-  const latest = latestUserRequest(messages)
+  const latest = resolveAnchorRequest(messages, oneShot)
   const latestIndex = latest ? messages.lastIndexOf(latest) : -1
   if (!latest || latestIndex < 0) {
     return { messages, originalBytes, savedBytes: 0 }
@@ -782,18 +818,22 @@ export interface FullPromptOptions extends ImageContentOptions {
   toolPlan?: ExposedToolsPlan
   /** 覆盖默认字节预算（测试用）；`Infinity` 关闭裁剪。 */
   byteBudget?: number
+  /** 是否为一次性只读辅助请求（标题/压缩等）：不附带工具目录，仅锚定末尾指令，避免误调工具或回指历史旧消息（#59）。 */
+  oneShot?: boolean
   /** 是否已开启 `agy` 原生 Nano Banana（`generate_image`）生图能力。 */
   enableNativeImageGeneration?: boolean
   onBudget?: (report: FullPromptBudgetReport) => void
 }
 
-function elidedToolMessage(message: RequestMessage, originalBytes: number): RequestMessage {
+function elidedToolMessage(message: RequestMessage, originalBytes: number, oneShot?: boolean): RequestMessage {
   return {
     ...message,
     content: [
       {
         type: 'text',
-        text: `[DSH 冷重放字节预算：已省略这条较早的工具结果（原约 ${originalBytes} 字节）。如仍需要，请重新调用工具获取。]`,
+        text: oneShot
+          ? `[DSH 冷重放字节预算：已省略这条较早的工具结果（原约 ${originalBytes} 字节）。]`
+          : `[DSH 冷重放字节预算：已省略这条较早的工具结果（原约 ${originalBytes} 字节）。如仍需要，请重新调用工具获取。]`,
       },
     ],
   } as RequestMessage
@@ -1055,6 +1095,7 @@ export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
   fixedBytes: number,
   budget: number,
+  options?: { readonly oneShot?: boolean },
 ): { messages: RequestMessage[]; report: FullPromptBudgetReport } {
   const sizes = messages.map((message) => utf8Bytes(encodeMessage(message)))
   const originalBytes = fixedBytes + sizes.reduce((sum, size) => sum + size, 0)
@@ -1068,7 +1109,7 @@ export function fitMessagesToBudget(
   }
   if (!Number.isFinite(budget) || originalBytes <= budget) return { messages: [...messages], report }
 
-  const latest = latestUserRequest(messages)
+  const latest = resolveAnchorRequest(messages, options?.oneShot)
   let latestIndex = latest ? messages.lastIndexOf(latest) : -1
   if (latestIndex < 0) {
     // 会话无显式直接用户请求（例如仅含子智能体/宿主事件驱动的消息）时，回退锚定到最后一条 user 或 assistant，
@@ -1091,7 +1132,7 @@ export function fitMessagesToBudget(
   const elide = (index: number): void => {
     const message = working[index]
     if (message?.role !== 'tool') return
-    const replaced = elidedToolMessage(message, workingSizes[index] ?? 0)
+    const replaced = elidedToolMessage(message, workingSizes[index] ?? 0, options?.oneShot)
     const size = utf8Bytes(encodeMessage(replaced))
     if (size >= (workingSizes[index] ?? 0)) return
     total -= (workingSizes[index] ?? 0) - size
@@ -1322,11 +1363,11 @@ export async function buildFullPrompt(
   if (hasPriorConversation(messages)) {
     content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
   }
-  const current = currentRequestBlock(messages)
+  const current = currentRequestBlock(messages, { oneShot: options.oneShot })
   const fixedBytes = promptTextBytes(current ? [...content, current] : content)
   const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
-  const deduped = dedupeCurrentRequestForBudget(messages, current !== undefined, fixedBytes, budget)
-  const fitted = fitMessagesToBudget(deduped.messages, fixedBytes, budget)
+  const deduped = dedupeCurrentRequestForBudget(messages, current !== undefined, fixedBytes, budget, options.oneShot)
+  const fitted = fitMessagesToBudget(deduped.messages, fixedBytes, budget, { oneShot: options.oneShot })
   await appendMessageContent(content, fitted.messages, options)
   if (current) content.push(current)
   const report: FullPromptBudgetReport = {
